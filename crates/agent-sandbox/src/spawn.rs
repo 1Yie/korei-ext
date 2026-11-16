@@ -151,6 +151,12 @@ impl SandboxedChild {
         self.control.clone()
     }
 
+    /// The flag the supervisor polls. Setting it kills the child without
+    /// taking the owner lock that `wait` holds.
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
     /// Observe completion only after the owner has finished scope cleanup.
     pub fn try_wait(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let closed = self.completion.has_changed().is_err();

@@ -223,6 +223,10 @@ both applied changes and recovery requirements are empty; partial changes requir
 recovery and host reconciliation.
 Only a complete publication becomes published. Discarding the snapshot only
 removes private execution state and preserves host changes and recovery material.
+Retained roots carry the original source inventory and root permissions.
+Reopening validates the retained baseline against that inventory and preserves
+the source identity, permission and preimage checks used by publication.
+A record without provable original metadata requires host recovery.
 
 Directory permission changes participate in the sealed diff and source conflict
 checks. Publication prepares children before applying final directory permissions

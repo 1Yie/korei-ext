@@ -2,7 +2,8 @@
 
 use std::io;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -95,6 +96,14 @@ impl ManagedChild {
 
     pub fn control(&self) -> ProcessControl {
         self.control.clone()
+    }
+
+    /// Isolated children can be killed while `wait` holds this value.
+    pub fn cancellation(&self) -> Option<Arc<AtomicBool>> {
+        match &self.owner {
+            Owner::Isolated(child) => Some(child.cancellation()),
+            Owner::Native(_) => None,
+        }
     }
 
     pub fn is_isolated(&self) -> bool {

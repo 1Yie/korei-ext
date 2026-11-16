@@ -58,6 +58,16 @@ pub struct RetainedRoot {
     pub baseline_identity: (u64, u64),
     pub working: PathBuf,
     pub working_identity: (u64, u64),
+    pub source_mode: u32,
+    pub original: Vec<RetainedEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RetainedEntry {
+    pub path: PathBuf,
+    pub directory: bool,
+    pub identity: (u64, u64),
+    pub mode: u32,
 }
 
 /// A private snapshot directory that survives the in-memory owner.
@@ -861,6 +871,7 @@ fn prepare_batch(
     budget: SnapshotBudget,
     preference: SnapshotPreference,
     stats: &mut SnapshotStats,
+    cancel: &AtomicBool,
 ) -> Result<Private> {
     let mut private = Private {
         container: Some(container),
@@ -876,18 +887,45 @@ fn prepare_batch(
         let container = private.container.as_ref().unwrap();
         let base = container.mkdir(Path::new(&format!("baseline-{index}")))?;
         let work = container.mkdir(Path::new(&format!("working-{index}")))?;
-        let original = inventory(&source, budget)?;
-        copy_tree(&source, &base, &original, budget, preference, stats)?;
+        stop_if_cancelled(cancel)?;
+        let mut original = inventory_until(&source, budget, cancel)?;
         copy_tree(
+            &source,
             &base,
-            &work,
-            &inventory(&base, budget)?,
+            &mut original,
             budget,
             preference,
             stats,
+            cancel,
         )?;
-        if !tree_equal(&source, &base, &original, budget)? {
-            bail!("source changed during snapshot preparation");
+        stop_if_cancelled(cancel)?;
+        let mut working_inventory = inventory_until(&base, budget, cancel)?;
+        copy_tree(
+            &base,
+            &work,
+            &mut working_inventory,
+            budget,
+            preference,
+            stats,
+            cancel,
+        )?;
+        // The hook sits after the private copies so a test can move the live
+        // tree the way an editor would during a long prepare.
+        note_source_copied(&source);
+        if !copied_tree_matches(&base, &original, budget)? {
+            bail!("snapshot baseline does not match the committed inventory");
+        }
+        // The baseline is the immutable cut. A later edit to the live tree is
+        // the next version, not a torn copy, and publish still refuses to
+        // overwrite a path whose live bytes no longer match this cut.
+        match tree_equal(&source, &base, &original, budget) {
+            Ok(true) => {}
+            Ok(false) => tracing::info!(
+                "snapshot committed while the live source moved; the private baseline stays immutable"
+            ),
+            Err(error) => tracing::info!(
+                "snapshot committed without a live-tree match: {error:#}"
+            ),
         }
         let identity = source.identity()?;
         let root_mode = mode(&source.metadata()?);
@@ -911,6 +949,18 @@ impl WorkspaceSnapshot {
         budget: SnapshotBudget,
         preference: SnapshotPreference,
     ) -> Result<Self> {
+        Self::prepare_cancellable(source_roots, storage_root, budget, preference, &KEEP_GOING)
+    }
+
+    /// Same as [`prepare`], but returns as soon as `cancel` is set. A file
+    /// already being copied finishes; the rest of the tree is left unbuilt.
+    pub fn prepare_cancellable(
+        source_roots: &[PathBuf],
+        storage_root: &Path,
+        budget: SnapshotBudget,
+        preference: SnapshotPreference,
+        cancel: &AtomicBool,
+    ) -> Result<Self> {
         if source_roots.is_empty() || budget.max_entries == 0 || budget.max_depth == 0 {
             bail!("snapshot requires roots and explicit nonzero entry/depth budgets");
         }
@@ -933,7 +983,9 @@ impl WorkspaceSnapshot {
         let name = unique("execution");
         let container = storage.mkdir(Path::new(&name))?;
         let mut stats = SnapshotStats::default();
-        let private = prepare_batch(sources, container, 0, budget, preference, &mut stats)?;
+        let private = prepare_batch(
+            sources, container, 0, budget, preference, &mut stats, cancel,
+        )?;
         Ok(Self {
             private: Arc::new(private),
             storage,
@@ -1004,6 +1056,7 @@ impl WorkspaceSnapshot {
             self.budget,
             self.preference,
             &mut stats,
+            &KEEP_GOING,
         )?;
         let owners = self
             .private
@@ -1337,6 +1390,17 @@ impl WorkspaceSnapshot {
                 baseline_identity: root.baseline.identity()?,
                 working: root.working.path.clone(),
                 working_identity: root.working.identity()?,
+                source_mode: root.root_mode,
+                original: root
+                    .original
+                    .iter()
+                    .map(|(path, entry)| RetainedEntry {
+                        path: path.clone(),
+                        directory: entry.directory,
+                        identity: entry.identity,
+                        mode: entry.mode,
+                    })
+                    .collect(),
             });
         }
         self.private.keep_container.store(true, Ordering::Release);
@@ -1383,10 +1447,41 @@ impl WorkspaceSnapshot {
             if index != private.roots.len() {
                 bail!("retained roots are not contiguous");
             }
+            let mut original = BTreeMap::new();
+            if retained.original.len() as u64 > record.budget.max_entries {
+                bail!("retained inventory exceeds its entry budget");
+            }
+            for entry in &retained.original {
+                if entry.path.as_os_str().is_empty()
+                    || entry
+                        .path
+                        .components()
+                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                    || entry.path.components().count() > record.budget.max_depth
+                {
+                    bail!("invalid retained inventory path");
+                }
+                if original
+                    .insert(
+                        entry.path.clone(),
+                        Entry {
+                            directory: entry.directory,
+                            identity: entry.identity,
+                            mode: entry.mode,
+                        },
+                    )
+                    .is_some()
+                {
+                    bail!("duplicate retained inventory path");
+                }
+            }
+            if !copied_tree_matches(&baseline, &original, record.budget)? {
+                bail!("retained baseline does not match its original inventory");
+            }
             private.roots.values.push(Root {
                 identity: retained.source_identity,
-                root_mode: mode(&source.metadata()?),
-                original: inventory(&baseline, record.budget)?,
+                root_mode: retained.source_mode,
+                original,
                 source,
                 baseline,
                 working,
@@ -1444,14 +1539,33 @@ fn skipped_inventory_dir(name: &OsString) -> bool {
     )
 }
 
+static KEEP_GOING: AtomicBool = AtomicBool::new(false);
+
+fn stop_if_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("snapshot preparation cancelled");
+    }
+    Ok(())
+}
+
 fn inventory(root: &Dir, budget: SnapshotBudget) -> Result<BTreeMap<PathBuf, Entry>> {
+    inventory_until(root, budget, &KEEP_GOING)
+}
+
+fn inventory_until(
+    root: &Dir,
+    budget: SnapshotBudget,
+    cancel: &AtomicBool,
+) -> Result<BTreeMap<PathBuf, Entry>> {
     fn visit(
         dir: &Dir,
         prefix: &Path,
         map: &mut BTreeMap<PathBuf, Entry>,
         budget: SnapshotBudget,
         bytes: &mut u64,
+        cancel: &AtomicBool,
     ) -> Result<()> {
+        stop_if_cancelled(cancel)?;
         for name in dir.names()? {
             let directory = match dir.inventory_kind(Path::new(&name))? {
                 Some(directory) => directory,
@@ -1478,7 +1592,7 @@ fn inventory(root: &Dir, budget: SnapshotBudget) -> Result<BTreeMap<PathBuf, Ent
                         mode,
                     },
                 );
-                visit(&child, &path, map, budget, bytes)?;
+                visit(&child, &path, map, budget, bytes, cancel)?;
                 continue;
             } else {
                 let file = dir.read(Path::new(&name))?;
@@ -1503,7 +1617,7 @@ fn inventory(root: &Dir, budget: SnapshotBudget) -> Result<BTreeMap<PathBuf, Ent
         Ok(())
     }
     let mut entries = BTreeMap::new();
-    visit(root, Path::new(""), &mut entries, budget, &mut 0)?;
+    visit(root, Path::new(""), &mut entries, budget, &mut 0, cancel)?;
     if entries
         .values()
         .any(|entry| entry.identity.0 != root.identity().map(|id| id.0).unwrap_or(u64::MAX))
@@ -1516,12 +1630,16 @@ fn inventory(root: &Dir, budget: SnapshotBudget) -> Result<BTreeMap<PathBuf, Ent
 fn copy_tree(
     source: &Dir,
     target: &Dir,
-    entries: &BTreeMap<PathBuf, Entry>,
+    entries: &mut BTreeMap<PathBuf, Entry>,
     budget: SnapshotBudget,
     preference: SnapshotPreference,
     stats: &mut SnapshotStats,
+    cancel: &AtomicBool,
 ) -> Result<()> {
-    for (path, entry) in entries {
+    let paths: Vec<PathBuf> = entries.keys().cloned().collect();
+    for path in paths {
+        stop_if_cancelled(cancel)?;
+        let entry = entries.get_mut(&path).context("snapshot entry missing")?;
         stats.prepared_entries = stats
             .prepared_entries
             .checked_add(1)
@@ -1530,36 +1648,27 @@ fn copy_tree(
             bail!("snapshot preparation entry budget exceeded");
         }
         if entry.directory {
-            target.mkdir(path)?;
+            target.mkdir(&path)?;
             continue;
         }
-        let input = source.read(path)?;
-        let before = input.metadata()?;
-        if file_identity(&input)? != entry.identity {
-            bail!("source file identity changed");
-        }
-        stats.prepared_bytes = stats
-            .prepared_bytes
-            .checked_add(before.len())
-            .context("byte overflow")?;
-        if stats.prepared_bytes > budget.max_bytes {
-            bail!("snapshot preparation byte budget exceeded");
-        }
-        let (output, native) = clone_into(
-            &input,
-            target,
-            path,
-            preference == SnapshotPreference::NativePreferred,
-        )?;
-        set_mode(&output, entry.mode)?;
-        output.sync_all()?;
-        if !files_equal(&input, &output)? || before.len() != input.metadata()?.len() {
-            bail!("source changed during copy");
-        }
-        if native {
-            stats.native_cow_files += 1;
-        } else {
-            stats.private_copy_files += 1;
+        let mut attempts = 0;
+        loop {
+            match copy_file(source, target, &path, entry, budget, preference, stats) {
+                Ok(native) => {
+                    if native {
+                        stats.native_cow_files += 1;
+                    } else {
+                        stats.private_copy_files += 1;
+                    }
+                    break;
+                }
+                Err(error) if attempts < 2 && source_churn(&error) => {
+                    attempts += 1;
+                    let _ = target.unlink(&path, false);
+                    refresh_file_entry(source, &path, entry)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
     for (path, entry) in entries.iter().rev() {
@@ -1571,6 +1680,92 @@ fn copy_tree(
     }
     target.sync()?;
     Ok(())
+}
+
+fn copy_file(
+    source: &Dir,
+    target: &Dir,
+    path: &Path,
+    entry: &Entry,
+    budget: SnapshotBudget,
+    preference: SnapshotPreference,
+    stats: &mut SnapshotStats,
+) -> Result<bool> {
+    let input = source.read(path)?;
+    let before = input.metadata()?;
+    if file_identity(&input)? != entry.identity {
+        bail!("source file identity changed");
+    }
+    let next_bytes = stats
+        .prepared_bytes
+        .checked_add(before.len())
+        .context("byte overflow")?;
+    if next_bytes > budget.max_bytes {
+        bail!("snapshot preparation byte budget exceeded");
+    }
+    let (output, native) = clone_into(
+        &input,
+        target,
+        path,
+        preference == SnapshotPreference::NativePreferred,
+    )?;
+    set_mode(&output, entry.mode)?;
+    output.sync_all()?;
+    if !files_equal(&input, &output)? || before.len() != input.metadata()?.len() {
+        bail!("source changed during copy");
+    }
+    stats.prepared_bytes = next_bytes;
+    Ok(native)
+}
+
+fn refresh_file_entry(source: &Dir, path: &Path, entry: &mut Entry) -> Result<()> {
+    let file = source.read(path)?;
+    let metadata = file.metadata()?;
+    entry.identity = file_identity(&file)?;
+    entry.mode = mode(&metadata);
+    Ok(())
+}
+
+fn source_churn(error: &anyhow::Error) -> bool {
+    let text = format!("{error:#}");
+    text.contains("source file identity changed")
+        || text.contains("source changed during copy")
+        || text.contains("source length changed during copy")
+}
+
+/// The private baseline matches the inventory that was copied. Identities differ
+/// because the copies are new files; path, kind and mode are the cut.
+fn copied_tree_matches(
+    baseline: &Dir,
+    original: &BTreeMap<PathBuf, Entry>,
+    budget: SnapshotBudget,
+) -> Result<bool> {
+    let copied = inventory(baseline, budget)?;
+    if copied.len() != original.len() {
+        return Ok(false);
+    }
+    for (path, entry) in original {
+        match copied.get(path) {
+            Some(got) if got.directory == entry.directory && got.mode == entry.mode => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_SOURCE_COPY: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+}
+
+fn note_source_copied(source: &Dir) {
+    #[cfg(test)]
+    AFTER_SOURCE_COPY.with(|slot| {
+        if let Some(hook) = slot.take() {
+            hook(&source.path);
+        }
+    });
+    let _ = source;
 }
 
 fn tree_equal(
@@ -1953,6 +2148,88 @@ mod ignore_config_tests {
         let working = &snapshot.private.roots.values[0].working.path;
         assert_eq!(std::fs::read(working.join("keep.txt")).unwrap(), b"kept");
         assert!(!working.join("target").exists());
+    }
+
+    #[test]
+    fn prepare_stops_when_cancel_is_already_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let source = base.join("source");
+        let storage = base.join("storage");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(source.join("keep.txt"), b"v1").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let error = match WorkspaceSnapshot::prepare_cancellable(
+            &[source],
+            &storage,
+            SnapshotBudget {
+                max_bytes: 4096,
+                max_entries: 32,
+                max_depth: 4,
+            },
+            SnapshotPreference::PrivateCopy,
+            &cancel,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("cancel should stop preparation"),
+        };
+        assert!(
+            error.to_string().contains("snapshot preparation cancelled"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn live_edit_during_preparation_keeps_the_committed_cut() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let source = base.join("source");
+        let storage = base.join("storage");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::create_dir(&storage).unwrap();
+        std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(source.join("keep.txt"), b"v1").unwrap();
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                super::AFTER_SOURCE_COPY.with(|slot| slot.set(None));
+            }
+        }
+        let _clear = Clear;
+        super::AFTER_SOURCE_COPY.with(|slot| {
+            slot.set(Some(|path| {
+                std::fs::write(path.join("keep.txt"), b"v2").unwrap();
+            }));
+        });
+        let budget = SnapshotBudget {
+            max_bytes: 4096,
+            max_entries: 32,
+            max_depth: 4,
+        };
+        let snapshot = WorkspaceSnapshot::prepare(
+            &[source.clone()],
+            &storage,
+            budget,
+            SnapshotPreference::PrivateCopy,
+        )
+        .unwrap();
+        let working = &snapshot.private.roots.values[0].working.path;
+        assert_eq!(std::fs::read(working.join("keep.txt")).unwrap(), b"v1");
+        assert_eq!(std::fs::read(source.join("keep.txt")).unwrap(), b"v2");
+        drop(snapshot);
+        let again = WorkspaceSnapshot::prepare(
+            &[source.clone()],
+            &storage,
+            budget,
+            SnapshotPreference::PrivateCopy,
+        )
+        .unwrap();
+        let working = &again.private.roots.values[0].working.path;
+        assert_eq!(std::fs::read(working.join("keep.txt")).unwrap(), b"v2");
+        std::fs::write(source.join("keep.txt"), b"v3").unwrap();
+        assert_eq!(std::fs::read(working.join("keep.txt")).unwrap(), b"v2");
     }
 }
 

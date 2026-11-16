@@ -270,6 +270,9 @@ fn retained_snapshot_reopens_private_bytes_and_refuses_a_replaced_directory() {
         .unwrap()
         .iter()
         .any(|change| change.path == Path::new("file")));
+    let report = reopened.publish(|| false).unwrap();
+    assert!(report.conflicts.is_empty(), "{report:?}");
+    assert_eq!(fs::read(source.join("file")).unwrap(), b"private");
     drop(reopened);
     let mut forged = retained.clone();
     forged.container_identity = (0, 1);
@@ -277,6 +280,60 @@ fn retained_snapshot_reopens_private_bytes_and_refuses_a_replaced_directory() {
     assert!(retained.container.exists());
     WorkspaceSnapshot::discard_retained(&retained).unwrap();
     assert!(!retained.container.exists());
+}
+
+#[test]
+fn retained_reopen_preserves_original_conflict_checks() {
+    for mutation in ["content", "identity", "permissions", "root_permissions"] {
+        for before_reopen in [false, true] {
+            let (_temp, source, storage) = setup();
+            fs::write(source.join("file"), b"source").unwrap();
+            let snapshot = prepare(&source, &storage, SnapshotPreference::PrivateCopy);
+            let lease = snapshot.lease().unwrap();
+            lease
+                .write_file(lease.roots().next().unwrap(), Path::new("file"), b"private")
+                .unwrap();
+            drop(lease);
+            let retained = snapshot.retain_private().unwrap();
+            drop(snapshot);
+            let mutate = || match mutation {
+                "content" => fs::write(source.join("file"), b"changed").unwrap(),
+                "identity" => {
+                    fs::rename(source.join("file"), source.join("saved")).unwrap();
+                    fs::write(source.join("file"), b"source").unwrap();
+                }
+                "permissions" => {
+                    fs::set_permissions(source.join("file"), fs::Permissions::from_mode(0o600))
+                        .unwrap()
+                }
+                _ => fs::set_permissions(&source, fs::Permissions::from_mode(0o700)).unwrap(),
+            };
+            if before_reopen {
+                mutate();
+            }
+            let mut reopened = WorkspaceSnapshot::reopen(&retained).unwrap();
+            if !before_reopen {
+                mutate();
+            }
+            reopened.seal().unwrap();
+            let report = reopened.publish(|| false).unwrap();
+            assert!(report.applied.is_empty(), "{mutation}: {report:?}");
+            assert_eq!(report.conflicts.len(), 1, "{mutation}: {report:?}");
+            assert!(retained.container.exists());
+        }
+    }
+}
+
+#[test]
+fn retained_inventory_must_match_the_immutable_baseline() {
+    let (_temp, source, storage) = setup();
+    fs::write(source.join("file"), b"source").unwrap();
+    let snapshot = prepare(&source, &storage, SnapshotPreference::PrivateCopy);
+    let mut retained = snapshot.retain_private().unwrap();
+    drop(snapshot);
+    retained.roots[0].original.clear();
+    assert!(WorkspaceSnapshot::reopen(&retained).is_err());
+    assert!(retained.container.exists());
 }
 
 fn setup() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
