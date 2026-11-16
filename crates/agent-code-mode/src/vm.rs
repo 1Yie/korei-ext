@@ -2,10 +2,11 @@ use crate::{
     allocator::BoundedAllocator,
     protocol::{self, bounded_json, Operation, ParentFrame, ToolRequest, WorkerFrame},
     types::{check_bytes, HARD_FRAME_BYTES},
-    CodeModeError, CodeModeRequest, ConsoleEntry, ConsoleStream, ErrorKind,
+    CodeModeError, CodeModeRequest, ConsoleEntry, ConsoleStream, ErrorKind, SourceLocation,
 };
 use rquickjs::{
-    promise::PromiseState, Context, Ctx, Exception, Function, Object, Promise, Runtime,
+    context::EvalOptions, promise::PromiseState, Context, Ctx, Exception, Function, Object,
+    Promise, Runtime,
 };
 use serde_json::Value;
 use std::{
@@ -42,16 +43,17 @@ const BOOTSTRAP: &str = r#"
             const kind = typeof item;
             if (kind === "undefined" || kind === "function" || kind === "symbol" ||
                 kind === "bigint" || (kind === "number" && !isFinite(item))) {
-                throw new TypeError("Only finite JSON values may cross the tool boundary");
+                throw new TypeError("Only finite JSON values may cross the bridge boundary");
             }
             return item;
         });
     }
     const PromiseType = Promise;
     function invoke(operation) {
+        const site = new Error();
         return new PromiseType((resolve, reject) => {
             const id = request(encode(operation));
-            set(id, {resolve, reject});
+            set(id, {resolve, reject, site});
         });
     }
     const tools = freeze({
@@ -62,6 +64,60 @@ const BOOTSTRAP: &str = r#"
     const write = stream => (...items) => log(stream, items.map(item =>
         typeof item === "string" ? item : encode(item)).join(" "));
     Object.defineProperty(globalThis, "tools", {value:tools});
+    function text(value, name, allowEmpty = false) {
+        if (typeof value !== "string" || value.includes("\0") || (!allowEmpty && !value.length))
+            throw new TypeError(name + " must be " + (allowEmpty ? "" : "nonempty ") + "NUL-free text");
+        return value;
+    }
+    function arity(actual, expected) {
+        if (actual !== expected) throw new TypeError("expected " + expected + " arguments");
+    }
+    const fs = freeze({
+        readDir(...args) {
+            arity(args.length, 1);
+            return invoke({op:"native", request:{capability:"fs.readDir", path:text(args[0], "path")}});
+        },
+        readText(...args) {
+            arity(args.length, 1);
+            return invoke({op:"native", request:{capability:"fs.readText", path:text(args[0], "path")}});
+        },
+        writeText(...args) {
+            arity(args.length, 2);
+            return invoke({op:"native", request:{capability:"fs.writeText",
+                path:text(args[0], "path"), content:text(args[1], "content", true)}});
+        }
+    });
+    const process = freeze({
+        run(...args) {
+            arity(args.length, 1);
+            const input = args[0];
+            if (input === null || typeof input !== "object" || Array.isArray(input) ||
+                ![Object.prototype, null].includes(Object.getPrototypeOf(input)))
+                throw new TypeError("process options must be a plain object");
+            const options = {};
+            for (const key of Reflect.ownKeys(input)) {
+                if (!["program", "args", "cwd", "timeoutMs"].includes(key))
+                    throw new TypeError("unknown process option");
+                const descriptor = Object.getOwnPropertyDescriptor(input, key);
+                if (!Object.prototype.hasOwnProperty.call(descriptor, "value"))
+                    throw new TypeError("process options must be data properties");
+                options[key] = descriptor.value;
+            }
+            options.program = text(options.program, "program");
+            if (Object.prototype.hasOwnProperty.call(options, "args")) {
+                if (!Array.isArray(options.args)) throw new TypeError("args must be an array");
+                options.args = Array.from(options.args, value => text(value, "argument", true));
+            }
+            if (Object.prototype.hasOwnProperty.call(options, "cwd"))
+                options.cwd = text(options.cwd, "cwd");
+            if (Object.prototype.hasOwnProperty.call(options, "timeoutMs") &&
+                (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs <= 0))
+                throw new TypeError("timeoutMs must be a positive safe integer");
+            return invoke({op:"native", request:{capability:"process.run", options}});
+        }
+    });
+    for (const [name, value] of Object.entries({fs, process}))
+        Object.defineProperty(globalThis, name, {value});
     Object.defineProperty(globalThis, "console", {value:freeze({
         log:write("stdout"), info:write("stdout"),
         warn:write("stderr"), error:write("stderr")
@@ -77,6 +133,7 @@ const BOOTSTRAP: &str = r#"
             else {
                 const error = new Error(message.result.Err.message);
                 Object.assign(error, message.result.Err);
+                error.stack = entry.site.stack;
                 entry.reject(error);
             }
         }
@@ -101,13 +158,64 @@ fn reject<T>(ctx: &Ctx<'_>, state: &mut State, error: CodeModeError) -> rquickjs
     Err(Exception::throw_message(ctx, &message))
 }
 
-fn exception_error(ctx: &Ctx<'_>, deadline: Instant, error: rquickjs::Error) -> CodeModeError {
+fn source_location(stack: &str, source_lines: usize) -> Option<SourceLocation> {
+    // The async-body wrapper contributes exactly one line before the user's source.
+    for frame in stack.lines() {
+        let Some((_, coordinates)) = frame.split_once("code-mode.js:") else {
+            continue;
+        };
+        let mut parts = coordinates.split(':');
+        let Some(line) = parts
+            .next()
+            .and_then(|line| line.trim_end_matches(')').parse::<u32>().ok())
+            .and_then(|line| line.checked_sub(1))
+            .filter(|line| *line > 0 && *line as usize <= source_lines)
+        else {
+            continue;
+        };
+        let column = parts
+            .next()
+            .and_then(|column| column.trim_end_matches(')').parse::<u32>().ok())
+            .filter(|column| *column > 0);
+        return Some(SourceLocation { line, column });
+    }
+    None
+}
+
+fn source_line_count(source: &str) -> usize {
+    let mut previous = '\0';
+    let mut lines = 1;
+    for character in source.chars() {
+        if matches!(character, '\r' | '\u{2028}' | '\u{2029}')
+            || (character == '\n' && previous != '\r')
+        {
+            lines += 1;
+        }
+        previous = character;
+    }
+    lines
+}
+
+fn exception_error(
+    ctx: &Ctx<'_>,
+    deadline: Instant,
+    error: rquickjs::Error,
+    source_lines: usize,
+) -> CodeModeError {
     if Instant::now() >= deadline {
         return CodeModeError::new(ErrorKind::Timeout, "JavaScript deadline exceeded");
     }
+    let mut source = None;
     let message = if error.is_exception() {
         let exception = ctx.catch();
         if let Some(object) = exception.as_object() {
+            source = object.get::<_, String>("stack").ok().and_then(|stack| {
+                let mut end = stack.len().min(8192);
+                while !stack.is_char_boundary(end) {
+                    end -= 1;
+                }
+                source_location(&stack[..end], source_lines)
+            });
             if let Ok(kind) = object.get::<_, String>("kind") {
                 if let Ok(kind) = serde_json::from_value::<ErrorKind>(Value::String(kind)) {
                     let mut error = CodeModeError::new(
@@ -118,6 +226,7 @@ fn exception_error(ctx: &Ctx<'_>, deadline: Instant, error: rquickjs::Error) -> 
                     );
                     error.actual_bytes = object.get("actual_bytes").ok();
                     error.limit_bytes = object.get("limit_bytes").ok();
+                    error.source = source;
                     return error;
                 }
             }
@@ -142,7 +251,9 @@ fn exception_error(ctx: &Ctx<'_>, deadline: Instant, error: rquickjs::Error) -> 
     } else {
         ErrorKind::JsException
     };
-    CodeModeError::new(kind, message)
+    let mut error = CodeModeError::new(kind, message);
+    error.source = source;
+    error
 }
 
 fn memory_error() -> CodeModeError {
@@ -179,7 +290,7 @@ fn execute_vm(
             if memory.failed() {
                 memory_error()
             } else {
-                exception_error(ctx, deadline, error)
+                exception_error(ctx, deadline, error, source_line_count(&request.source))
             }
         };
         let mut inner = || -> Result<Value, CodeModeError> {
@@ -194,7 +305,7 @@ fn execute_vm(
                         return reject(&ctx, &mut state, memory_error());
                     }
                     if let Err(error) = check_bytes(
-                        "tool arguments",
+                        "bridge arguments",
                         text.len(),
                         request_limits.max_result_bytes,
                     ) {
@@ -208,7 +319,7 @@ fn execute_vm(
                             &mut state,
                             CodeModeError::new(
                                 ErrorKind::Limit,
-                                "tool call or pending limit exceeded",
+                                "bridge call or pending limit exceeded",
                             ),
                         );
                     }
@@ -279,7 +390,11 @@ fn execute_vm(
                 .get("settle")
                 .map_err(|e| js_error(&ctx, deadline, e))?;
             let source = format!("(async function() {{\n{}\n}})()", request.source);
-            let promise: Promise = ctx.eval(source).map_err(|e| js_error(&ctx, deadline, e))?;
+            let mut options = EvalOptions::default();
+            options.filename = Some("code-mode.js".into());
+            let promise: Promise = ctx
+                .eval_with_options(source, options)
+                .map_err(|e| js_error(&ctx, deadline, e))?;
             loop {
                 if memory.failed() {
                     return Err(memory_error());
@@ -384,15 +499,25 @@ pub fn worker_main() -> Result<(), CodeModeError> {
     let mut output = stdout.lock();
     protocol::write_frame(
         &mut output,
-        &WorkerFrame::Ready { version: 1 },
+        &WorkerFrame::Ready {
+            version: protocol::PROTOCOL_VERSION,
+        },
         HARD_FRAME_BYTES,
     )?;
-    let ParentFrame::Start {
-        version: 1,
-        request,
-    } = protocol::read_frame(&mut input, HARD_FRAME_BYTES)?
-    else {
-        return Err(protocol::protocol("expected version 1 start frame"));
+    let request = match protocol::read_frame(&mut input, HARD_FRAME_BYTES)? {
+        ParentFrame::Start { version, request } if version == protocol::PROTOCOL_VERSION => request,
+        ParentFrame::Start { version, .. } => {
+            return Err(protocol::protocol(format!(
+                "host protocol version mismatch: expected {}, received {version}",
+                protocol::PROTOCOL_VERSION,
+            )))
+        }
+        _ => {
+            return Err(protocol::protocol(format!(
+                "expected version {} start frame",
+                protocol::PROTOCOL_VERSION,
+            )))
+        }
     };
     let result = execute_vm(&request, &mut input, &mut output);
     let limit = request.limits.max_frame_bytes.clamp(4096, HARD_FRAME_BYTES);

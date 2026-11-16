@@ -59,6 +59,13 @@ struct Bridge;
 
 #[async_trait]
 impl ToolBridge for Bridge {
+    async fn native(
+        &self,
+        _: &BridgeRequestContext,
+        _: NativeRequest,
+    ) -> Result<Value, CodeModeError> {
+        panic!("unexpected native request")
+    }
     async fn list(&self, _: &BridgeRequestContext, _: Value) -> Result<Value, ToolError> {
         unreachable!()
     }
@@ -121,13 +128,48 @@ async fn frame(output: &mut DuplexStream, value: Value) {
 }
 
 async fn ready(peer: &mut Peer) {
-    frame(&mut peer.output, json!({"type":"ready","version":1})).await;
+    frame(
+        &mut peer.output,
+        json!({"type":"ready","version":PROTOCOL_VERSION}),
+    )
+    .await;
     let mut line = String::new();
     peer.input.read_line(&mut line).await.unwrap();
+    let start: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(start["type"], "start");
+    assert_eq!(start["version"], PROTOCOL_VERSION);
+}
+
+#[tokio::test]
+async fn legacy_worker_is_rejected_and_reaped_before_receiving_user_source() {
+    let (endpoint, mut peer, state) = endpoint();
+    let execution = tokio::spawn(execute(
+        endpoint,
+        request(),
+        &Bridge,
+        None,
+        SchemaBudget::new(1).unwrap(),
+        pending(),
+    ));
+    frame(&mut peer.output, json!({"type":"ready","version":1})).await;
+    let response = tokio::time::timeout(Duration::from_secs(3), execution)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = response.error.unwrap();
+    assert_eq!(error.kind, ErrorKind::Protocol);
     assert_eq!(
-        serde_json::from_str::<Value>(&line).unwrap()["type"],
-        "start"
+        error.message,
+        format!("worker protocol version mismatch: expected {PROTOCOL_VERSION}, received 1")
     );
+    let mut received = String::new();
+    assert_eq!(peer.input.read_line(&mut received).await.unwrap(), 0);
+    assert!(response.output.is_none());
+    assert!(response.calls.is_empty());
+    assert!(response.console.is_empty());
+    assert!(state.killed.load(Ordering::SeqCst));
+    assert!(state.reaped.load(Ordering::SeqCst));
+    assert_eq!(state.waits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -279,6 +321,13 @@ impl Drop for BridgeWaiter<'_> {
 
 #[async_trait]
 impl ToolBridge for ObservedBridge<'_> {
+    async fn native(
+        &self,
+        _: &BridgeRequestContext,
+        _: NativeRequest,
+    ) -> Result<Value, CodeModeError> {
+        panic!("unexpected native request")
+    }
     async fn list(&self, context: &BridgeRequestContext, _: Value) -> Result<Value, ToolError> {
         self.trace.phases.lock().unwrap().push(("list", *context));
         Ok(json!({"raw":"RAW_TOOL_SECRET".repeat(128)}))
@@ -627,6 +676,13 @@ async fn supervisor_runs_during_pending_callback_and_cancellation_reaps() {
     struct PendingBridge(Notify);
     #[async_trait]
     impl ToolBridge for PendingBridge {
+        async fn native(
+            &self,
+            _: &BridgeRequestContext,
+            _: NativeRequest,
+        ) -> Result<Value, CodeModeError> {
+            panic!("unexpected native request")
+        }
         async fn list(&self, _: &BridgeRequestContext, _: Value) -> Result<Value, ToolError> {
             unreachable!()
         }

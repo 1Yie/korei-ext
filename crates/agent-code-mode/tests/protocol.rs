@@ -33,7 +33,7 @@ fn request(source: &str) -> CodeModeRequest {
 async fn worker_rejects_invalid_or_duplicate_results_and_oversized_frames() {
     for bad in [
         r#"{"type":"result","id":99,"result":{"Ok":42}}"#.to_string(),
-        r#"{"type":"start","version":1,"request":{}}"#.to_string(),
+        json!({"type":"start","version":PROTOCOL_VERSION,"request":{}}).to_string(),
         r#"{"type":"result","id":1,"result":{"Ok":42},"extra":1}"#.to_string(),
         r#"{"type":"result","id":1,"result":{"Ok":42,"Err":{}}}"#.to_string(),
         "x".repeat(5000),
@@ -48,7 +48,7 @@ async fn worker_rejects_invalid_or_duplicate_results_and_oversized_frames() {
                     ["type"],
                 "ready"
             );
-            let start = json!({"type":"start","version":1,"request":request(
+            let start = json!({"type":"start","version":PROTOCOL_VERSION,"request":request(
                 "return await Promise.all([tools.call('one', {}),tools.call('two', {})])"
             )});
             input
@@ -98,13 +98,36 @@ async fn worker_rejects_invalid_or_duplicate_results_and_oversized_frames() {
 }
 
 #[tokio::test]
+async fn worker_rejects_legacy_start_before_evaluating_user_source() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut child = worker();
+        let mut input = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(ready, json!({"type":"ready","version":PROTOCOL_VERSION}));
+        let start = json!({"type":"start","version":1,"request":request(
+            "console.log('source evaluated'); return await fs.readDir('.');"
+        )});
+        input
+            .write_all(format!("{start}\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(lines.next_line().await.unwrap().is_none());
+        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+    })
+    .await
+    .expect("legacy start rejection hung");
+}
+
+#[tokio::test]
 async fn worker_accepts_out_of_order_completion_for_known_ids() {
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut child = worker();
         let mut input = child.stdin.take().unwrap();
         let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         lines.next_line().await.unwrap().unwrap();
-        let start = json!({"type":"start","version":1,"request":request(
+        let start = json!({"type":"start","version":PROTOCOL_VERSION,"request":request(
             "return await Promise.all([tools.call('one', {}),tools.call('two', {})])"
         )});
         input
@@ -141,6 +164,7 @@ async fn worker_preserves_every_bridge_error_kind_and_byte_metadata() {
         ErrorKind::Cancelled,
         ErrorKind::Protocol,
         ErrorKind::Tool,
+        ErrorKind::Native,
         ErrorKind::WorkerCrash,
     ] {
         for caught in [false, true] {
@@ -159,7 +183,8 @@ async fn worker_preserves_every_bridge_error_kind_and_byte_metadata() {
                 } else {
                     "return await tools.call('mock', {})"
                 };
-                let start = json!({"type":"start","version":1,"request":request(source)});
+                let start =
+                    json!({"type":"start","version":PROTOCOL_VERSION,"request":request(source)});
                 input
                     .write_all(format!("{start}\n").as_bytes())
                     .await
@@ -170,7 +195,7 @@ async fn worker_preserves_every_bridge_error_kind_and_byte_metadata() {
                 let mut error = CodeModeError::new(kind, "bridge rejected request");
                 error.actual_bytes = Some(1234);
                 error.limit_bytes = Some(1024);
-                let expected = serde_json::to_value(error).unwrap();
+                let mut expected = serde_json::to_value(error).unwrap();
                 let result =
                     json!({"type":"result","id":call["request"]["id"],"result":{"Err":expected}});
                 input
@@ -180,6 +205,15 @@ async fn worker_preserves_every_bridge_error_kind_and_byte_metadata() {
                 let finish: Value =
                     serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
                 assert_eq!(finish["type"], "finish", "{finish}");
+                if !caught {
+                    let source = &finish["result"]["Err"]["source"];
+                    assert_eq!(source["line"], 1, "{finish}");
+                    assert!(
+                        source["column"].as_u64().is_some_and(|column| column > 0),
+                        "{finish}"
+                    );
+                    expected["source"] = source.clone();
+                }
                 assert_eq!(
                     finish["result"][if caught { "Ok" } else { "Err" }],
                     expected,
@@ -203,7 +237,7 @@ async fn vm_interrupt_reports_timeout_without_parent_controller() {
         lines.next_line().await.unwrap().unwrap();
         let mut request = request("while(true) {}");
         request.limits.deadline_ms = 100;
-        let start = json!({"type":"start","version":1,"request":request});
+        let start = json!({"type":"start","version":PROTOCOL_VERSION,"request":request});
         input
             .write_all(format!("{start}\n").as_bytes())
             .await
@@ -221,6 +255,13 @@ async fn vm_interrupt_reports_timeout_without_parent_controller() {
 struct Never;
 #[async_trait]
 impl ToolBridge for Never {
+    async fn native(
+        &self,
+        _: &BridgeRequestContext,
+        _: NativeRequest,
+    ) -> Result<Value, CodeModeError> {
+        panic!("unexpected native request")
+    }
     async fn list(&self, _: &BridgeRequestContext, _: Value) -> Result<Value, ToolError> {
         pending().await
     }
@@ -235,7 +276,7 @@ impl ToolBridge for Never {
 #[cfg(unix)]
 #[tokio::test]
 async fn parent_rejects_malformed_duplicate_out_of_order_and_excess_messages() {
-    let ready = json!({"type":"ready","version":1}).to_string();
+    let ready = json!({"type":"ready","version":PROTOCOL_VERSION}).to_string();
     let tool = |id| {
         json!({"type":"request","request":{"id":id,"operation":{"op":"list","cursor":null}}})
             .to_string()
@@ -243,7 +284,7 @@ async fn parent_rejects_malformed_duplicate_out_of_order_and_excess_messages() {
     let finish = json!({"type":"finish","result":{"Ok":42}}).to_string();
     let mut cases = vec![
         (
-            json!({"type":"ready","version":2}).to_string(),
+            json!({"type":"ready","version":PROTOCOL_VERSION + 1}).to_string(),
             vec![],
             ErrorKind::Protocol,
         ),

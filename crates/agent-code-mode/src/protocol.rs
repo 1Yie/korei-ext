@@ -1,10 +1,14 @@
 use crate::{
     types::check_bytes, BridgeOperation, CodeModeError, CodeModeRequest, ConsoleEntry, ErrorKind,
+    NativeRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, Write};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+
+/// Wire contract required by the Host and its paired native-capable worker.
+pub const PROTOCOL_VERSION: u8 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -12,6 +16,7 @@ pub(crate) enum Operation {
     List { cursor: Value },
     Describe { name: String },
     Call { name: String, args: Value },
+    Native { request: NativeRequest },
 }
 
 impl Operation {
@@ -20,6 +25,12 @@ impl Operation {
             Self::List { .. } => BridgeOperation::List,
             Self::Describe { .. } => BridgeOperation::Describe,
             Self::Call { .. } => BridgeOperation::Call,
+            Self::Native { request } => match request {
+                NativeRequest::ReadDir { .. } => BridgeOperation::FsReadDir,
+                NativeRequest::ReadText { .. } => BridgeOperation::FsReadText,
+                NativeRequest::WriteText { .. } => BridgeOperation::FsWriteText,
+                NativeRequest::Run { .. } => BridgeOperation::ProcessRun,
+            },
         }
     }
 
@@ -28,6 +39,7 @@ impl Operation {
             Self::List { .. } => ("list", None),
             Self::Describe { name } => ("describe", Some(name.clone())),
             Self::Call { name, .. } => ("call", Some(name.clone())),
+            Self::Native { request } => (request.name(), None),
         }
     }
 }

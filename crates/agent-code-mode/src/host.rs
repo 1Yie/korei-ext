@@ -3,7 +3,8 @@ use crate::{
     protocol::{self, bounded_json, Operation, ParentFrame, WorkerFrame},
     types::check_bytes,
     BridgeRequestContext, CallSummary, CodeModeError, CodeModeRequest, CodeModeResponse,
-    ControllerStopCause, ErrorKind, ExecutionEvent, ExecutionObserver, ProcessEndpoint, ToolError,
+    ControllerStopCause, ErrorKind, ExecutionEvent, ExecutionObserver, NativeRequest,
+    ProcessEndpoint, ToolError,
 };
 use agent_tool::schema::{self, BoundedValidator};
 use async_trait::async_trait;
@@ -56,6 +57,12 @@ pub trait ToolBridge: Send + Sync {
         name: &str,
         args: Value,
     ) -> Result<Value, ToolError>;
+    /// Execute a capability directly, with Host-owned authorization and resource limits.
+    async fn native(
+        &self,
+        context: &BridgeRequestContext,
+        request: NativeRequest,
+    ) -> Result<Value, CodeModeError>;
 }
 
 fn schema_error(error: schema::ValidationError) -> ToolError {
@@ -142,6 +149,14 @@ async fn invoke(
     limit: usize,
 ) -> Result<InvocationValue, CodeModeError> {
     let value = match operation {
+        Operation::Native { request } => {
+            request.validate()?;
+            bounded_json(&request, limit, "native arguments")?;
+            let value = bridge.native(context, request.clone()).await?;
+            bounded_json(&value, limit, "native result")?;
+            request.validate_result(&value)?;
+            value
+        }
         Operation::List { cursor } => {
             bounded_json(&cursor, limit, "cursor")?;
             bridge.list(context, cursor).await?
@@ -164,7 +179,7 @@ async fn invoke(
             });
         }
     };
-    bounded_json(&value, limit, "tool result")?;
+    bounded_json(&value, limit, "bridge result")?;
     Ok(InvocationValue::Complete(value))
 }
 
@@ -255,8 +270,19 @@ async fn run<'a>(
     let mut output = BufReader::new(output);
     let mut bytes = Vec::new();
     match protocol::read_async(&mut output, &mut bytes, limits.max_frame_bytes).await? {
-        WorkerFrame::Ready { version: 1 } => {}
-        _ => return Err(protocol::protocol("expected version 1 ready frame")),
+        WorkerFrame::Ready { version } if version == protocol::PROTOCOL_VERSION => {}
+        WorkerFrame::Ready { version } => {
+            return Err(protocol::protocol(format!(
+                "worker protocol version mismatch: expected {}, received {version}",
+                protocol::PROTOCOL_VERSION,
+            )));
+        }
+        _ => {
+            return Err(protocol::protocol(format!(
+                "expected version {} ready frame",
+                protocol::PROTOCOL_VERSION,
+            )))
+        }
     }
     // Metadata remains exclusively in the parent.
     let wire_request = CodeModeRequest {
@@ -268,7 +294,7 @@ async fn run<'a>(
     protocol::write_async(
         &mut input,
         &ParentFrame::Start {
-            version: 1,
+            version: protocol::PROTOCOL_VERSION,
             request: wire_request,
         },
         limits.max_frame_bytes,
@@ -309,7 +335,7 @@ async fn run<'a>(
                         if let Operation::Call { name, .. } | Operation::Describe { name } = &tool_request.operation {
                             if name.is_empty() || name.len() > 1024 { return Err(protocol::protocol("invalid tool name")); }
                         }
-                        bounded_json(&tool_request.operation, limits.max_result_bytes, "tool request")?;
+                        bounded_json(&tool_request.operation, limits.max_result_bytes, "bridge request")?;
                         let context = BridgeRequestContext {
                             request_id: tool_request.id,
                             operation: tool_request.operation.kind(),
@@ -590,6 +616,13 @@ mod tests {
 
     #[async_trait]
     impl ToolBridge for TestBridge {
+        async fn native(
+            &self,
+            _: &BridgeRequestContext,
+            _: NativeRequest,
+        ) -> Result<Value, CodeModeError> {
+            panic!("unexpected native request")
+        }
         async fn list(&self, _: &BridgeRequestContext, _: Value) -> Result<Value, ToolError> {
             unreachable!()
         }
@@ -614,6 +647,43 @@ mod tests {
         cancel: oneshot::Sender<()>,
     }
 
+    #[tokio::test]
+    async fn native_invocation_validates_before_entering_host_bridge() {
+        let bridge = TestBridge::default();
+        for request in [
+            NativeRequest::ReadText {
+                path: "bad\0path".into(),
+            },
+            NativeRequest::WriteText {
+                path: "out".into(),
+                content: "\0".into(),
+            },
+            NativeRequest::Run {
+                options: crate::ProcessOptions {
+                    program: "sh".into(),
+                    args: vec![],
+                    cwd: None,
+                    timeout_ms: Some(0),
+                },
+            },
+        ] {
+            let operation = Operation::Native { request };
+            let context = BridgeRequestContext {
+                request_id: 1,
+                operation: operation.kind(),
+            };
+            let result = invoke(&bridge, &context, operation, 4096).await;
+            assert!(matches!(
+                result,
+                Err(CodeModeError {
+                    kind: ErrorKind::Native,
+                    ..
+                })
+            ));
+        }
+        assert_eq!(bridge.calls.load(Ordering::SeqCst), 0);
+    }
+
     fn execution_fixture(budget: SchemaBudget, bridge: Arc<TestBridge>) -> ExecutionFixture {
         let (stdin, input) = tokio::io::duplex(8192);
         let (stdout, mut output) = tokio::io::duplex(8192);
@@ -630,9 +700,15 @@ mod tests {
             let mut input = BufReader::new(input);
             let mut bytes = Vec::new();
             let limit = crate::types::HARD_FRAME_BYTES;
-            protocol::write_async(&mut output, &WorkerFrame::Ready { version: 1 }, limit)
-                .await
-                .unwrap();
+            protocol::write_async(
+                &mut output,
+                &WorkerFrame::Ready {
+                    version: protocol::PROTOCOL_VERSION,
+                },
+                limit,
+            )
+            .await
+            .unwrap();
             let _: ParentFrame = protocol::read_async(&mut input, &mut bytes, limit)
                 .await
                 .unwrap();

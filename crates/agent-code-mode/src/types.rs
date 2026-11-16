@@ -120,7 +120,17 @@ pub enum ErrorKind {
     Cancelled,
     Protocol,
     Tool,
+    Native,
     WorkerCrash,
+}
+
+/// One-based coordinates in the submitted JavaScript async body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceLocation {
+    pub line: u32,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub column: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -132,6 +142,8 @@ pub struct CodeModeError {
     pub actual_bytes: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub limit_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub source: Option<SourceLocation>,
 }
 
 impl CodeModeError {
@@ -149,6 +161,7 @@ impl CodeModeError {
             message,
             actual_bytes: None,
             limit_bytes: None,
+            source: None,
         }
     }
 
@@ -156,7 +169,153 @@ impl CodeModeError {
         let mut bounded = Self::new(self.kind, self.message);
         bounded.actual_bytes = self.actual_bytes;
         bounded.limit_bytes = self.limit_bytes;
+        bounded.source = self.source;
         bounded
+    }
+}
+
+/// Host-mediated capabilities, independent of the external tool registry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "capability", deny_unknown_fields)]
+pub enum NativeRequest {
+    #[serde(rename = "fs.readDir")]
+    ReadDir { path: String },
+    #[serde(rename = "fs.readText")]
+    ReadText { path: String },
+    #[serde(rename = "fs.writeText")]
+    WriteText { path: String, content: String },
+    #[serde(rename = "process.run")]
+    Run { options: ProcessOptions },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessOptions {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_present"
+    )]
+    pub cwd: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_present"
+    )]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProcessOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub signal: Option<String>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_present"
+    )]
+    pub stdout_truncated: Option<bool>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        default,
+        deserialize_with = "deserialize_present"
+    )]
+    pub stderr_truncated: Option<bool>,
+}
+
+fn deserialize_present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+impl NativeRequest {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ReadDir { .. } => "fs.readDir",
+            Self::ReadText { .. } => "fs.readText",
+            Self::WriteText { .. } => "fs.writeText",
+            Self::Run { .. } => "process.run",
+        }
+    }
+
+    /// Validate request structure; the Host independently enforces permissions and quotas.
+    pub fn validate(&self) -> Result<(), CodeModeError> {
+        let text = |label: &str, value: &str, allow_empty: bool| {
+            if value.contains('\0') || (!allow_empty && value.is_empty()) {
+                Err(CodeModeError::new(
+                    ErrorKind::Native,
+                    format!(
+                        "{label} must be {}NUL-free text",
+                        if allow_empty { "" } else { "nonempty " }
+                    ),
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        match self {
+            Self::ReadDir { path } | Self::ReadText { path } => text("path", path, false),
+            Self::WriteText { path, content } => {
+                text("path", path, false)?;
+                text("content", content, true)
+            }
+            Self::Run { options } => {
+                text("program", &options.program, false)?;
+                for arg in &options.args {
+                    text("argument", arg, true)?;
+                }
+                if let Some(cwd) = &options.cwd {
+                    text("cwd", cwd, false)?;
+                }
+                if options
+                    .timeout_ms
+                    .is_some_and(|ms| ms == 0 || ms > 9_007_199_254_740_991)
+                {
+                    return Err(CodeModeError::new(
+                        ErrorKind::Native,
+                        "timeoutMs must be a positive safe integer",
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn validate_result(&self, value: &Value) -> Result<(), CodeModeError> {
+        let valid = match self {
+            Self::ReadDir { .. } => value.as_array().is_some_and(|entries| {
+                entries.iter().all(|entry| {
+                    entry.as_str().is_some_and(|name| {
+                        !name.is_empty()
+                            && name != "."
+                            && name != ".."
+                            && !name.contains(['/', '\0'])
+                    })
+                })
+            }),
+            Self::ReadText { .. } => value.is_string(),
+            Self::WriteText { .. } => value.is_null(),
+            Self::Run { .. } => {
+                value.get("exitCode").is_some()
+                    && serde_json::from_value::<ProcessOutput>(value.clone()).is_ok()
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(CodeModeError::new(
+                ErrorKind::Native,
+                format!("invalid {} result", self.name()),
+            ))
+        }
     }
 }
 
@@ -181,6 +340,10 @@ pub enum BridgeOperation {
     List,
     Describe,
     Call,
+    FsReadDir,
+    FsReadText,
+    FsWriteText,
+    ProcessRun,
 }
 
 /// Parent-validated correlation, never guest-supplied authorization.

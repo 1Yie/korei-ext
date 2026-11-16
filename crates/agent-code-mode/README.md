@@ -1,11 +1,16 @@
 # agent-code-mode
 
 A QuickJS JavaScript async-body prototype with a one-execution worker process
-and a parent-owned asynchronous tool bridge. The host supplies Sandbox launch,
+and parent-owned asynchronous native capabilities and external tools. The host supplies Sandbox launch,
 the Kernel gateway, audit, artifacts, and workspace CoW integration. OS
 containment requires those integrations and their own end-to-end verification.
 
 ## Host Contract
+
+The Host and paired worker require protocol version 2, defined by
+[`PROTOCOL_VERSION`](src/protocol.rs). Deploy the matching worker alongside the
+Host. Both sides reject version mismatches before sending or evaluating user
+source.
 
 The single `execute` entry point takes ownership of a `ProcessEndpoint` and an
 explicit `SchemaBudget` handle. The host creates one budget for its schema
@@ -67,6 +72,21 @@ the same context with `BridgeOperation::Call`; preparation is not an actual tool
 dispatch. Explicit descriptions use `BridgeOperation::Describe`. The Host maps
 these IDs to trusted execution/call identities and owns actual-dispatch counts.
 The context carries no guest-provided authorization fields.
+
+`native(context, request: NativeRequest)` directly handles `fs.readDir`,
+`fs.readText`, `fs.writeText`, and `process.run`. Native requests bypass
+`list`/`describe`/`call`, registry schemas, and schema-compute jobs. The controller
+validates their typed arguments and result shapes; the Host independently
+enforces paths, permissions, process launch, quotas, and cancellation/drain.
+`NativeRequest`, `ProcessOptions`, and `ProcessOutput` in the
+[request types](src/types.rs) define the exact serialized contracts and reject
+unknown fields. A process starts only through the Host's explicit program and
+argument-vector implementation; the Runtime creates no shell.
+
+Native context operations are `FsReadDir`, `FsReadText`, `FsWriteText`, and
+`ProcessRun`. Their call-summary `operation` strings are the corresponding
+JavaScript capability names, with `name: null`. External-tool summaries retain
+`list`/`describe`/`call` and their existing names.
 
 `describe(context, name)` returns the current registry description:
 
@@ -133,19 +153,42 @@ after confirming durable terminal state.
 The source is an async function body with top-level `return` and `await`:
 
 ```javascript
-const results = await Promise.allSettled([
-  tools.call("registry.original-name", {value: 1}),
-  tools.call("registry.original-name", {value: 2})
-]);
-return results;
+const names = await fs.readDir(".");
+const selected = names.filter(name => name.endsWith(".txt")).sort();
+const contents = await Promise.all(selected.map(name => fs.readText(name)));
+await fs.writeText("summary.json", JSON.stringify(contents));
+const result = await process.run({program: "git", args: ["status", "--short"], cwd: "."});
+return {selected, result};
 ```
+
+The frozen, non-writable globals expose:
+
+| API | Fulfilled Value |
+|---|---|
+| `fs.readDir(path)` | `string[]` of immediate child names, without recursion |
+| `fs.readText(path)` | UTF-8 text as a string |
+| `fs.writeText(path, content)` | `null` |
+| `process.run({program, args?, cwd?, timeoutMs?})` | `{stdout, stderr, exitCode, signal?, stdoutTruncated?, stderrTruncated?}` |
+
+Each API returns a promise. Argument errors throw a JavaScript `TypeError`
+before sending a request. Paths and programs are nonempty strings; content
+and argument-vector entries allow empty strings. All request strings reject
+NUL. Process options reject unknown properties, accessors, non-string
+arguments, and a timeout that is not a positive safe integer. Host process
+limits also apply when `timeoutMs` is omitted. `exitCode` is a number or null;
+a nonzero exit is an inspectable result. Launch, permission, and timeout
+failures reject the promise with a structured `CodeModeError`.
+Filtering, traversal, JSON, and array operations execute in QuickJS.
 
 `tools.list({cursor: null})`, `tools.describe(name)`, and
 `tools.call(name, args)` use bounded JSON requests to the parent. A tool failure
 rejects its own promise, including its structured `kind`. Console methods
 `log`/`info` and `warn`/`error` produce framed stdout/stderr entries.
-The VM exports no Node/Deno, filesystem, process, environment, network, or
-module-loading host APIs. `eval`, `Function`, and synchronous, async, and
+These external-tool APIs coexist with native capabilities, for example
+`await tools.call("registry.original-name", {value: await fs.readText("input.txt")})`.
+The VM's host APIs consist of these bounded capabilities, external tools, and
+console. Node/Deno globals, ambient OS access, environment, network, `require`,
+and module loading are unavailable. `eval`, `Function`, and synchronous, async, and
 generator function-constructor paths reject dynamic code. Each worker
 constructs a new runtime and exits after one execution.
 
@@ -159,8 +202,10 @@ A body without a returned value yields JSON null.
 source, frames, results, output, console bytes/entries, total requests,
 pending requests, active bridge futures, memory, stack, and deadline.
 The pending limit bounds both queued and active requests. The total request
-limit includes list/describe/call; a call's internal schema lookup occupies its
-existing concurrency slot.
+limit (`max_tool_calls`) includes every native request and list/describe/call;
+a tool call's internal schema lookup occupies its existing concurrency slot.
+Native requests share the same pending/concurrent, frame/result/output,
+cancellation, observer, and completion paths.
 
 The [VM allocator](src/allocator.rs) delegates allocation to rquickjs's
 `RustAllocator` and accounts for each requested layout, including aligned
@@ -191,7 +236,15 @@ exception immediately. There are no worker timers or detached worker tasks.
 `CodeModeResponse` contains output or a structured error, console entries, call
 summaries, and duration. Byte overflow reports actual/limit byte counts; for
 an incoming frame, actual is the observed size when reading stops.
-Call summaries cover protocol list/describe/call requests, including preparation
+`CodeModeError.source`, when available, contains a one-based user-source `line`
+and optional one-based `column`. The VM evaluates the async-body wrapper under
+a distinct filename and removes its single leading line from QuickJS locations.
+Bridge rejections retain the requesting JavaScript call site. Only user-source
+frames are exposed, within a bounded stack scan. Primitive throws, missing
+stacks, wrapper-only parse locations, and controller-generated errors can lack
+source coordinates.
+
+Call summaries cover native and protocol list/describe/call requests, including preparation
 failures, and retain identifiers, errors, and durations rather than raw tool
 results. The host gateway owns actual-dispatch audit counters.
 
@@ -208,7 +261,10 @@ nice -n 10 cargo clippy --locked -p agent-code-mode --all-targets -- -D warnings
 
 The tests use mock bridges and exercise real child processes, bounded
 parallelism, independent failures, resource exhaustion, cancellation/reaping,
-malformed protocols, and VM isolation. Controlled blocking work verifies shared
+malformed protocols, and VM isolation. Native tests verify direct typed dispatch
+with tool-registry callbacks forbidden, strict parameters and user-source
+coordinates, process exit results, mixed requests, and shared resource bounds.
+Controlled blocking work verifies shared
 budget ownership across cancellation, Drop, queued abort, and subsequent
 executions. Fake process adapters verify supervision during worker I/O and
 pending callbacks. Allocator tests cover layout accounting, overflow,

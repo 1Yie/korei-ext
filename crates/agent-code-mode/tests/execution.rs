@@ -77,6 +77,13 @@ impl Drop for Active<'_> {
 
 #[async_trait]
 impl ToolBridge for Mock {
+    async fn native(
+        &self,
+        _: &BridgeRequestContext,
+        _: NativeRequest,
+    ) -> Result<Value, CodeModeError> {
+        panic!("unexpected native request")
+    }
     async fn list(&self, _: &BridgeRequestContext, cursor: Value) -> Result<Value, ToolError> {
         Ok(if cursor.is_null() {
             json!({"tools":["mock.echo"], "cursor":1})
@@ -207,6 +214,13 @@ async fn bridge_can_borrow_turn_owned_state() {
     }
     #[async_trait]
     impl ToolBridge for Borrowed<'_> {
+        async fn native(
+            &self,
+            _: &BridgeRequestContext,
+            _: NativeRequest,
+        ) -> Result<Value, CodeModeError> {
+            panic!("unexpected native request")
+        }
         async fn list(
             &self,
             context: &BridgeRequestContext,
@@ -492,6 +506,13 @@ async fn invalidated_execution_prevents_validated_call_dispatch() {
     }
     #[async_trait]
     impl ToolBridge for Described {
+        async fn native(
+            &self,
+            _: &BridgeRequestContext,
+            _: NativeRequest,
+        ) -> Result<Value, CodeModeError> {
+            panic!("unexpected native request")
+        }
         async fn list(&self, _: &BridgeRequestContext, _: Value) -> Result<Value, ToolError> {
             unreachable!()
         }
@@ -657,6 +678,13 @@ async fn limit_matrix_rejects_overflow_with_measured_byte_counts() {
     }
     #[async_trait]
     impl ToolBridge for ReturnedJson {
+        async fn native(
+            &self,
+            _: &BridgeRequestContext,
+            _: NativeRequest,
+        ) -> Result<Value, CodeModeError> {
+            panic!("unexpected native request")
+        }
         async fn list(&self, _: &BridgeRequestContext, _: Value) -> Result<Value, ToolError> {
             Ok(self.value.clone())
         }
@@ -842,8 +870,8 @@ async fn host_apis_imports_metadata_and_execution_state_are_isolated() {
     let response = evaluate(
         request(
             r#"
-        return ["process","require","module","Buffer","fetch","WebSocket","Deno",
-                "Bun","std","os","fs","env","metadata","__request"]
+        return ["require","module","Buffer","fetch","WebSocket","Deno",
+                "Bun","std","os","env","metadata","__request"]
             .map(name => [name, typeof globalThis[name]]);
     "#,
         ),
@@ -889,6 +917,13 @@ async fn shared_schema_preparation_rejects_invalid_contracts_before_side_effects
     }
     #[async_trait]
     impl ToolBridge for SchemaBridge {
+        async fn native(
+            &self,
+            _: &BridgeRequestContext,
+            _: NativeRequest,
+        ) -> Result<Value, CodeModeError> {
+            panic!("unexpected native request")
+        }
         async fn list(&self, _: &BridgeRequestContext, _: Value) -> Result<Value, ToolError> {
             unreachable!()
         }

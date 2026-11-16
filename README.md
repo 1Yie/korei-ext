@@ -5,7 +5,7 @@ kernel.
 
 | crate | what it is |
 |---|---|
-| [`agent-code-mode`](crates/agent-code-mode/README.md) | bounded JavaScript worker and host-mediated tool bridge |
+| [`agent-code-mode`](crates/agent-code-mode/README.md) | bounded JavaScript worker with host-mediated native capabilities and external tools |
 | `agent-tools-fs` | read, search and edit files in a workspace |
 | `agent-tools-shell` | run commands and keep background services up |
 | `agent-tools-web` | fetch and search the web |
