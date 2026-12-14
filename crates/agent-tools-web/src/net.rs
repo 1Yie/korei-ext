@@ -118,7 +118,13 @@ pub async fn validate_url(url: &Url) -> Result<(), ToolError> {
         .ok_or_else(|| ToolError::Args("URL has no host".into()))?;
     let port = url.port_or_known_default().unwrap_or(443);
 
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    // URL host strings retain IPv6 brackets. Validate literals locally,
+    // before any resolver or proxy can reinterpret them as names.
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
         if !is_public_ip(&ip) {
             return Err(ToolError::Failed(format!(
                 "refused: '{host}' is a private/reserved address"

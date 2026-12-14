@@ -472,6 +472,7 @@ mod platform {
         name: &Path,
         native: bool,
     ) -> io::Result<(File, bool)> {
+        let length = source.metadata()?.len();
         #[cfg(target_os = "macos")]
         if native {
             let (parent, name) = target.parent(name)?;
@@ -504,7 +505,6 @@ mod platform {
         use std::io::{Read, Seek, SeekFrom, Write};
         let mut input = source.try_clone()?;
         input.seek(SeekFrom::Start(0))?;
-        let length = input.metadata()?.len();
         let mut input = input.take(length);
         let mut output = &file;
         let mut buffer = [0; 65536];

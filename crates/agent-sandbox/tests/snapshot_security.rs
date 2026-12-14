@@ -428,6 +428,66 @@ fn preparation_budgets_fail_without_partial_storage_or_host_changes() {
 }
 
 #[test]
+fn fallback_copy_volume_can_be_twice_the_source_byte_budget() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("source");
+    let storage = root.join("storage");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&storage).unwrap();
+    fs::set_permissions(&storage, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(source.join("file"), b"data").unwrap();
+
+    let budget = SnapshotBudget {
+        max_bytes: 4,
+        max_entries: 32,
+        max_depth: 4,
+    };
+    let snapshot =
+        WorkspaceSnapshot::prepare(&[source], &storage, budget, SnapshotPreference::PrivateCopy)
+            .unwrap();
+    let stats = snapshot.stats();
+    assert_eq!(stats.prepared_bytes, 8);
+}
+
+#[test]
+fn source_byte_budget_is_aggregate_across_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    let storage = root.join("storage");
+    for path in [&first, &second, &storage] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::set_permissions(&storage, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(first.join("file"), b"aa").unwrap();
+    fs::write(second.join("file"), b"bb").unwrap();
+    let error = match WorkspaceSnapshot::prepare(
+        &[first.clone(), second.clone()],
+        &storage,
+        SnapshotBudget {
+            max_bytes: 3,
+            max_entries: 32,
+            max_depth: 4,
+        },
+        SnapshotPreference::PrivateCopy,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("aggregate source budget should reject the second root"),
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("snapshot source byte budget exceeded"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read_dir(&storage).unwrap().count(), 0);
+    assert_eq!(fs::read(first.join("file")).unwrap(), b"aa");
+    assert_eq!(fs::read(second.join("file")).unwrap(), b"bb");
+}
+
+#[test]
 fn appended_roots_keep_old_leases_bounded_and_publish_in_one_snapshot() {
     let (_temp, source, storage) = setup();
     fs::write(source.join("file"), b"before").unwrap();
@@ -509,7 +569,7 @@ fn append_failure_preserves_roots_budget_and_private_material() {
             &[source.clone()],
             &storage,
             SnapshotBudget {
-                max_bytes: if bytes_budget { 6 } else { 100 },
+                max_bytes: if bytes_budget { 3 } else { 100 },
                 max_entries: if bytes_budget { 100 } else { 3 },
                 max_depth: 8,
             },
@@ -1007,4 +1067,23 @@ fn native_unix_names_survive_without_lossy_conversion() {
             & 0o777,
         0o750
     );
+}
+
+#[test]
+fn sealed_images_are_bounded_and_independent_of_later_host_edits() {
+    let (_temp, source, storage) = setup();
+    fs::write(source.join("data"), b"old").unwrap();
+    let mut snapshot = prepare(&source, &storage, SnapshotPreference::PrivateCopy);
+    assert!(snapshot.file_images(0, 3).is_err());
+    let lease = snapshot.lease().unwrap();
+    let root = lease.roots().next().unwrap();
+    lease.write_file(root, Path::new("data"), b"new").unwrap();
+    drop(lease);
+    snapshot.seal().unwrap();
+    assert!(snapshot.file_images(0, 2).is_err());
+    snapshot.publish(|| false).unwrap();
+    fs::write(source.join("data"), b"user").unwrap();
+    let pair = snapshot.file_images(0, 3).unwrap().unwrap();
+    assert_eq!(pair.before.unwrap(), b"old");
+    assert_eq!(pair.after.unwrap(), b"new");
 }

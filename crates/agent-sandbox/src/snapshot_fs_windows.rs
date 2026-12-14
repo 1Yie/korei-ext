@@ -687,8 +687,8 @@ pub(crate) fn clone_into(
     native: bool,
 ) -> io::Result<(File, bool)> {
     use std::io::{Read, Seek, SeekFrom, Write};
-    let output = target.create(name)?;
     let length = source.metadata()?.len();
+    let output = target.create(name)?;
     let mut cloned = 0;
     if native && length > 0 {
         let mut filesystem = [0u16; 32];

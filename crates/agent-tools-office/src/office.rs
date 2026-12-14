@@ -1047,7 +1047,7 @@ fn check_exec_arg(arg: &str) -> Result<(), ToolError> {
     if has_parent {
         return Err(ToolError::PathEscape(arg.to_string()));
     }
-    if arg.starts_with('/') && std::path::Path::new(arg).exists() {
+    if std::path::Path::new(arg).is_absolute() && std::path::Path::new(arg).exists() {
         return Err(ToolError::PathEscape(arg.to_string()));
     }
     Ok(())
@@ -1201,7 +1201,8 @@ mod tests {
         assert!(check_exec_arg("deck.pptx").is_ok());
         assert!(check_exec_arg("../secret.docx").is_err());
         assert!(check_exec_arg("assets/../../x").is_err());
-        assert!(check_exec_arg("/etc/hostname").is_err());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        assert!(check_exec_arg(file.path().to_str().unwrap()).is_err());
     }
 
     /// A prepared view must hand officecli its private file, not the host

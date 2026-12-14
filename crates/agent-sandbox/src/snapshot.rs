@@ -13,6 +13,8 @@ use anyhow::{bail, Context, Result};
 use crate::snapshot_fs::{clone_into, regular, Dir};
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
+const SNAPSHOT_SYNC_BATCH_FILES: usize = 64;
+const SNAPSHOT_SYNC_WORKERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotPreference {
@@ -20,10 +22,14 @@ pub enum SnapshotPreference {
     PrivateCopy,
 }
 
-/// Preparation limits, measured as logical bytes across baseline and working
-/// copies. These limits do not enforce disk usage after execution starts.
+/// Preparation limit for the aggregate source roots.
+///
+/// The private baseline and working trees each represent this source, so
+/// fallback full-copy bytes are bounded by twice this limit. Neither limit
+/// enforces disk usage after execution starts.
 #[derive(Debug, Clone, Copy)]
 pub struct SnapshotBudget {
+    /// Aggregate logical file bytes across all source roots.
     pub max_bytes: u64,
     pub max_entries: u64,
     pub max_depth: usize,
@@ -33,6 +39,7 @@ pub struct SnapshotBudget {
 pub struct SnapshotStats {
     pub native_cow_files: u64,
     pub private_copy_files: u64,
+    /// Logical bytes represented by the baseline and working trees.
     pub prepared_bytes: u64,
     pub prepared_entries: u64,
 }
@@ -68,6 +75,13 @@ pub struct RetainedEntry {
     pub directory: bool,
     pub identity: (u64, u64),
     pub mode: u32,
+}
+
+/// Bytes of one sealed file change, read from pinned private roots. An absent
+/// side denotes creation or deletion, never an I/O failure.
+pub struct FileImages {
+    pub before: Option<Vec<u8>>,
+    pub after: Option<Vec<u8>>,
 }
 
 /// A private snapshot directory that survives the in-memory owner.
@@ -128,6 +142,7 @@ struct Entry {
     directory: bool,
     identity: (u64, u64),
     mode: u32,
+    size: u64,
 }
 
 struct Root {
@@ -888,7 +903,8 @@ fn prepare_batch(
         let base = container.mkdir(Path::new(&format!("baseline-{index}")))?;
         let work = container.mkdir(Path::new(&format!("working-{index}")))?;
         stop_if_cancelled(cancel)?;
-        let mut original = inventory_until(&source, budget, cancel)?;
+        let mut source_bytes = stats.prepared_bytes / 2;
+        let mut original = inventory_until(&source, budget, cancel, &mut source_bytes)?;
         copy_tree(
             &source,
             &base,
@@ -896,10 +912,12 @@ fn prepare_batch(
             budget,
             preference,
             stats,
+            Some(&mut source_bytes),
             cancel,
         )?;
         stop_if_cancelled(cancel)?;
-        let mut working_inventory = inventory_until(&base, budget, cancel)?;
+        let mut _working_bytes = 0;
+        let mut working_inventory = inventory_until(&base, budget, cancel, &mut _working_bytes)?;
         copy_tree(
             &base,
             &work,
@@ -907,6 +925,7 @@ fn prepare_batch(
             budget,
             preference,
             stats,
+            None,
             cancel,
         )?;
         // The hook sits after the private copies so a test can move the live
@@ -915,18 +934,8 @@ fn prepare_batch(
         if !copied_tree_matches(&base, &original, budget)? {
             bail!("snapshot baseline does not match the committed inventory");
         }
-        // The baseline is the immutable cut. A later edit to the live tree is
-        // the next version, not a torn copy, and publish still refuses to
-        // overwrite a path whose live bytes no longer match this cut.
-        match tree_equal(&source, &base, &original, budget) {
-            Ok(true) => {}
-            Ok(false) => tracing::info!(
-                "snapshot committed while the live source moved; the private baseline stays immutable"
-            ),
-            Err(error) => tracing::info!(
-                "snapshot committed without a live-tree match: {error:#}"
-            ),
-        }
+        // The baseline is the immutable cut. Publication checks each changed
+        // source path against it, so preparation need not reread every file.
         let identity = source.identity()?;
         let root_mode = mode(&source.metadata()?);
         private.roots.values.push(Root {
@@ -1198,6 +1207,33 @@ impl WorkspaceSnapshot {
         Ok(&self.changes)
     }
 
+    /// Read a file pair by sealed diff index for change tracking. Directory
+    /// entries have no images. Each side is independently bounded; callers
+    /// should keep only applied changes and never infer content from the
+    /// original workspace, which can already have changed again.
+    pub fn file_images(&self, index: usize, max_bytes: usize) -> Result<Option<FileImages>> {
+        let change = self.diff()?.get(index).context("unknown snapshot change")?;
+        let root = &self.private.roots[change.root.0];
+        let read = |dir: &Dir| -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            dir.read(&change.path)?
+                .take((max_bytes as u64).saturating_add(1))
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > max_bytes {
+                bail!("snapshot file exceeds tracking budget");
+            }
+            Ok(bytes)
+        };
+        use ChangeKind::*;
+        let (before, after) = match change.kind {
+            CreateFile => (None, Some(read(&root.working)?)),
+            ModifyFile => (Some(read(&root.baseline)?), Some(read(&root.working)?)),
+            DeleteFile => (Some(read(&root.baseline)?), None),
+            _ => return Ok(None),
+        };
+        Ok(Some(FileImages { before, after }))
+    }
+
     /// Cancellation is honored before the first host mutation. Once publishing
     /// starts the host receives every partial result and recovery location.
     pub fn publish(&mut self, cancelled: impl Fn() -> bool) -> Result<PublishReport> {
@@ -1245,6 +1281,7 @@ impl WorkspaceSnapshot {
                         directory: true,
                         identity: dir.identity()?,
                         mode: mode(&dir.metadata()?),
+                        size: 0,
                     })
                 }) {
                     Ok(entry) => {
@@ -1468,6 +1505,7 @@ impl WorkspaceSnapshot {
                             directory: entry.directory,
                             identity: entry.identity,
                             mode: entry.mode,
+                            size: 0,
                         },
                     )
                     .is_some()
@@ -1549,20 +1587,22 @@ fn stop_if_cancelled(cancel: &AtomicBool) -> Result<()> {
 }
 
 fn inventory(root: &Dir, budget: SnapshotBudget) -> Result<BTreeMap<PathBuf, Entry>> {
-    inventory_until(root, budget, &KEEP_GOING)
+    let mut source_bytes = 0;
+    inventory_until(root, budget, &KEEP_GOING, &mut source_bytes)
 }
 
 fn inventory_until(
     root: &Dir,
     budget: SnapshotBudget,
     cancel: &AtomicBool,
+    source_bytes: &mut u64,
 ) -> Result<BTreeMap<PathBuf, Entry>> {
     fn visit(
         dir: &Dir,
         prefix: &Path,
         map: &mut BTreeMap<PathBuf, Entry>,
         budget: SnapshotBudget,
-        bytes: &mut u64,
+        source_bytes: &mut u64,
         cancel: &AtomicBool,
     ) -> Result<()> {
         stop_if_cancelled(cancel)?;
@@ -1580,7 +1620,7 @@ fn inventory_until(
             {
                 bail!("snapshot entry/depth budget exceeded");
             }
-            let (identity, mode) = if directory {
+            let (identity, mode, size) = if directory {
                 let child = dir.child(Path::new(&name))?;
                 let identity = child.identity()?;
                 let mode = mode(&child.metadata()?);
@@ -1590,20 +1630,21 @@ fn inventory_until(
                         directory,
                         identity,
                         mode,
+                        size: 0,
                     },
                 );
-                visit(&child, &path, map, budget, bytes, cancel)?;
+                visit(&child, &path, map, budget, source_bytes, cancel)?;
                 continue;
             } else {
                 let file = dir.read(Path::new(&name))?;
                 let metadata = file.metadata()?;
-                *bytes = bytes
+                *source_bytes = source_bytes
                     .checked_add(metadata.len())
                     .context("snapshot byte count overflow")?;
-                if *bytes > budget.max_bytes {
-                    bail!("snapshot byte budget exceeded");
+                if *source_bytes > budget.max_bytes {
+                    bail!("snapshot source byte budget exceeded");
                 }
-                (file_identity(&file)?, mode(&metadata))
+                (file_identity(&file)?, mode(&metadata), metadata.len())
             };
             map.insert(
                 path,
@@ -1611,13 +1652,21 @@ fn inventory_until(
                     directory,
                     identity,
                     mode,
+                    size,
                 },
             );
         }
         Ok(())
     }
     let mut entries = BTreeMap::new();
-    visit(root, Path::new(""), &mut entries, budget, &mut 0, cancel)?;
+    visit(
+        root,
+        Path::new(""),
+        &mut entries,
+        budget,
+        source_bytes,
+        cancel,
+    )?;
     if entries
         .values()
         .any(|entry| entry.identity.0 != root.identity().map(|id| id.0).unwrap_or(u64::MAX))
@@ -1634,9 +1683,11 @@ fn copy_tree(
     budget: SnapshotBudget,
     preference: SnapshotPreference,
     stats: &mut SnapshotStats,
+    mut source_bytes: Option<&mut u64>,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let paths: Vec<PathBuf> = entries.keys().cloned().collect();
+    let mut pending_sync = Vec::with_capacity(SNAPSHOT_SYNC_BATCH_FILES);
     for path in paths {
         stop_if_cancelled(cancel)?;
         let entry = entries.get_mut(&path).context("snapshot entry missing")?;
@@ -1653,24 +1704,41 @@ fn copy_tree(
         }
         let mut attempts = 0;
         loop {
-            match copy_file(source, target, &path, entry, budget, preference, stats) {
-                Ok(native) => {
+            match copy_file(source, target, &path, entry, preference, stats) {
+                Ok((native, output)) => {
                     if native {
                         stats.native_cow_files += 1;
                     } else {
                         stats.private_copy_files += 1;
+                    }
+                    pending_sync.push(output);
+                    if pending_sync.len() == SNAPSHOT_SYNC_BATCH_FILES {
+                        sync_snapshot_files(&pending_sync)?;
+                        pending_sync.clear();
                     }
                     break;
                 }
                 Err(error) if attempts < 2 && source_churn(&error) => {
                     attempts += 1;
                     let _ = target.unlink(&path, false);
+                    let old_size = entry.size;
                     refresh_file_entry(source, &path, entry)?;
+                    if let Some(source_bytes) = source_bytes.as_deref_mut() {
+                        let next_source_bytes = source_bytes
+                            .checked_sub(old_size)
+                            .and_then(|bytes| bytes.checked_add(entry.size))
+                            .context("snapshot source byte count overflow")?;
+                        if next_source_bytes > budget.max_bytes {
+                            bail!("snapshot source byte budget exceeded");
+                        }
+                        *source_bytes = next_source_bytes;
+                    }
                 }
                 Err(error) => return Err(error),
             }
         }
     }
+    sync_snapshot_files(&pending_sync)?;
     for (path, entry) in entries.iter().rev() {
         if entry.directory {
             target
@@ -1682,27 +1750,65 @@ fn copy_tree(
     Ok(())
 }
 
+fn sync_snapshot_files(files: &[File]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let worker_count = files.len().min(SNAPSHOT_SYNC_WORKERS);
+    if worker_count == 1 {
+        return files[0].sync_all().context("sync snapshot file");
+    }
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..worker_count)
+            .map(|worker| {
+                scope.spawn(move || {
+                    for index in (worker..files.len()).step_by(worker_count) {
+                        files[index].sync_all()?;
+                    }
+                    Ok::<_, std::io::Error>(())
+                })
+            })
+            .collect();
+        let mut first_error = None;
+        let mut worker_panicked = false;
+        for worker in workers {
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) if first_error.is_none() => first_error = Some(error),
+                Ok(Err(_)) => {}
+                Err(_) => worker_panicked = true,
+            }
+        }
+        if worker_panicked {
+            bail!("snapshot file sync worker panicked");
+        }
+        if let Some(error) = first_error {
+            return Err(error).context("sync snapshot file");
+        }
+        Ok(())
+    })
+}
+
 fn copy_file(
     source: &Dir,
     target: &Dir,
     path: &Path,
     entry: &Entry,
-    budget: SnapshotBudget,
     preference: SnapshotPreference,
     stats: &mut SnapshotStats,
-) -> Result<bool> {
+) -> Result<(bool, File)> {
     let input = source.read(path)?;
     let before = input.metadata()?;
     if file_identity(&input)? != entry.identity {
         bail!("source file identity changed");
     }
+    if before.len() != entry.size {
+        bail!("source length changed during copy");
+    }
     let next_bytes = stats
         .prepared_bytes
         .checked_add(before.len())
         .context("byte overflow")?;
-    if next_bytes > budget.max_bytes {
-        bail!("snapshot preparation byte budget exceeded");
-    }
     let (output, native) = clone_into(
         &input,
         target,
@@ -1710,12 +1816,14 @@ fn copy_file(
         preference == SnapshotPreference::NativePreferred,
     )?;
     set_mode(&output, entry.mode)?;
-    output.sync_all()?;
-    if !files_equal(&input, &output)? || before.len() != input.metadata()?.len() {
+    if output.metadata()?.len() != before.len()
+        || before.len() != input.metadata()?.len()
+        || (!native && !files_equal(&input, &output)?)
+    {
         bail!("source changed during copy");
     }
     stats.prepared_bytes = next_bytes;
-    Ok(native)
+    Ok((native, output))
 }
 
 fn refresh_file_entry(source: &Dir, path: &Path, entry: &mut Entry) -> Result<()> {
@@ -1723,6 +1831,7 @@ fn refresh_file_entry(source: &Dir, path: &Path, entry: &mut Entry) -> Result<()
     let metadata = file.metadata()?;
     entry.identity = file_identity(&file)?;
     entry.mode = mode(&metadata);
+    entry.size = metadata.len();
     Ok(())
 }
 
@@ -1766,24 +1875,6 @@ fn note_source_copied(source: &Dir) {
         }
     });
     let _ = source;
-}
-
-fn tree_equal(
-    source: &Dir,
-    baseline: &Dir,
-    original: &BTreeMap<PathBuf, Entry>,
-    budget: SnapshotBudget,
-) -> Result<bool> {
-    let current = inventory(source, budget)?;
-    if &current != original {
-        return Ok(false);
-    }
-    for (path, entry) in original {
-        if !entry.directory && !files_equal(&source.read(path)?, &baseline.read(path)?)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn files_equal(a: &File, b: &File) -> Result<bool> {
