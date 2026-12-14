@@ -11,4 +11,4 @@ pub use host::{execute, SchemaBudget, ToolBridge};
 pub use process::{ProcessEndpoint, WorkerProcess};
 pub use protocol::PROTOCOL_VERSION;
 pub use types::*;
-pub use vm::worker_main;
+pub use vm::{tools_only_worker_main, worker_main};

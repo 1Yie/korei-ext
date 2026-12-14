@@ -18,7 +18,7 @@ use std::{
 };
 
 const BOOTSTRAP: &str = r#"
-(function(request, log) {
+(function(request, log, nativeEnabled) {
     "use strict";
     const stringify = JSON.stringify.bind(JSON);
     const parse = JSON.parse.bind(JSON);
@@ -116,10 +116,12 @@ const BOOTSTRAP: &str = r#"
             return invoke({op:"native", request:{capability:"process.run", options}});
         }
     });
-    for (const [name, value] of Object.entries({fs, process}))
-        Object.defineProperty(globalThis, name, {value});
+    if (nativeEnabled) {
+        for (const [name, value] of Object.entries({fs, process}))
+            Object.defineProperty(globalThis, name, {value});
+    }
     Object.defineProperty(globalThis, "console", {value:freeze({
-        log:write("stdout"), info:write("stdout"),
+        log:write("stdout"), info:write("stdout"), debug:write("stdout"),
         warn:write("stderr"), error:write("stderr")
     })});
     return {
@@ -261,6 +263,7 @@ fn memory_error() -> CodeModeError {
 }
 
 fn execute_vm(
+    native_enabled: bool,
     request: &CodeModeRequest,
     input: &mut impl BufRead,
     output: &mut impl Write,
@@ -381,7 +384,7 @@ fn execute_vm(
                 .eval(BOOTSTRAP)
                 .map_err(|e| js_error(&ctx, deadline, e))?;
             let functions: Object = bootstrap
-                .call((native_request, native_console))
+                .call((native_request, native_console, native_enabled))
                 .map_err(|e| js_error(&ctx, deadline, e))?;
             let encode: Function = functions
                 .get("encode")
@@ -493,6 +496,15 @@ fn execute_vm(
 
 /// Run one execution over stdin/stdout and then exit. The process must be sandboxed by its host.
 pub fn worker_main() -> Result<(), CodeModeError> {
+    run_worker(true)
+}
+
+/// Expose only the tool bridge and console. The host must also reject native requests.
+pub fn tools_only_worker_main() -> Result<(), CodeModeError> {
+    run_worker(false)
+}
+
+fn run_worker(native_enabled: bool) -> Result<(), CodeModeError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut input = stdin.lock();
@@ -519,7 +531,7 @@ pub fn worker_main() -> Result<(), CodeModeError> {
             )))
         }
     };
-    let result = execute_vm(&request, &mut input, &mut output);
+    let result = execute_vm(native_enabled, &request, &mut input, &mut output);
     let limit = request.limits.max_frame_bytes.clamp(4096, HARD_FRAME_BYTES);
     let frame = WorkerFrame::Finish { result };
     match protocol::encode(&frame, limit) {
