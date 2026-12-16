@@ -7,7 +7,7 @@ mod protocol;
 mod types;
 mod vm;
 
-pub use host::{execute, SchemaBudget, ToolBridge};
+pub use host::{execute, execute_script, SchemaBudget, ToolBridge};
 pub use process::{ProcessEndpoint, WorkerProcess};
 pub use protocol::PROTOCOL_VERSION;
 pub use types::*;

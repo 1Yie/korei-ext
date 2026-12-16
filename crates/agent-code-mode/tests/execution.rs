@@ -174,6 +174,17 @@ async fn evaluate(request: CodeModeRequest, bridge: &dyn ToolBridge) -> CodeMode
 }
 
 #[tokio::test]
+async fn settled_program_does_not_run_detached_microtasks() {
+    let response = evaluate(
+        request("await Promise.resolve(); Promise.resolve().then(() => console.log('late')); return 42;"),
+        &Mock::default(),
+    )
+    .await;
+    assert_eq!(response.output, Some(json!(42)), "{response:?}");
+    assert!(response.console.is_empty(), "{response:?}");
+}
+
+#[tokio::test]
 async fn structured_async_registry_and_pagination() {
     let bridge = Mock::default();
     let response = evaluate(

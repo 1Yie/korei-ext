@@ -259,7 +259,8 @@ async fn run<'a>(
     request: &CodeModeRequest,
     bridge: &'a dyn ToolBridge,
     response: &mut CodeModeResponse,
-    deadline: tokio::time::Instant,
+    clock: &tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
+    script: bool,
     schema: (&mut tokio::task::JoinSet<InvocationResult>, &SchemaBudget),
     work: &mut ControllerWork<'a>,
 ) -> Result<Value, CodeModeError> {
@@ -267,20 +268,28 @@ async fn run<'a>(
     let (schema_jobs, schema_budget) = schema;
     request.validate()?;
     let limits = &request.limits;
+    let version = if script {
+        protocol::SCRIPT_VERSION
+    } else {
+        protocol::PROTOCOL_VERSION
+    };
+    let result_limit = if script {
+        limits.script_result_bytes()
+    } else {
+        limits.max_result_bytes
+    };
     let mut output = BufReader::new(output);
     let mut bytes = Vec::new();
     match protocol::read_async(&mut output, &mut bytes, limits.max_frame_bytes).await? {
-        WorkerFrame::Ready { version } if version == protocol::PROTOCOL_VERSION => {}
-        WorkerFrame::Ready { version } => {
+        WorkerFrame::Ready { version: actual } if actual == version => {}
+        WorkerFrame::Ready { version: actual } => {
             return Err(protocol::protocol(format!(
-                "worker protocol version mismatch: expected {}, received {version}",
-                protocol::PROTOCOL_VERSION,
+                "worker protocol version mismatch: expected {version}, received {actual}",
             )));
         }
         _ => {
             return Err(protocol::protocol(format!(
-                "expected version {} ready frame",
-                protocol::PROTOCOL_VERSION,
+                "expected version {version} ready frame",
             )))
         }
     }
@@ -294,7 +303,7 @@ async fn run<'a>(
     protocol::write_async(
         &mut input,
         &ParentFrame::Start {
-            version: protocol::PROTOCOL_VERSION,
+            version,
             request: wire_request,
         },
         limits.max_frame_bytes,
@@ -302,19 +311,45 @@ async fn run<'a>(
     .await?;
     let mut next_id = 1;
     let mut pending = 0;
+    let mut waiting = false;
+    let mut completed: VecDeque<ParentFrame> = VecDeque::new();
+    let mut live_calls = std::collections::HashSet::new();
+    let mut paused = None;
     let mut console_bytes = 0usize;
     let mut stderr_open = true;
     let mut stderr_buf = [0u8; 1024];
     loop {
-        while work.active.len() + schema_jobs.len() < limits.max_concurrent {
+        if script {
+            // The worker grants one read at a time after flushing its entire request batch.
+            // Pause only while it is blocked on a call the host has actually admitted.
+            if waiting && completed.is_empty() && !live_calls.is_empty() {
+                if paused.is_none() {
+                    let now = tokio::time::Instant::now();
+                    if let Some(end) = clock.send_replace(None) {
+                        paused = Some(end.saturating_duration_since(now));
+                    }
+                }
+            } else if let Some(remaining) = paused.take() {
+                clock.send_replace(Some(tokio::time::Instant::now() + remaining));
+            }
+            if waiting {
+                if let Some(frame) = completed.pop_front() {
+                    protocol::write_script_result(&mut input, &frame, limits.max_frame_bytes)
+                        .await?;
+                    pending -= 1;
+                    waiting = false;
+                }
+            }
+        }
+        // A queued response holds its concurrency slot until the worker can read it.
+        while work.active.len() + schema_jobs.len() + completed.len() < limits.max_concurrent {
             let Some((context, operation)) = work.queue.pop_front() else {
                 break;
             };
-            let limit = limits.max_result_bytes;
             work.active.push(
                 async move {
                     let started = Instant::now();
-                    let result = invoke(bridge, &context, operation, limit)
+                    let result = invoke(bridge, &context, operation, result_limit)
                         .await
                         .map_err(CodeModeError::bounded);
                     (context, result, started)
@@ -324,7 +359,14 @@ async fn run<'a>(
         }
         tokio::select! {
             frame = protocol::read_async::<WorkerFrame>(&mut output, &mut bytes, limits.max_frame_bytes) => {
+                if waiting {
+                    return Err(protocol::protocol("unexpected worker frame while waiting for a result"));
+                }
                 match frame? {
+                    WorkerFrame::Waiting if script && pending > 0 => {
+                        waiting = true;
+                    }
+                    WorkerFrame::Waiting => return Err(protocol::protocol("unexpected tool wait")),
                     WorkerFrame::Request { request: tool_request } => {
                         if tool_request.id != next_id {
                             return Err(protocol::protocol("request IDs must be unique and sequential from 1"));
@@ -334,6 +376,9 @@ async fn run<'a>(
                         }
                         if let Operation::Call { name, .. } | Operation::Describe { name } = &tool_request.operation {
                             if name.is_empty() || name.len() > 1024 { return Err(protocol::protocol("invalid tool name")); }
+                        }
+                        if script && matches!(tool_request.operation, Operation::Native { .. }) {
+                            return Err(protocol::protocol("unexpected native request in tools-only mode"));
                         }
                         bounded_json(&tool_request.operation, limits.max_result_bytes, "bridge request")?;
                         let context = BridgeRequestContext {
@@ -390,7 +435,8 @@ async fn run<'a>(
             }, if !work.active.is_empty() || !schema_jobs.is_empty() => {
                 let (context, result, started) = event?;
                 let id = context.request_id();
-                let mut result = match result {
+                live_calls.remove(&id);
+                let result = match result {
                     Ok(value @ (InvocationValue::DescribedCall { .. } | InvocationValue::UnvalidatedResult { .. })) => {
                         let schema_work = match value {
                             InvocationValue::DescribedCall { name, args, description } =>
@@ -416,17 +462,20 @@ async fn run<'a>(
                         continue;
                     }
                     Ok(InvocationValue::ValidatedCall { name, args, output_validator }) => {
-                        let limit = limits.max_result_bytes;
+                        if script {
+                            live_calls.insert(id);
+                        }
+                        let clock = clock.clone();
                         work.active.push(async move {
                             let result = async {
-                                if tokio::time::Instant::now() >= deadline {
+                                if clock.borrow().is_some_and(|end| tokio::time::Instant::now() >= end) {
                                     return Err(CodeModeError::new(
                                         ErrorKind::Timeout,
                                         "parent execution deadline exceeded",
                                     ));
                                 }
                                 let result = bridge.call(&context, &name, args).await?;
-                                bounded_json(&result, limit, "tool result")?;
+                                bounded_json(&result, result_limit, "tool result")?;
                                 if let Some(validator) = output_validator {
                                     return Ok(InvocationValue::UnvalidatedResult { result, validator });
                                 }
@@ -443,21 +492,28 @@ async fn run<'a>(
                     Err(error) => Err(error),
                 };
                 let duration_ms = started.elapsed().as_millis() as u64;
-                let mut frame = ParentFrame::Result { id, result: result.clone() };
-                if let Err(error) = protocol::encode(&frame, limits.max_frame_bytes) {
-                    result = Err(error);
-                    frame = ParentFrame::Result { id, result: result.clone() };
+                let mut error = result.as_ref().err().cloned();
+                let mut frame = ParentFrame::Result { id, result };
+                if !script {
+                    if let Err(e) = protocol::encode(&frame, limits.max_frame_bytes) {
+                        error = Some(e.clone());
+                        frame = ParentFrame::Result { id, result: Err(e) };
+                    }
                 }
                 let summary = &mut response.calls[(id - 1) as usize];
-                summary.error = result.err();
+                summary.error = error;
                 summary.duration_ms = duration_ms;
                 work.observe(ExecutionEvent::RequestCompleted {
                     context,
                     error: summary.error.as_ref().map(|error| error.kind),
                     duration_ms,
                 });
-                pending -= 1;
-                protocol::write_async(&mut input, &frame, limits.max_frame_bytes).await?;
+                if script {
+                    completed.push_back(frame);
+                } else {
+                    pending -= 1;
+                    protocol::write_async(&mut input, &frame, limits.max_frame_bytes).await?;
+                }
             }
             count = stderr.read(&mut stderr_buf), if stderr_open => {
                 let count = count.map_err(|e| protocol::protocol(e.to_string()))?;
@@ -481,6 +537,46 @@ pub fn execute<'a>(
     observer: Option<&'a dyn ExecutionObserver>,
     schema_budget: SchemaBudget,
     cancellation: impl Future<Output = ()> + 'a,
+) -> impl Future<Output = CodeModeResponse> + 'a {
+    execute_mode(
+        endpoint,
+        request,
+        bridge,
+        observer,
+        schema_budget,
+        cancellation,
+        false,
+    )
+}
+
+/// Run a tools-only worker. Only blocked waits for live host calls pause the script budget.
+pub fn execute_script<'a>(
+    endpoint: ProcessEndpoint,
+    request: CodeModeRequest,
+    bridge: &'a dyn ToolBridge,
+    observer: Option<&'a dyn ExecutionObserver>,
+    schema_budget: SchemaBudget,
+    cancellation: impl Future<Output = ()> + 'a,
+) -> impl Future<Output = CodeModeResponse> + 'a {
+    execute_mode(
+        endpoint,
+        request,
+        bridge,
+        observer,
+        schema_budget,
+        cancellation,
+        true,
+    )
+}
+
+fn execute_mode<'a>(
+    endpoint: ProcessEndpoint,
+    request: CodeModeRequest,
+    bridge: &'a dyn ToolBridge,
+    observer: Option<&'a dyn ExecutionObserver>,
+    schema_budget: SchemaBudget,
+    cancellation: impl Future<Output = ()> + 'a,
+    script: bool,
 ) -> impl Future<Output = CodeModeResponse> + 'a {
     let ProcessEndpoint {
         process,
@@ -512,6 +608,22 @@ pub fn execute<'a>(
         };
         let deadline = tokio::time::Instant::now()
             + std::time::Duration::from_millis(request.limits.deadline_ms.clamp(1, 30_000));
+        let (clock, mut updates) = tokio::sync::watch::channel(Some(deadline));
+        let watchdog = async {
+            loop {
+                let until = *updates.borrow_and_update();
+                if let Some(end) = until {
+                    if tokio::time::timeout_at(end, updates.changed())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else {
+                    let _ = updates.changed().await;
+                }
+            }
+        };
         let mut reaped = false;
         let (mut result, stop_cause) = {
             let execution = run(
@@ -519,7 +631,8 @@ pub fn execute<'a>(
                 &request,
                 bridge,
                 &mut response,
-                deadline,
+                &clock,
+                script,
                 (owner.schema_jobs.0.as_mut().unwrap(), &schema_budget),
                 &mut owner.work,
             );
@@ -537,7 +650,7 @@ pub fn execute<'a>(
             tokio::select! {
                 biased;
                 _ = cancellation => (Err(CodeModeError::new(ErrorKind::Cancelled, "execution cancelled")), Some(ControllerStopCause::ParentCancelled)),
-                _ = tokio::time::sleep_until(deadline) => (Err(CodeModeError::new(ErrorKind::Timeout, "parent execution deadline exceeded")), Some(ControllerStopCause::DeadlineExceeded)),
+                _ = watchdog => (Err(CodeModeError::new(ErrorKind::Timeout, "parent execution deadline exceeded")), Some(ControllerStopCause::DeadlineExceeded)),
                 result = supervised => (result, None),
             }
         };

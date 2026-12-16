@@ -38,6 +38,11 @@ impl Default for CodeModeLimits {
 }
 
 impl CodeModeLimits {
+    // Leave space for the encoded result, the JS string and the parsed value.
+    pub(crate) fn script_result_bytes(&self) -> usize {
+        (self.memory_bytes / 4).min(8 * 1024 * 1024)
+    }
+
     pub fn validate(&self) -> Result<(), CodeModeError> {
         for (name, actual, min, max) in [
             ("max_source_bytes", self.max_source_bytes, 1, 1024 * 1024),

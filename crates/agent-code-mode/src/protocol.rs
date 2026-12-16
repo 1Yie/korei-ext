@@ -9,6 +9,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Wire contract required by the Host and its paired native-capable worker.
 pub const PROTOCOL_VERSION: u8 = 2;
+pub(crate) const SCRIPT_VERSION: u8 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -62,6 +63,12 @@ pub(crate) enum ParentFrame {
         id: u64,
         result: Result<Value, CodeModeError>,
     },
+    ResultPart {
+        id: u64,
+        offset: usize,
+        data: String,
+        last: bool,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -73,6 +80,7 @@ pub(crate) enum WorkerFrame {
     Request {
         request: ToolRequest,
     },
+    Waiting,
     Console {
         entry: ConsoleEntry,
     },
@@ -139,6 +147,81 @@ pub(crate) async fn write_async<T: Serialize>(
     output.flush().await.map_err(|e| protocol(e.to_string()))
 }
 
+/// Script workers grant one read for a complete result. Parts never interleave.
+pub(crate) async fn write_script_result(
+    output: &mut (impl AsyncWrite + Unpin),
+    frame: &ParentFrame,
+    limit: usize,
+) -> Result<(), CodeModeError> {
+    let ParentFrame::Result {
+        id,
+        result: Ok(value),
+    } = frame
+    else {
+        return write_async(output, frame, limit).await;
+    };
+    let encoded = serde_json::to_string(value).map_err(|e| protocol(e.to_string()))?;
+    if encoded.len() + 128 <= limit {
+        return write_async(output, frame, limit).await;
+    }
+    // Encoded JSON has no raw control bytes. Escaping it again costs at most 2x.
+    let mut offset = 0;
+    while offset < encoded.len() {
+        let mut end = (offset + (limit - 128) / 2).min(encoded.len());
+        while !encoded.is_char_boundary(end) {
+            end -= 1;
+        }
+        let part = ParentFrame::ResultPart {
+            id: *id,
+            offset,
+            data: encoded[offset..end].into(),
+            last: end == encoded.len(),
+        };
+        write_async(output, &part, limit).await?;
+        offset = end;
+    }
+    Ok(())
+}
+
+pub(crate) fn read_script_result(
+    input: &mut impl BufRead,
+    frame_limit: usize,
+    result_limit: usize,
+) -> Result<ParentFrame, CodeModeError> {
+    let mut bytes = String::new();
+    let mut current = None;
+    loop {
+        match read_frame(input, frame_limit)? {
+            ParentFrame::ResultPart {
+                id,
+                offset,
+                data,
+                last,
+            } => {
+                if data.is_empty() || offset != bytes.len() || *current.get_or_insert(id) != id {
+                    return Err(protocol("invalid tool result part"));
+                }
+                check_bytes(
+                    "tool result",
+                    offset.saturating_add(data.len()),
+                    result_limit,
+                )?;
+                bytes.push_str(&data);
+                if last {
+                    return Ok(ParentFrame::Result {
+                        id,
+                        result: Ok(
+                            serde_json::from_str(&bytes).map_err(|e| protocol(e.to_string()))?
+                        ),
+                    });
+                }
+            }
+            frame if current.is_none() => return Ok(frame),
+            _ => return Err(protocol("incomplete tool result")),
+        }
+    }
+}
+
 pub(crate) fn read_frame<T: for<'de> Deserialize<'de>>(
     input: &mut impl BufRead,
     limit: usize,
@@ -198,5 +281,42 @@ pub(crate) async fn read_async<T: for<'de> Deserialize<'de>>(
             bytes.clear();
             return result;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_reassembly_rejects_missing_interleaved_and_oversized_parts() {
+        let part = |id, offset, data: &str, last| ParentFrame::ResultPart {
+            id,
+            offset,
+            data: data.into(),
+            last,
+        };
+        let check = |parts: &[ParentFrame], kind| {
+            let mut wire = Vec::new();
+            for part in parts {
+                write_frame(&mut wire, part, 4096).unwrap();
+            }
+            let error = read_script_result(&mut &wire[..], 4096, 4).unwrap_err();
+            assert_eq!(error.kind, kind, "{error:?}");
+        };
+        check(&[part(1, 0, "nu", false)], ErrorKind::Protocol);
+        check(
+            &[part(1, 0, "nu", false), part(2, 2, "ll", true)],
+            ErrorKind::Protocol,
+        );
+        check(
+            &[part(1, 0, "nu", false), part(1, 1, "ll", true)],
+            ErrorKind::Protocol,
+        );
+        check(&[part(1, 0, "n", true)], ErrorKind::Protocol);
+        check(
+            &[part(1, 0, "nu", false), part(1, 2, "lll", true)],
+            ErrorKind::Limit,
+        );
     }
 }

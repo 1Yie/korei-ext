@@ -7,12 +7,12 @@ containment requires those integrations and their own end-to-end verification.
 
 ## Host Contract
 
-The Host and paired worker require protocol version 2, defined by
-[`PROTOCOL_VERSION`](src/protocol.rs). Deploy the matching worker alongside the
-Host. Both sides reject version mismatches before sending or evaluating user
-source.
+Pair `execute` with `worker_main` for native capabilities (protocol 2) and
+`execute_script` with `tools_only_worker_main` for external tools only
+(protocol 3). The [protocol](src/protocol.rs) checks the version before the
+host sends user source and before the worker evaluates it.
 
-The single `execute` entry point takes ownership of a `ProcessEndpoint` and an
+Each entry point takes ownership of a `ProcessEndpoint` and an
 explicit `SchemaBudget` handle. The host creates one budget for its schema
 compute capacity and clones that handle into every execution sharing the
 capacity. The library creates neither a default budget nor a process launcher.
@@ -206,6 +206,21 @@ limit (`max_tool_calls`) includes every native request and list/describe/call;
 a tool call's internal schema lookup occupies its existing concurrency slot.
 Native requests share the same pending/concurrent, frame/result/output,
 cancellation, observer, and completion paths.
+
+For tools-only scripts, the worker sends `Waiting` after flushing its requests
+and exhausting runnable JavaScript jobs. The controller pauses its cumulative
+deadline only during a blocked read with an active tool call. Each read grants
+one response. Computation, schema preparation and startup consume the budget.
+The host supplies parent deadlines through the cancellation future and keeps
+its own tool timeouts. Native executions use a continuous wall-clock deadline.
+
+A script tool result, directory page or description can use up to one quarter
+of the VM memory budget, capped at 8 MiB of encoded JSON. Large replies use
+consecutive UTF-8 parts with the
+same request ID and contiguous byte offsets. The worker checks the frame and
+aggregate bounds before decoding. Each buffered reply occupies a concurrency
+slot until delivery. Arguments, output and console entries retain their own
+limits.
 
 The [VM allocator](src/allocator.rs) delegates allocation to rquickjs's
 `RustAllocator` and accounts for each requested layout, including aligned

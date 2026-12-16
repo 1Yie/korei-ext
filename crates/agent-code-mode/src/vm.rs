@@ -4,13 +4,10 @@ use crate::{
     types::{check_bytes, HARD_FRAME_BYTES},
     CodeModeError, CodeModeRequest, ConsoleEntry, ConsoleStream, ErrorKind, SourceLocation,
 };
-use rquickjs::{
-    context::EvalOptions, promise::PromiseState, Context, Ctx, Exception, Function, Object,
-    Promise, Runtime,
-};
+use rquickjs::{context::EvalOptions, Context, Ctx, Exception, Function, Object, Promise, Runtime};
 use serde_json::Value;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashSet,
     io::{BufRead, Write},
     rc::Rc,
@@ -270,7 +267,9 @@ fn execute_vm(
 ) -> Result<Value, CodeModeError> {
     request.validate()?;
     let limits = &request.limits;
-    let deadline = Instant::now() + Duration::from_millis(limits.deadline_ms);
+    let deadline = Rc::new(Cell::new(
+        Instant::now() + Duration::from_millis(limits.deadline_ms),
+    ));
     let allocator = BoundedAllocator::new(limits.memory_bytes);
     let memory = allocator.status();
     let init_error = |error: rquickjs::Error| {
@@ -283,17 +282,23 @@ fn execute_vm(
     let runtime = Runtime::new_with_alloc(allocator).map_err(init_error)?;
     runtime.set_max_stack_size(limits.stack_bytes);
     let interrupted_memory = memory.clone();
+    let interrupt_deadline = deadline.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || {
-        interrupted_memory.failed() || Instant::now() >= deadline
+        interrupted_memory.failed() || Instant::now() >= interrupt_deadline.get()
     })));
     let context = Context::full(&runtime).map_err(init_error)?;
     let state = Rc::new(RefCell::new(State::default()));
     context.with(|ctx| {
-        let js_error = |ctx: &Ctx<'_>, deadline, error| {
+        let js_error = |ctx: &Ctx<'_>, error| {
             if memory.failed() {
                 memory_error()
             } else {
-                exception_error(ctx, deadline, error, source_line_count(&request.source))
+                exception_error(
+                    ctx,
+                    deadline.get(),
+                    error,
+                    source_line_count(&request.source),
+                )
             }
         };
         let mut inner = || -> Result<Value, CodeModeError> {
@@ -346,7 +351,7 @@ fn execute_vm(
                     Ok(id)
                 },
             )
-            .map_err(|e| js_error(&ctx, deadline, e))?;
+            .map_err(|e| js_error(&ctx, e))?;
             let state_console = state.clone();
             let console_limits = limits.clone();
             let native_console = Function::new(
@@ -379,33 +384,30 @@ fn execute_vm(
                     Ok(())
                 },
             )
-            .map_err(|e| js_error(&ctx, deadline, e))?;
-            let bootstrap: Function = ctx
-                .eval(BOOTSTRAP)
-                .map_err(|e| js_error(&ctx, deadline, e))?;
+            .map_err(|e| js_error(&ctx, e))?;
+            let bootstrap: Function = ctx.eval(BOOTSTRAP).map_err(|e| js_error(&ctx, e))?;
             let functions: Object = bootstrap
                 .call((native_request, native_console, native_enabled))
-                .map_err(|e| js_error(&ctx, deadline, e))?;
-            let encode: Function = functions
-                .get("encode")
-                .map_err(|e| js_error(&ctx, deadline, e))?;
-            let settle: Function = functions
-                .get("settle")
-                .map_err(|e| js_error(&ctx, deadline, e))?;
+                .map_err(|e| js_error(&ctx, e))?;
+            let encode: Function = functions.get("encode").map_err(|e| js_error(&ctx, e))?;
+            let settle: Function = functions.get("settle").map_err(|e| js_error(&ctx, e))?;
             let source = format!("(async function() {{\n{}\n}})()", request.source);
             let mut options = EvalOptions::default();
             options.filename = Some("code-mode.js".into());
             let promise: Promise = ctx
                 .eval_with_options(source, options)
-                .map_err(|e| js_error(&ctx, deadline, e))?;
+                .map_err(|e| js_error(&ctx, e))?;
             loop {
+                // Stop at this promise's settlement, even if detached jobs remain.
+                // WouldBlock returns control to the host to service bridge requests.
+                let result = promise.finish::<rquickjs::Value>();
                 if memory.failed() {
                     return Err(memory_error());
                 }
                 if let Some(error) = state.borrow().fatal.clone() {
                     return Err(error);
                 }
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline.get() {
                     return Err(CodeModeError::new(
                         ErrorKind::Timeout,
                         "JavaScript deadline exceeded",
@@ -419,27 +421,15 @@ fn execute_vm(
                         limits.max_frame_bytes,
                     )?;
                 }
-                match promise.state() {
-                    PromiseState::Resolved => {
-                        let value = promise
-                            .result::<rquickjs::Value>()
-                            .unwrap()
-                            .map_err(|e| js_error(&ctx, deadline, e))?;
-                        let text: String = encode
-                            .call((value,))
-                            .map_err(|e| js_error(&ctx, deadline, e))?;
+                match result {
+                    Ok(value) => {
+                        let text: String = encode.call((value,)).map_err(|e| js_error(&ctx, e))?;
                         check_bytes("output", text.len(), limits.max_output_bytes)?;
                         return serde_json::from_str(&text)
                             .map_err(|e| protocol::protocol(e.to_string()));
                     }
-                    PromiseState::Rejected => {
-                        let error = promise.result::<rquickjs::Value>().unwrap().unwrap_err();
-                        return Err(js_error(&ctx, deadline, error));
-                    }
-                    PromiseState::Pending => {}
-                }
-                if ctx.execute_pending_job() {
-                    continue;
+                    Err(rquickjs::Error::WouldBlock) => {}
+                    Err(error) => return Err(js_error(&ctx, error)),
                 }
                 let requests = std::mem::take(&mut state.borrow_mut().requests);
                 for request in requests {
@@ -455,19 +445,35 @@ fn execute_vm(
                         "execution has an unsettled promise with no pending tool calls",
                     ));
                 }
-                match protocol::read_frame(input, limits.max_frame_bytes)? {
+                let (frame, result_limit) = if native_enabled {
+                    (
+                        protocol::read_frame(input, limits.max_frame_bytes)?,
+                        limits.max_result_bytes,
+                    )
+                } else {
+                    protocol::write_frame(output, &WorkerFrame::Waiting, limits.max_frame_bytes)?;
+                    let waiting = Instant::now();
+                    let limit = limits.script_result_bytes();
+                    let frame = protocol::read_script_result(input, limits.max_frame_bytes, limit)?;
+                    deadline.set(deadline.get() + waiting.elapsed());
+                    (frame, limit)
+                };
+                match frame {
                     ParentFrame::Result { id, result } => {
                         if !state.borrow_mut().pending.remove(&id) {
                             return Err(protocol::protocol("duplicate or unknown tool result ID"));
                         }
                         if let Ok(value) = &result {
-                            bounded_json(value, limits.max_result_bytes, "tool result")?;
+                            bounded_json(value, result_limit, "tool result")?;
                         }
                         let text = serde_json::to_string(&ParentFrame::Result { id, result })
                             .map_err(|e| protocol::protocol(e.to_string()))?;
                         settle
                             .call::<_, ()>((text,))
-                            .map_err(|e| js_error(&ctx, deadline, e))?;
+                            .map_err(|e| js_error(&ctx, e))?;
+                    }
+                    ParentFrame::ResultPart { .. } => {
+                        return Err(protocol::protocol("unexpected tool result part"))
                     }
                     ParentFrame::Start { .. } => {
                         return Err(protocol::protocol("duplicate start frame"))
@@ -509,25 +515,26 @@ fn run_worker(native_enabled: bool) -> Result<(), CodeModeError> {
     let stdout = std::io::stdout();
     let mut input = stdin.lock();
     let mut output = stdout.lock();
+    let expected = if native_enabled {
+        protocol::PROTOCOL_VERSION
+    } else {
+        protocol::SCRIPT_VERSION
+    };
     protocol::write_frame(
         &mut output,
-        &WorkerFrame::Ready {
-            version: protocol::PROTOCOL_VERSION,
-        },
+        &WorkerFrame::Ready { version: expected },
         HARD_FRAME_BYTES,
     )?;
     let request = match protocol::read_frame(&mut input, HARD_FRAME_BYTES)? {
-        ParentFrame::Start { version, request } if version == protocol::PROTOCOL_VERSION => request,
+        ParentFrame::Start { version, request } if version == expected => request,
         ParentFrame::Start { version, .. } => {
             return Err(protocol::protocol(format!(
-                "host protocol version mismatch: expected {}, received {version}",
-                protocol::PROTOCOL_VERSION,
+                "host protocol version mismatch: expected {expected}, received {version}",
             )))
         }
         _ => {
             return Err(protocol::protocol(format!(
-                "expected version {} start frame",
-                protocol::PROTOCOL_VERSION,
+                "expected version {expected} start frame",
             )))
         }
     };
