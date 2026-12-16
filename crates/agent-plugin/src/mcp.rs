@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +71,7 @@ pub struct McpClient {
     client_name: String,
     transport: Transport,
     req_id: AtomicU64,
+    closed: AtomicBool,
     pending: Arc<std::sync::Mutex<PendingMap>>,
     pub caps: std::sync::Mutex<ServerCaps>,
     /// Last successfully listed tool table (`tools/list`), for the SYNC read
@@ -131,6 +132,10 @@ fn response_id(v: &Value) -> Option<u64> {
 }
 
 impl McpClient {
+    pub fn connected(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+
     /// Spawn + handshake + initial `tools/list` (+ resources/prompts when
     /// the server declares them). `deny_read` protects host-owned paths in
     /// sandboxed stdio children.
@@ -196,6 +201,7 @@ impl McpClient {
                     headers,
                 },
                 req_id: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
                 pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 caps: std::sync::Mutex::new(ServerCaps::default()),
                 tool_cache: std::sync::RwLock::new(Arc::new(Vec::new())),
@@ -315,6 +321,7 @@ impl McpClient {
             },
             server_info: std::sync::Mutex::new(Value::Null),
             req_id: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
             pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             caps: std::sync::Mutex::new(ServerCaps::default()),
             tool_cache: std::sync::RwLock::new(Arc::new(Vec::new())),
@@ -327,6 +334,19 @@ impl McpClient {
         {
             let pending = client.pending.clone();
             let client_weak = Arc::downgrade(&client);
+            // The reader must remain free to receive the refresh RPC's own reply.
+            let (changed, mut refresh) = tokio::sync::mpsc::channel(1);
+            tokio::spawn(async move {
+                while refresh.recv().await.is_some() {
+                    let Some(client) = client_weak.upgrade() else {
+                        break;
+                    };
+                    if let Err(error) = client.refresh_tools().await {
+                        warn!("MCP tool refresh failed: {error}");
+                    }
+                }
+            });
+            let reader_client = Arc::downgrade(&client);
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
@@ -352,11 +372,16 @@ impl McpClient {
                             };
                             let _ = tx.send(res);
                         }
-                    } else if v.get("method").is_some() {
-                        // Notification → internal handler.
-                        if let Some(c) = client_weak.upgrade() {
-                            c.handle_notification(&v).await;
-                        }
+                    } else if v["method"] == "notifications/tools/list_changed" {
+                        let _ = changed.try_send(());
+                    }
+                }
+                // EOF makes every pending response impossible, including a tool refresh.
+                if let Some(client) = reader_client.upgrade() {
+                    client.closed.store(true, Ordering::Release);
+                    let mut slots = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    for (_, tx) in slots.drain() {
+                        let _ = tx.send(Err("MCP stdio disconnected".into()));
                     }
                 }
             });
@@ -400,11 +425,7 @@ impl McpClient {
     async fn refresh_lists(&self) -> Result<()> {
         let caps = self.caps.lock().unwrap().clone();
         if caps.tools {
-            let r = self.call_rpc("tools/list", json!({})).await?;
-            let tools = r["tools"].as_array().cloned().unwrap_or_default();
-            // Publish the table the model-visible read paths consult. Written
-            // only on success, so a failed refresh keeps the previous listing.
-            *self.tool_cache.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tools);
+            self.refresh_tools().await?;
         }
         if caps.resources {
             let r = self.call_rpc("resources/list", json!({})).await?;
@@ -417,17 +438,19 @@ impl McpClient {
         Ok(())
     }
 
-    async fn handle_notification(&self, v: &Value) {
-        match v["method"].as_str() {
-            Some("notifications/tools/list_changed") => {
-                // Hot-reload: re-list without restart.
-                let _ = self.refresh_lists().await;
-            }
-            Some("notifications/cancelled") | Some("notifications/progress") => {
-                // Forward to the step card.
-            }
-            _ => {}
+    async fn refresh_tools(&self) -> Result<()> {
+        let result = self.call_rpc("tools/list", json!({})).await?;
+        let tools = result["tools"]
+            .as_array()
+            .context("MCP tools/list omitted tools")?;
+        if tools
+            .iter()
+            .any(|t| t["name"].as_str().is_none_or(str::is_empty))
+        {
+            anyhow::bail!("invalid tool name in MCP tools/list");
         }
+        *self.tool_cache.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(tools.clone());
+        Ok(())
     }
 
     /// JSON-RPC call — allocate id → oneshot → write line → await ≤30 s
@@ -450,6 +473,9 @@ impl McpClient {
                     id,
                 };
 
+                if !self.connected() {
+                    anyhow::bail!("MCP stdio disconnected");
+                }
                 let line = serde_json::to_string(&json!({
                     "jsonrpc": "2.0", "id": id, "method": method, "params": params,
                 }))?;

@@ -1,11 +1,7 @@
 //! `PluginManager` — manifest validation → runtime build → tool routing.
 //!
 //! Contract (plugin-system.md §PluginManager):
-//! - `register_plugin`: validate manifest → build runtime → `export_tools`
-//!   → populate `tool_router`. Tools are namespaced `plugin_id__tool`, both
-//!   halves sanitized into the wire charset (see [`wire_tool_name`]) — the
-//!   `plugin_id:tool` spelling this used to advertise is rejected outright by
-//!   strict upstreams, because `:` is not a legal `function.name` character.
+//! - Tool advertisement and dispatch use the same live listing and wire spelling.
 //! - `dispatch_tool_call`: route → `plugin.call_tool` → **same 40 KB
 //!   truncation budget as built-ins** (plugin output is not exempt).
 //! - `collect_dynamic_contexts`: fan out `provide_context` with per-plugin
@@ -172,7 +168,7 @@ pub fn content_hash(manifest: &PluginManifest) -> String {
             }
         }
     }
-    format!("{:x}", h.finalize())
+    hex::encode(h.finalize())
 }
 
 /// Where trust grants live — `<config>/<app>/plugin-trust.json`.
@@ -182,9 +178,8 @@ pub fn trust_store_path(paths: &AppPaths) -> PathBuf {
 
 /// Where the user's enable/disable toggles live —
 /// `<config>/<app>/plugin-state.json`, a JSON array of disabled plugin ids.
-/// Separate from consent (a trusted plugin can still be off) and keyed by
-/// plain id, not `id@repo` — disabling a global plugin disables it
-/// everywhere, which is what the toggle reads as.
+/// Global settings follow their manifest across workspaces. A workspace
+/// manifest keeps a separate setting, even when its id is also global.
 pub fn disabled_store_path(paths: &AppPaths) -> PathBuf {
     paths.config_file("plugin-state.json")
 }
@@ -222,6 +217,18 @@ impl DisabledStore {
     pub fn is_disabled(&self, id: &str) -> bool {
         self.disabled.contains(id)
     }
+    pub fn disabled_at(&self, id: &str, dir: &Path) -> bool {
+        let key = TrustStore::key(id, dir);
+        self.disabled.contains(&key)
+            || (self.is_disabled(id) && !self.disabled.contains(&format!("!{key}")))
+    }
+
+    pub fn set_at(&mut self, id: &str, dir: &Path, disabled: bool) {
+        let key = TrustStore::key(id, dir);
+        // A legacy id-wide disable remains in force for all other sources.
+        self.set(&format!("!{key}"), !disabled && self.is_disabled(id));
+        self.set(&key, disabled);
+    }
 
     /// `true` = disabled.
     pub fn set(&mut self, id: &str, disabled: bool) {
@@ -248,19 +255,13 @@ pub struct PluginManager {
     /// Registration order — hook chain order is documented as discovery
     /// order, and a `HashMap` cannot supply one.
     order: Vec<String>,
-    /// Advertised tool name → owning plugin. Keyed by the WIRE name
-    /// ([`wire_tool_name`]), which is what the model echoes back on a call.
-    tool_router: HashMap<String, Arc<dyn Plugin>>,
-    /// Advertised name → the server's own tool name (`ui-skills__get_skill` →
-    /// `get_skill`), so dispatch can reach the real tool after sanitization
-    /// replaced characters the wire charset forbids.
-    real_tool_names: HashMap<String, String>,
+    /// Includes refused manifests so errors are attributed to the correct row.
+    sources: HashMap<String, PathBuf>,
     /// plugin_id → enabled flag (persisted via `disabled`; disabled plugins
     /// unload).
     enabled: HashMap<String, bool>,
     /// Ids the user turned off — persisted to `plugin-state.json`, read at
-    /// load to seed `enabled`. Keyed by plain id (not `id@repo`): the toggle
-    /// means "off", not "off in this repo".
+    /// load to seed `enabled`. Legacy plain IDs apply to all sources.
     disabled: DisabledStore,
     /// Why a plugin is not in `plugins` — set by `load_all` when registration
     /// fails (dead endpoint, timeout). Reported to the settings UI so a broken
@@ -269,9 +270,6 @@ pub struct PluginManager {
     /// Raw manifest text each id was registered from. A reload compares it to
     /// reuse a live connection whose manifest did not change.
     fingerprints: HashMap<String, String>,
-    /// Live connections carried over from the previous manager during a
-    /// reload, consumed by `register_plugin` instead of reconnecting.
-    reusable: HashMap<String, Arc<dyn Plugin>>,
     pub trust: TrustStore,
 }
 
@@ -287,13 +285,11 @@ impl PluginManager {
             plugins: HashMap::new(),
             manifests: HashMap::new(),
             order: Vec::new(),
-            tool_router: HashMap::new(),
-            real_tool_names: HashMap::new(),
+            sources: HashMap::new(),
             enabled: HashMap::new(),
             disabled: DisabledStore::default(),
             errors: HashMap::new(),
             fingerprints: HashMap::new(),
-            reusable: HashMap::new(),
             trust: TrustStore {
                 trusted: HashMap::new(),
             },
@@ -314,10 +310,11 @@ impl PluginManager {
         ids.dedup();
         ids.into_iter()
             .map(|id| {
-                let plugin = self.plugins.get(id);
+                let plugin = self.plugins.get(id).filter(|p| p.connected());
                 let (name, version) = plugin.map(|p| p.server_info()).unwrap_or_default();
                 serde_json::json!({
                     "id": id,
+                    "dir": self.sources.get(id),
                     "connected": plugin.is_some(),
                     "enabled": self.enabled.get(id).copied().unwrap_or(false),
                     "serverName": name,
@@ -420,6 +417,9 @@ impl PluginManager {
     pub fn exported_tools(&self) -> Vec<Value> {
         let mut out = Vec::new();
         for (id, plugin) in &self.plugins {
+            if !plugin.connected() {
+                continue;
+            }
             if !self.enabled.get(id).copied().unwrap_or(false) {
                 continue;
             }
@@ -458,10 +458,9 @@ impl PluginManager {
             return Ok(());
         };
         let id = manifest.id.clone();
-        let live = self.reusable.remove(&id);
         let plugin = connect_plugin(
             manifest,
-            live,
+            None,
             self.paths.app_name().to_string(),
             self.sandbox_deny_read.clone(),
         )
@@ -479,8 +478,9 @@ impl PluginManager {
         manifest: PluginManifest,
         repo: &Path,
     ) -> Result<Option<PluginManifest>, String> {
-        manifest.validate()?;
         let id = manifest.id.clone();
+        self.sources.insert(id.clone(), manifest.dir.clone());
+        manifest.validate()?;
 
         // Repo-local plugins need explicit trust before they're live.
         if !manifest.dir.as_os_str().is_empty()
@@ -504,7 +504,7 @@ impl PluginManager {
             self.order.push(id.clone());
         }
         self.enabled
-            .insert(id.clone(), !self.disabled.is_disabled(&id));
+            .insert(id.clone(), !self.disabled.disabled_at(&id, &manifest.dir));
 
         // No `entry` = pure plugin — nothing to connect, done.
         if manifest.entry.is_none() {
@@ -514,26 +514,14 @@ impl PluginManager {
 
         // A plugin the user switched off must not run: no subprocess, no
         // router entries. `enable` followed by a reload registers it again.
-        if self.disabled.is_disabled(&id) {
+        if !self.enabled[&id] {
             info!(plugin = %id, "plugin registered but disabled — runtime not started");
             return Ok(None);
         }
         Ok(Some(manifest))
     }
 
-    /// Export tools → router, keyed by the SAME name `exported_tools` puts in
-    /// the request. The two must agree exactly, or the model calls a name
-    /// the router has never heard of.
     fn finish_plugin(&mut self, id: &str, plugin: Arc<dyn Plugin>) {
-        for t in plugin.export_tools() {
-            let name = t["function"]["name"].as_str().unwrap_or("").to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let advertised = wire_tool_name(id, &name);
-            self.real_tool_names.insert(advertised.clone(), name);
-            self.tool_router.insert(advertised, plugin.clone());
-        }
         self.plugins.insert(id.to_string(), plugin);
         info!(plugin = %id, "plugin registered");
     }
@@ -547,20 +535,11 @@ impl PluginManager {
     /// called with its own tool name, never with the advertised one.
     pub async fn dispatch_tool_call(&self, name: &str, args: Value) -> Result<String, String> {
         let (plugin, real) = self
-            .tool_router
-            .get(name)
-            .map(|p| (p.clone(), name.to_string()))
-            .or_else(|| self.resolve_bare(name))
-            .or_else(|| self.resolve_legacy(name))
+            .resolve_tool(name)
             .ok_or_else(|| self.tool_dispatch_error(name))?;
-        // Defense in depth: even if a stale router entry survives (e.g. a
-        // disable racing a registration), a disabled plugin never executes.
         if !self.enabled.get(plugin.id()).copied().unwrap_or(false) {
             return Err(format!("plugin `{}` is disabled", plugin.id()));
         }
-        // The tool name the MCP server knows — the advertised name was passed
-        // through the wire charset, which is lossy.
-        let real = self.real_tool_names.get(&real).cloned().unwrap_or(real);
 
         let out = plugin
             .call_tool(&real, args)
@@ -595,36 +574,41 @@ impl PluginManager {
         format!("no plugin owns tool `{name}`")
     }
 
-    /// A bare (`get_skill`) or legacy (`ui-skills:get_skill`) call name →
-    /// owning plugin + the advertised name to look the real tool up under.
-    /// Unique-ness is judged against `real_tool_names`, built at registration.
-    fn resolve_bare(&self, name: &str) -> Option<(Arc<dyn Plugin>, String)> {
-        let advertised = self
-            .real_tool_names
-            .iter()
-            .filter(|(_, real)| real.as_str() == name)
-            .map(|(adv, _)| adv.clone())
-            .collect::<Vec<_>>();
-        if advertised.len() != 1 {
-            return None; // unknown, or ambiguous across plugins
-        }
-        let adv = advertised.into_iter().next()?;
-        self.tool_router.get(&adv).map(|p| (p.clone(), adv))
-    }
-
-    /// `plugin_id:tool` → the sanitized advertised name. Snapshots persisted
-    /// before the colon was removed still replay these names. The plugin id
-    /// may itself contain colons (`ui:skills:list_skills`), so EVERY split
-    /// point is tried rather than just the first.
-    fn resolve_legacy(&self, name: &str) -> Option<(Arc<dyn Plugin>, String)> {
-        for (i, _) in name.match_indices(':') {
-            let (pid, tool) = (&name[..i], &name[i + 1..]);
-            let adv = wire_tool_name(pid, tool);
-            if let Some(p) = self.tool_router.get(&adv) {
-                return Some((p.clone(), adv));
+    /// Each plugin contributes one snapshot, including names added after registration.
+    fn resolve_tool(&self, name: &str) -> Option<(&dyn Plugin, String)> {
+        let mut bare = None;
+        let mut ambiguous = false;
+        let mut legacy = None;
+        let mut disabled = None;
+        for (id, plugin) in &self.plugins {
+            if !plugin.connected() {
+                continue;
+            }
+            let enabled = self.enabled.get(id).copied().unwrap_or(false);
+            for real in plugin.tool_names() {
+                let wire = wire_tool_name(id, &real) == name;
+                let qualified =
+                    name.strip_prefix(id).and_then(|s| s.strip_prefix(':')) == Some(&real);
+                if !wire && !qualified && real != name {
+                    continue;
+                }
+                let candidate = (plugin.as_ref(), real);
+                if !enabled {
+                    disabled = Some(candidate);
+                } else if wire {
+                    return Some(candidate);
+                } else if candidate.1 == name {
+                    ambiguous |= bare.replace(candidate).is_some();
+                } else {
+                    legacy = Some(candidate);
+                }
             }
         }
-        None
+        if ambiguous {
+            legacy
+        } else {
+            bare.or(legacy).or(disabled)
+        }
     }
 
     /// `<plugin_context>` blocks appended after the workspace skeleton —
@@ -632,6 +616,9 @@ impl PluginManager {
     pub async fn collect_dynamic_contexts(&self, workspace: &str) -> Vec<String> {
         let mut out = Vec::new();
         for (id, plugin) in &self.plugins {
+            if !plugin.connected() {
+                continue;
+            }
             if !self.enabled.get(id).copied().unwrap_or(false) {
                 continue;
             }
@@ -656,33 +643,31 @@ impl PluginManager {
     /// reload reads, so toggling survives restarts.
     pub fn disable(&mut self, id: &str) {
         self.enabled.insert(id.to_string(), false);
-        self.disabled.set(id, true);
-        self.disabled.save(&disabled_store_path(&self.paths));
-        self.tool_router.retain(|_, p| p.id() != id);
-        // The advertised → real name map is keyed by the advertised name only,
-        // so it must be purged alongside the router — a stale entry would let
-        // `resolve_bare` match a tool the plugin no longer advertises.
-        let plugin = self.plugins.get(id);
-        if let Some(plugin) = plugin {
-            for tool in plugin.export_tools() {
-                if let Some(name) = tool["function"]["name"].as_str() {
-                    self.real_tool_names.remove(&wire_tool_name(id, name));
-                }
-            }
+        if let Some(dir) = self.sources.get(id) {
+            self.disabled.set_at(id, dir, true);
+        } else {
+            self.disabled.set(id, true);
         }
+        self.disabled.save(&disabled_store_path(&self.paths));
     }
 
     /// Whether the user turned this plugin off (persisted intent — separate
     /// from `enabled`, which additionally goes false on load failure).
     pub fn is_disabled(&self, id: &str) -> bool {
-        self.disabled.is_disabled(id)
+        self.sources.get(id).map_or_else(
+            || self.disabled.is_disabled(id),
+            |dir| self.disabled.disabled_at(id, dir),
+        )
     }
 
     pub fn enable(&mut self, id: &str) {
         self.enabled.insert(id.to_string(), true);
-        self.disabled.set(id, false);
+        if let Some(dir) = self.sources.get(id) {
+            self.disabled.set_at(id, dir, false);
+        } else {
+            self.disabled.set(id, false);
+        }
         self.disabled.save(&disabled_store_path(&self.paths));
-        // Re-registering rebuilds the router — tools reappear next request.
     }
 
     /// Plugin metadata for the settings panel.
@@ -693,11 +678,7 @@ impl PluginManager {
                 id: id.clone(),
                 kind: "mcp".into(), // wasm when that runtime lands
                 enabled: self.enabled.get(id).copied().unwrap_or(false),
-                tool_count: self
-                    .tool_router
-                    .values()
-                    .filter(|r| r.id() == p.id())
-                    .count(),
+                tool_count: p.tool_names().len(),
             })
             .collect()
     }
@@ -797,7 +778,9 @@ pub fn discover(repo: &Path, paths: &AppPaths) -> Vec<PathBuf> {
     let mut manifests = Vec::new();
     for d in dirs {
         if let Ok(rd) = std::fs::read_dir(&d) {
-            for e in rd.flatten() {
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
                 let m = e.path().join("manifest.json");
                 if m.exists() {
                     manifests.push(m);
@@ -879,6 +862,17 @@ pub async fn reload_all(
     deny_read: &[PathBuf],
     prev: Option<&PluginManager>,
 ) -> PluginManager {
+    reload_with_reconnect(repo, paths, deny_read, prev, None).await
+}
+
+/// Reconnect one source even when its manifest is unchanged.
+pub async fn reload_with_reconnect(
+    repo: &Path,
+    paths: &AppPaths,
+    deny_read: &[PathBuf],
+    prev: Option<&PluginManager>,
+    reconnect: Option<&Path>,
+) -> PluginManager {
     let mut mgr = PluginManager::new(paths.clone());
     for path in deny_read {
         if !mgr.sandbox_deny_read.contains(path) {
@@ -890,7 +884,10 @@ pub async fn reload_all(
     mgr.trust = TrustStore::load(&trust_store_path(paths));
     mgr.disabled = DisabledStore::load(&disabled_store_path(paths));
     let mut pending: Vec<(String, PluginManifest, Option<Arc<dyn Plugin>>)> = Vec::new();
-    for mpath in discover(repo, paths) {
+    // The last discovered source for an id owns its tools, commands and hooks.
+    let mut discovered = Vec::new();
+    let mut seen = HashSet::new();
+    for mpath in discover(repo, paths).into_iter().rev() {
         let Ok(text) = std::fs::read_to_string(&mpath) else {
             continue;
         };
@@ -902,17 +899,25 @@ pub async fn reload_all(
         // repo-local trust scope below and a relative hook `run.command`.
         manifest.dir = mpath.parent().unwrap_or(Path::new("")).to_path_buf();
         let id = manifest.id.clone();
-        if let Some(prev) = prev {
-            if let (Some(old), Some(live)) = (prev.fingerprints.get(&id), prev.plugins.get(&id)) {
-                if *old == text && prev.sandbox_deny_read == mgr.sandbox_deny_read {
-                    mgr.reusable.insert(id.clone(), live.clone());
-                }
-            }
+        if seen.insert(id) {
+            discovered.push((manifest, text));
         }
+    }
+    for (manifest, text) in discovered.into_iter().rev() {
+        let id = manifest.id.clone();
+        let reusable = prev.filter(|prev| {
+            reconnect != Some(manifest.dir.as_path())
+                && prev.sources.get(&id) == Some(&manifest.dir)
+                && prev.fingerprints.get(&id) == Some(&text)
+                && prev.sandbox_deny_read == mgr.sandbox_deny_read
+        });
         mgr.fingerprints.insert(id.clone(), text);
         match mgr.prepare_plugin(manifest, repo) {
             Ok(Some(m)) => {
-                let live = mgr.reusable.remove(&id);
+                let live = reusable
+                    .and_then(|prev| prev.plugins.get(&id))
+                    .filter(|p| p.connected())
+                    .cloned();
                 pending.push((id, m, live));
             }
             Ok(None) => {}
@@ -1076,13 +1081,6 @@ mod tests {
         // Drive the real registration/dispatch path via a manager.
         let mut mgr = super::PluginManager::new(test_paths());
         let plugin: Arc<dyn Plugin> = fake.clone();
-        for (real, adv) in [
-            ("list_skills", &advertised[0]),
-            ("get_skill", &advertised[1]),
-        ] {
-            mgr.real_tool_names.insert(adv.clone(), real.to_string());
-            mgr.tool_router.insert(adv.clone(), plugin.clone());
-        }
         mgr.plugins.insert(fake.id().to_string(), plugin);
         mgr.enabled.insert(fake.id().to_string(), true);
 
@@ -1137,8 +1135,6 @@ mod tests {
         let mut mgr = super::PluginManager::new(test_paths());
         let plugin: Arc<dyn Plugin> = Arc::new(Fake);
         let adv = wire_tool_name("off", "echo");
-        mgr.real_tool_names.insert(adv.clone(), "echo".into());
-        mgr.tool_router.insert(adv.clone(), plugin.clone());
         mgr.plugins.insert("off".into(), plugin);
         mgr.enabled.insert("off".into(), false);
         for name in [adv.as_str(), "echo"] {
@@ -1414,14 +1410,8 @@ mod tests {
                 id: id.into(),
                 tools,
             });
-            mgr.plugins.insert(id.into(), p.clone());
+            mgr.plugins.insert(id.into(), p);
             mgr.enabled.insert(id.into(), true);
-            for t in p.export_tools() {
-                let real = t["function"]["name"].as_str().unwrap().to_string();
-                let adv = wire_tool_name(id, &real);
-                mgr.real_tool_names.insert(adv.clone(), real);
-                mgr.tool_router.insert(adv, p.clone());
-            }
         }
 
         let advertised = mgr.exported_tools();
@@ -1555,7 +1545,7 @@ mod trust_content_tests {
 /// from disk the way discovery reads it. Granting trust and checking it both
 /// go through here, so they hash the same bytes the loader will run.
 pub fn current_manifest(id: &str, repo: &Path, paths: &AppPaths) -> Option<PluginManifest> {
-    discover(repo, paths).into_iter().find_map(|mpath| {
+    discover(repo, paths).into_iter().rev().find_map(|mpath| {
         let text = std::fs::read_to_string(&mpath).ok()?;
         let mut m: PluginManifest = serde_json::from_str(&text).ok()?;
         if m.id != id {

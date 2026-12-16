@@ -21,8 +21,9 @@ use serde_json::Value;
 
 pub use hooks::{hooks_from_manifest, CommandHook, InputVerdict, ToolVerdict};
 pub use manager::{
-    current_manifest, disabled_store_path, discover, load_all, reload_all, trust_store_path,
-    wire_tool_name, DisabledStore, PluginCommand, PluginInfo, PluginManager, TrustStore,
+    current_manifest, disabled_store_path, discover, load_all, reload_all, reload_with_reconnect,
+    trust_store_path, wire_tool_name, DisabledStore, PluginCommand, PluginInfo, PluginManager,
+    TrustStore,
 };
 pub use manifest::{HookDecl, HookRun, McpServerEntry, PluginKind, PluginManifest, HOOK_EVENTS};
 pub use mcp::McpClient;
@@ -32,6 +33,9 @@ pub use mcp::McpClient;
 #[async_trait::async_trait]
 pub trait Plugin: Send + Sync {
     fn id(&self) -> &str;
+    fn connected(&self) -> bool {
+        true
+    }
     /// JSON Schema array for the LLM `tools` request.
     fn export_tools(&self) -> Vec<Value>;
     /// `(name, version)` the server reported at `initialize` — read from the
@@ -41,7 +45,10 @@ pub trait Plugin: Send + Sync {
     }
     /// Tool names advertised by `tools/list`, from the same cached handshake.
     fn tool_names(&self) -> Vec<String> {
-        Vec::new()
+        self.export_tools()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str().map(String::from))
+            .collect()
     }
     async fn call_tool(&self, name: &str, args: Value) -> Result<String>;
     /// Context-provider hook — injects `<plugin_context>` after the
@@ -59,6 +66,10 @@ pub struct McpPlugin {
 
 #[async_trait::async_trait]
 impl Plugin for McpPlugin {
+    fn connected(&self) -> bool {
+        self.client.connected()
+    }
+
     fn id(&self) -> &str {
         &self.manifest.id
     }

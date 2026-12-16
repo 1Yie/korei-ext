@@ -5,6 +5,94 @@ use std::path::Path;
 use agent_plugin::{McpClient, PluginManager, PluginManifest};
 use serde_json::{json, Value};
 
+#[tokio::test]
+async fn list_changed_updates_dispatch_while_a_call_is_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+state=old
+while IFS= read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    case "$line" in
+        *notifications/initialized*) continue ;;
+        *initialize*) result='{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"live","version":"1"}}' ;;
+        *tools/list*)
+            case "$state" in
+                old) result='{"tools":[{"name":"old"}]}' ;;
+                new) result='{"tools":[{"name":"new.tool"}]}' ;;
+                broken) result='{"invalid":true}'; touch "$MARKER" ;;
+                empty) result='{"tools":[]}' ;;
+            esac ;;
+        *tools/call*)
+            case "$line" in
+                *'"name":"old"'*) state=new ;;
+                *'"empty":true'*) state=empty ;;
+                *'"name":"new.tool"'*) state=broken ;;
+                *) exit 2 ;;
+            esac
+            printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+            result='{"content":[{"type":"text","text":"ok"}]}' ;;
+        *) continue ;;
+    esac
+    printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+"#;
+    let mut manifest = server_manifest(dir.path(), json!({}));
+    manifest.entry = Some(
+        json!({"command":"/bin/sh","args":["-c",script],"env":{"MARKER":dir.path().join("refreshed")}}),
+    );
+    let mut manager = PluginManager::new(agent_paths::AppPaths::new(
+        dir.path().join("cfg"),
+        dir.path(),
+        ".test",
+    ));
+    manager.register_plugin(manifest, dir.path()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        assert_eq!(
+            manager
+                .dispatch_tool_call("fixture__old", json!({}))
+                .await
+                .unwrap(),
+            "ok\n"
+        );
+        while manager.status()[0]["tools"] != json!(["new.tool"]) {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            manager.exported_tools()[0]["function"]["name"],
+            "fixture__new_tool"
+        );
+        for removed in ["fixture__old", "old", "fixture:old"] {
+            assert!(manager
+                .dispatch_tool_call(removed, json!({}))
+                .await
+                .is_err());
+        }
+        assert_eq!(
+            manager
+                .dispatch_tool_call("fixture__new_tool", json!({}))
+                .await
+                .unwrap(),
+            "ok\n"
+        );
+        while !dir.path().join("refreshed").exists() {
+            tokio::task::yield_now().await;
+        }
+        manager
+            .dispatch_tool_call("new.tool", json!({"empty": true}))
+            .await
+            .unwrap();
+        while !manager.exported_tools().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(manager
+            .dispatch_tool_call("fixture__new_tool", json!({}))
+            .await
+            .is_err());
+    })
+    .await
+    .expect("stdio reader must continue processing RPC replies during refresh");
+}
+
 fn server_manifest(dir: &Path, reply: Value) -> PluginManifest {
     let script = r#"
 while IFS= read -r line; do
@@ -13,6 +101,7 @@ while IFS= read -r line; do
     *initialize*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id" ;;
     *tools/list*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"run","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
     *tools/call*)
+      [ "$EXIT_ON_CALL" = 1 ] && exit 0
       printf 'call\n' >> "$CALL_LOG"
       printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$TOOL_REPLY" ;;
   esac
@@ -139,4 +228,26 @@ async fn manager_caps_success_application_errors_and_rpc_errors_at_the_same_utf8
             "call\n"
         );
     }
+}
+
+#[tokio::test]
+async fn stdio_exit_releases_pending_calls_and_withdraws_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut manifest = server_manifest(dir.path(), json!({}));
+    manifest.entry.as_mut().unwrap()["env"]["EXIT_ON_CALL"] = json!("1");
+    let mut manager = PluginManager::new(agent_paths::AppPaths::new(
+        dir.path().join("config"),
+        dir.path(),
+        ".test",
+    ));
+    manager.register_plugin(manifest, dir.path()).await.unwrap();
+    assert_eq!(manager.status()[0]["connected"], true);
+    let call = manager.dispatch_tool_call("fixture__run", json!({}));
+    let error = tokio::time::timeout(std::time::Duration::from_secs(3), call)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.contains("disconnected"), "{error}");
+    assert_eq!(manager.status()[0]["connected"], false);
+    assert!(manager.exported_tools().is_empty());
 }
