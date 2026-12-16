@@ -1,7 +1,7 @@
 use rquickjs::allocator::{Allocator, RustAllocator};
 use std::{alloc::Layout, cell::Cell, mem, ptr, rc::Rc};
 
-// RustAllocator 0.14 rounds payloads to u64 alignment and prefixes a usize header.
+// RustAllocator 0.15 rounds payloads to u64 alignment and prefixes a usize header.
 const ALIGN: usize = mem::align_of::<u64>();
 const HEADER: usize = if mem::size_of::<usize>() > ALIGN {
     mem::size_of::<usize>()

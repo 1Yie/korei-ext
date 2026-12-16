@@ -616,7 +616,7 @@ impl Dir {
             std::ptr::null_mut(),
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         )?;
-        let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let information = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         let mut status = IoStatus {
             status: 0,
             information: 0,

@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 
 declare -A ALLOW=(
   [agent-sandbox]=""
+  [agent-code-mode]="agent-tool"
   [agent-computer]=""
   [agent-paths]=""
   [agent-skills]=""
@@ -17,7 +18,7 @@ declare -A ALLOW=(
   [agent-tools-shell]="agent-capabilities agent-sandbox agent-tool"
   [agent-tools-computer]="agent-capabilities agent-computer agent-llm-core agent-paths agent-tool"
   [agent-tools-office]="agent-capabilities agent-sandbox agent-tool agent-tools-shell"
-  [agent-tools-serena]="agent-capabilities agent-tool"
+  [agent-tools-serena]="agent-capabilities agent-sandbox agent-tool"
 )
 # Kernel crates an extension must never depend on.
 KERNEL_FORBIDDEN=" agent-kernel agent-ipc agent-testkit "

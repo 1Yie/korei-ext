@@ -11,15 +11,15 @@ serde_json = "1"
 thiserror = "2"
 anyhow = "1"
 tracing = "0.1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-htmd = "0.5"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+htmd = "0.8"
 ignore = "0.4"
 globset = "0.4"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-similar = "2"
+similar = "3"
 strsim = "0.11"
-toml = "0.9"
-dirs = "6"
+toml = "1"
+dirs = "7"
 image = { version = "0.25", default-features = false, features = ["png"] }
 schemars = "1"
 grep-searcher = "0.1"

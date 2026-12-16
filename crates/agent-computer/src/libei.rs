@@ -171,7 +171,7 @@ async fn negotiate_inner() -> Result<(Arc<Connection>, reis::tokio::EiConvertEve
     rd.select_devices(
         &session,
         SelectDevicesOptions::default()
-            .set_devices(DeviceType::Pointer | DeviceType::Keyboard)
+            .set_devices(DeviceType::POINTER | DeviceType::KEYBOARD)
             .set_persist_mode(PersistMode::ExplicitlyRevoked),
     )
     .await
