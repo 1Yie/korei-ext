@@ -439,9 +439,19 @@ mod tests {
                 lease.clone(),
                 &cfg,
                 "/bin/sh",
-                &["-c", "printf leased > original; sleep 30"],
+                &["-c", "printf leased > original && printf 1 && read -r release"],
             )
             .unwrap();
+        // Spawning does not guarantee the shell has run its first instruction.
+        // Wait for the write and hold the process on stdin until we kill it.
+        let ready = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            child.stdout.as_mut().unwrap().read_u8(),
+        )
+        .await
+        .expect("sandboxed write timed out")
+        .unwrap();
+        assert_eq!(ready, b'1');
         assert!(
             snapshot.seal().is_err(),
             "a live prepared process must occupy the lease"
