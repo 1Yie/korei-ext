@@ -10,6 +10,8 @@ name = "agent-sandbox-launcher"
 path = "src/bin/agent-sandbox-launcher.rs"
 
 [dependencies]
+serde.workspace = true
+toml.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true

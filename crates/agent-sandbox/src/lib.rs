@@ -109,6 +109,7 @@ fn bwrap_on_path() -> bool {
         .unwrap_or(false)
 }
 
+pub mod command_policy;
 /// Shell AST — structural parse of a command line (parser layer of the
 /// sandbox pipeline; safety decisions live in capability/audit/policy).
 pub mod shell_ast;

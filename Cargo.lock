@@ -116,9 +116,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "libc",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml",
  "tracing",
  "windows-sys 0.101.0",
 ]

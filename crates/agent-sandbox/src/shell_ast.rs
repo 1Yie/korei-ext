@@ -41,6 +41,18 @@ pub struct Command {
     pub substitutions: Vec<Node>,
 }
 
+/// A process API already split the argument vector. Never reinterpret data
+/// such as quotes or pipes in a process argument as shell syntax.
+pub fn from_argv(program: &str, args: &[String]) -> Node {
+    Node::Simple(Command {
+        program: program.into(),
+        args: args.to_vec(),
+        redirects: vec![],
+        has_substitution: false,
+        substitutions: vec![],
+    })
+}
+
 /// A redirection: `>`, `>>`, `<`, `2>`, `2>>`, `&>` applied to a target.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Redirect {
@@ -55,14 +67,22 @@ pub struct Redirect {
 /// Parse shell text into a `Node`. Never fails — unparseable tail becomes a
 /// `Simple` node holding the raw text so nothing is silently dropped.
 pub fn parse(input: &str) -> Node {
-    let tokens = tokenize(input);
+    parsed(input).0
+}
+
+/// Preserve evidence of dynamic words and descriptor redirects even when
+/// the best-effort tree can only represent their literal parts.
+pub(crate) fn parsed(input: &str) -> (Node, Syntax) {
+    let mut syntax = Syntax::default();
+    let tokens = tokenize(input, &mut syntax);
     let mut p = Parser {
         toks: &tokens,
         pos: 0,
     };
     let node = p.parse_list();
     // Trailing tokens → wrap the remainder so nothing is lost.
-    if p.pos < p.toks.len() {
+    let node = if p.pos < p.toks.len() {
+        syntax.dynamic = true;
         let rest = p.toks[p.pos..].join(" ");
         Node::Seq(
             Box::new(node),
@@ -76,20 +96,62 @@ pub fn parse(input: &str) -> Node {
         )
     } else {
         node
-    }
+    };
+    (node, syntax)
+}
+
+#[derive(Default)]
+pub(crate) struct Syntax {
+    pub dynamic: bool,
+    pub redirect: bool,
 }
 
 // ---- tokenizer -----------------------------------------------------------
 
 /// Split shell text into tokens, respecting quotes, `$( )`, backticks, and
 /// the multi-char operators `&&` `||` `>>` `2>` `&>` `;;`.
-fn tokenize(input: &str) -> Vec<String> {
+fn tokenize(input: &str, syntax: &mut Syntax) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut chars = input.chars().peekable();
     let mut quote: Option<char> = None;
     let mut subst_depth = 0usize;
     while let Some(c) = chars.next() {
+        if c == '\0' {
+            syntax.dynamic = true;
+        }
+        if quote != Some('\'') {
+            if c == '\\' {
+                cur.push(c);
+                if let Some(next) = chars.next() {
+                    if next == '\n' {
+                        syntax.dynamic = true;
+                    }
+                    cur.push(next);
+                } else {
+                    syntax.dynamic = true;
+                }
+                continue;
+            }
+            if matches!(c, '$' | '\x60') {
+                syntax.dynamic = true;
+            }
+        }
+        if quote.is_none() {
+            if matches!(c, '>' | '<') {
+                syntax.redirect = true;
+            }
+            if matches!(c, '*' | '?' | '[' | '{' | '}' | '~' | '#' | '!' | '\r')
+                || c.is_whitespace() && !matches!(c, ' ' | '\t')
+            {
+                syntax.dynamic = true;
+            }
+            if c == '\n' && subst_depth == 0 {
+                flush(&mut cur, &mut out);
+                out.push(";".into());
+                continue;
+            }
+        }
         match quote {
             // Inside single quotes — everything literal until `'`.
             Some('\'') => {
@@ -226,6 +288,7 @@ fn tokenize(input: &str) -> Vec<String> {
             }
         }
     }
+    syntax.dynamic |= quote.is_some() || subst_depth != 0;
     if !cur.is_empty() {
         out.push(cur);
     }
@@ -239,6 +302,29 @@ fn flush(cur: &mut String, out: &mut Vec<String>) {
 }
 
 // ---- parser --------------------------------------------------------------
+
+// Decode after recognizing operators, so a quoted "|" stays an argument.
+// Expansion is never evaluated. The lexer marks it as non-literal.
+fn literal(raw: &str) -> String {
+    let mut quote = None;
+    let mut chars = raw.chars().peekable();
+    let mut word = String::new();
+    while let Some(c) = chars.next() {
+        if Some(c) == quote {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == '\\'
+            && quote != Some('\'')
+            && (quote.is_none() || matches!(chars.peek(), Some('"' | '\\' | '$' | '\x60')))
+        {
+            word.push(chars.next().unwrap_or('\\'));
+        } else {
+            word.push(c);
+        }
+    }
+    word
+}
 
 struct Parser<'a> {
     toks: &'a [String],
@@ -310,7 +396,7 @@ impl<'a> Parser<'a> {
                     redirects.push(Redirect {
                         write: op != "<",
                         append: op == ">>",
-                        target,
+                        target: literal(&target),
                     });
                 }
                 _ => {
@@ -321,12 +407,13 @@ impl<'a> Parser<'a> {
         // Split program from args; detect + parse `$( )`/backtick substs.
         let mut subs = Vec::new();
         let mut has_sub = false;
-        for w in &mut words {
+        for w in &words {
             for inner in extract_substitutions(w) {
                 has_sub = true;
                 subs.push(parse(&inner));
             }
         }
+        let words: Vec<_> = words.iter().map(|w| literal(w)).collect();
         let program = words.first().cloned().unwrap_or_default();
         Node::Simple(Command {
             program,
@@ -343,9 +430,20 @@ fn extract_substitutions(word: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = word.as_bytes();
     let mut i = 0;
+    let mut quote = None;
     while i < bytes.len() {
+        let b = bytes[i];
+        if Some(b) == quote {
+            quote = None;
+        } else if quote.is_none() && matches!(b, b'\'' | b'"') {
+            quote = Some(b);
+        } else if quote == Some(b'\'') {
+            // A single-quoted argument contains no substitutions.
+        } else if b == b'\\' {
+            i += 1;
+        }
         // $( … ) — balance parens.
-        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
+        else if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
             let mut depth = 1;
             let start = i + 2;
             let mut j = start;
@@ -431,7 +529,9 @@ mod tests {
             assert!(c.redirects.is_empty(), "{cmd}: {:?}", c.redirects);
             assert_eq!(c.program, program, "{cmd}");
             assert!(
-                !c.args.iter().any(|a| a.chars().all(|ch| ch.is_ascii_digit())),
+                !c.args
+                    .iter()
+                    .any(|a| a.chars().all(|ch| ch.is_ascii_digit())),
                 "{cmd}: the fd prefix became an argument: {:?}",
                 c.args
             );

@@ -73,9 +73,30 @@ pub fn prepare<C: WorkspaceCtx + SandboxCtx>(
     command: &str,
     timeout: Duration,
 ) -> Result<(agent_sandbox::AuditResult, agent_sandbox::SandboxConfig), ToolError> {
+    prepare_tree(ctx, &agent_sandbox::shell_ast::parse(command), timeout)
+}
+
+pub fn prepare_argv<C: WorkspaceCtx + SandboxCtx>(
+    ctx: &C,
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(agent_sandbox::AuditResult, agent_sandbox::SandboxConfig), ToolError> {
+    prepare_tree(
+        ctx,
+        &agent_sandbox::shell_ast::from_argv(program, args),
+        timeout,
+    )
+}
+
+fn prepare_tree<C: WorkspaceCtx + SandboxCtx>(
+    ctx: &C,
+    tree: &agent_sandbox::shell_ast::Node,
+    timeout: Duration,
+) -> Result<(agent_sandbox::AuditResult, agent_sandbox::SandboxConfig), ToolError> {
     let root = ctx.root()?;
     let (read, write) = linked_mounts(ctx);
-    let verdict = agent_sandbox::audit_command_rooted(command, Some(root), &read, &write);
+    let verdict = agent_sandbox::audit::audit_tree(tree, Some(root), &read, &write);
     let mut limits = ctx.sandbox_limits();
     for p in read {
         if !limits.extra_ro_mounts.contains(&p) {
@@ -210,7 +231,8 @@ mod tests {
                 access: RootAccess::Read,
             },
         ]);
-        let mut ctx = crate::TestCtx::with_sandbox(&ws, std::sync::Arc::new(agent_sandbox::NoneBackend));
+        let mut ctx =
+            crate::TestCtx::with_sandbox(&ws, std::sync::Arc::new(agent_sandbox::NoneBackend));
         ctx.install_linked_roots(roots);
         let cmd = format!("echo x > {}/a.txt", rw.display());
         let (verdict, cfg) = prepare(&ctx, &cmd, Duration::from_secs(5)).unwrap();
@@ -276,9 +298,7 @@ mod tests {
         // proven harmless, so the permission gate asks instead of refusing —
         // the user's click is the authorization, and a legitimate read through
         // the same kind of verb never turns into an edit.
-        for cmd in [
-            format!("patch -p0 < {}", other_file.display()),
-        ] {
+        for cmd in [format!("patch -p0 < {}", other_file.display())] {
             assert!(
                 refuse_unconfined_write(&ctx, &cmd).is_ok(),
                 "not refused, it must ask: {cmd}"

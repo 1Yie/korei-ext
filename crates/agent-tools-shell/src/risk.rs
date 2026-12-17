@@ -3,56 +3,23 @@
 use std::sync::Arc;
 
 use agent_capabilities::{SandboxCtx, WorkspaceCtx};
+use agent_sandbox::command_policy::{analyze, analyze_argv, Analysis, Effect};
 use agent_tool::{Args, CallRisk, Review};
-
-const READONLY_SHELL: &[&str] = &[
-    "ls",
-    "cat",
-    "head",
-    "tail",
-    "grep",
-    "rg",
-    "find",
-    "pwd",
-    "wc",
-    "git status",
-    "git diff",
-    "git log",
-    "git show",
-    "git branch",
-    "file",
-    "stat",
-    "du",
-    "df",
-    "echo",
-    "which",
-    "env",
-    "tree",
-    "uname",
-    "date",
-    "hostname",
-    "id",
-    "whoami",
-];
-
-const DESTRUCTIVE_PHRASES: &[&str] = &["git reset --hard", "git clean -f", "git checkout --"];
-const DESTRUCTIVE_BINARIES: &[&str] = &[
-    "rm", "mv", "dd", "mkfs", "shutdown", "reboot", "kill", "pkill",
-];
-
-/// Flags that turn a reader into a writer: `find -delete`, `find -exec rm`,
-/// `find -fprint`. A file argument to `sort`/`curl`/`cc` is already its own
-/// verb, so only the readers' own escaping flags need naming.
-const WRITING_FLAGS: &[&str] = &[
-    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf",
-];
 
 pub fn review<C: WorkspaceCtx + SandboxCtx>(args: &Args, ctx: &Arc<C>) -> Review {
     let Some(command) = args.get("command").and_then(|v| v.as_str()) else {
         return Review::default();
     };
+    let analysis = analyze(command);
+    let risk = contextual_risk(command, &**ctx, &analysis);
+    let persistent = args.get("persistent").and_then(|v| v.as_bool()) == Some(true);
     Review {
-        risk: classify_in(command, &**ctx),
+        risk: if persistent && risk == CallRisk::Readonly {
+            CallRisk::Normal
+        } else {
+            risk
+        },
+        action: analysis.action,
         // A command the run would refuse anyway must not raise a card first:
         // clicking 允许 on it changes nothing, and the refusal is the answer.
         deny: crate::sandbox_cfg::refuse_unconfined_write(&**ctx, command)
@@ -75,7 +42,25 @@ pub fn review<C: WorkspaceCtx + SandboxCtx>(args: &Args, ctx: &Arc<C>) -> Review
 /// the case where "we could not prove the target is in scope" and "it writes
 /// elsewhere" are the same answer.
 pub fn classify_in<C: WorkspaceCtx + SandboxCtx>(command: &str, ctx: &C) -> CallRisk {
-    let risk = classify(command);
+    contextual_risk(command, ctx, &analyze(command))
+}
+
+/// Native process calls already have typed arguments and a private workspace.
+pub fn review_argv(program: &str, args: &[String]) -> Review {
+    let analysis = analyze_argv(program, args);
+    Review {
+        risk: call_risk(analysis.effect),
+        action: analysis.action,
+        ..Default::default()
+    }
+}
+
+fn contextual_risk<C: WorkspaceCtx + SandboxCtx>(
+    command: &str,
+    ctx: &C,
+    analysis: &Analysis,
+) -> CallRisk {
+    let risk = call_risk(analysis.effect);
     // An explicitly destructive call already asks. A read-only line changes
     // nothing wherever it points, so where it reads is not a question.
     if risk != CallRisk::Normal || !crate::sandbox_cfg::is_unconfined(ctx) {
@@ -83,7 +68,7 @@ pub fn classify_in<C: WorkspaceCtx + SandboxCtx>(command: &str, ctx: &C) -> Call
     }
     // Nor is a line that only reads and stages into scrub space: `2>/dev/null`
     // and a `/tmp` scratch file leave nothing to grant.
-    if reads_and_scratch(command) {
+    if analysis.reads_and_scratch {
         return risk;
     }
     let Ok(root) = ctx.root() else {
@@ -112,142 +97,21 @@ pub fn classify_in<C: WorkspaceCtx + SandboxCtx>(command: &str, ctx: &C) -> Call
     risk
 }
 
+fn call_risk(effect: Effect) -> CallRisk {
+    match effect {
+        Effect::Read => CallRisk::Readonly,
+        Effect::Other => CallRisk::Normal,
+        Effect::Destructive => CallRisk::RequiresApproval,
+        Effect::Critical => CallRisk::Critical,
+    }
+}
+
 pub fn classify(command: &str) -> CallRisk {
-    if is_destructive(command) {
-        CallRisk::RequiresApproval
-    } else if only_reads(command) {
-        CallRisk::Readonly
-    } else {
-        CallRisk::Normal
-    }
+    call_risk(analyze(command).effect)
 }
 
-/// Every segment of the line is a program that cannot write: a read-only verb,
-/// a `cd` that only moves the shell, no write redirect, no substitution. A
-/// chain of those changes nothing wherever it points, so *where it reads* is
-/// not a question the user has to answer — `cd ../other && grep x y` is the
-/// ordinary shape of reading a sibling repository.
-fn only_reads(cmd: &str) -> bool {
-    reads_without_writing(cmd, false)
-}
-
-/// The same walk with scrub space excused: a write redirect into `/tmp` or
-/// `/dev/null` is how a line stages a scratch file or silences a stream, and
-/// it leaves nothing behind the user has to grant.
-fn reads_and_scratch(cmd: &str) -> bool {
-    reads_without_writing(cmd, true)
-}
-
-fn reads_without_writing(cmd: &str, allow_scratch_writes: bool) -> bool {
-    use agent_sandbox::shell_ast::{parse, Node};
-    fn segment(node: &Node, allow_scratch_writes: bool) -> bool {
-        match node {
-            Node::And(a, b) | Node::Or(a, b) | Node::Seq(a, b) => {
-                segment(a, allow_scratch_writes) && segment(b, allow_scratch_writes)
-            }
-            Node::Pipe(cmds) => cmds.iter().all(|c| segment(c, allow_scratch_writes)),
-            Node::Subshell(inner) => segment(inner, allow_scratch_writes),
-            Node::Simple(cmd) => simple_reads(cmd, allow_scratch_writes),
-        }
-    }
-    let c = cmd.trim();
-    !c.is_empty() && segment(&parse(c), allow_scratch_writes)
-}
-
-fn simple_reads(cmd: &agent_sandbox::shell_ast::Command, allow_scratch_writes: bool) -> bool {
-    let writes_anywhere = cmd.redirects.iter().any(|r| {
-        r.write
-            && !(allow_scratch_writes
-                && agent_sandbox::is_scratch(std::path::Path::new(&r.target)))
-    });
-    if writes_anywhere {
-        return false;
-    }
-    // The parser flags well-formed substitutions; an unterminated backtick or
-    // a `$(` split across words still hides a second command, so the raw text
-    // is checked too.
-    if cmd.has_substitution
-        || std::iter::once(&cmd.program)
-            .chain(cmd.args.iter())
-            .any(|w| w.contains('`') || w.contains("$("))
-    {
-        return false;
-    }
-    let prog = cmd.program.rsplit('/').next().unwrap_or(&cmd.program);
-    if prog.is_empty() {
-        return false;
-    }
-    if prog == "cd" {
-        return true;
-    }
-    if !readonly_verb(prog, &cmd.args) {
-        return false;
-    }
-    // `sed -i` rewrites what it was given to read; `grep -i` only ignores
-    // case, so the flag is read per program, never on its own.
-    let in_place = matches!(prog, "sed" | "perl" | "ruby")
-        && cmd.args.iter().any(|a| in_place_flag(a));
-    !in_place && !cmd.args.iter().any(|a| WRITING_FLAGS.contains(&a.as_str()))
-}
-
-/// `-i` / `-i.bak` / `-pi` / `--in-place[=SUF]` — the flag that makes an
-/// editor rewrite the file in place.
-fn in_place_flag(arg: &str) -> bool {
-    arg == "-i" || arg.starts_with("--in-place") || (arg.starts_with("-i") && !arg.starts_with("--"))
-}
-
-/// `git status`-style verbs are two words (`READONLY_SHELL` lists them that
-/// way); everything else is matched on the program alone.
-fn readonly_verb(prog: &str, args: &[String]) -> bool {
-    if let Some(head) = args.first() {
-        if READONLY_SHELL.contains(&format!("{prog} {head}").as_str()) {
-            return true;
-        }
-    }
-    READONLY_SHELL.contains(&prog)
-}
-
-fn is_destructive(cmd: &str) -> bool {
-    let c = cmd.trim();
-    if c.is_empty() {
-        return false;
-    }
-    for phrase in DESTRUCTIVE_PHRASES {
-        if c.contains(phrase) {
-            return true;
-        }
-    }
-    for segment in c.split([';', '&', '|']) {
-        let seg = segment.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        let words: Vec<&str> = seg.split_whitespace().collect();
-        if words.is_empty() {
-            continue;
-        }
-        let mut idx = 0;
-        while idx < words.len() {
-            let w = words[idx];
-            if w == "sudo" || w == "env" || w == "nohup" || w == "xargs" {
-                idx += 1;
-                continue;
-            }
-            if w.starts_with('-') {
-                idx += 1;
-                continue;
-            }
-            let bin = std::path::Path::new(w)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(w);
-            if DESTRUCTIVE_BINARIES.contains(&bin) {
-                return true;
-            }
-            break;
-        }
-    }
-    false
+pub fn batch_readonly(command: &str) -> bool {
+    analyze(command).batchable
 }
 
 #[cfg(test)]
@@ -255,7 +119,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_checks_parameters_and_rejects_shell_syntax() {
+        for command in [
+            "rg --pretty needle src",
+            "rg 'hello world' src",
+            "rg -n -e -delete src",
+            "rg 'a|b' src",
+            "git diff --stat HEAD",
+            "git diff --stat -- 'read me.md'",
+            "echo 'git reset --hard'",
+            "git log -8 --oneline",
+            "git log --oneline -12",
+            "git log -n 20 --stat",
+            "git log --graph -n3",
+            "git log --max-count=15 --oneline -- src/main.rs",
+            "git diff --name-status --cached",
+            "git branch --show-current",
+            "git status --short -- src",
+            "rg -n needle src",
+            "pwd",
+        ] {
+            assert!(batch_readonly(command), "{command}");
+        }
+        for command in [
+            "rg --pre=helper needle",
+            "rg 'unterminated",
+            "git log -n",
+            "git log -n -8",
+            "git log -8x",
+            "git log --max-count=",
+            "git log -8 --output=report",
+            "git diff --output report",
+            "git branch new",
+            "git branch -- new",
+            "git -c x=y status",
+            "pwd && pwd",
+            "pwd; pwd",
+            "pwd | head",
+            "pwd\nrm file",
+            "pwd &",
+            "cat < file",
+            "pwd >&2",
+            "pwd > report",
+            "echo $(pwd)",
+            "rg --pre helper needle",
+            "find . -delete",
+            "tree -o report",
+            "rg $FLAGS needle",
+            "find . -ex''ec",
+            "cargo test",
+        ] {
+            assert!(!batch_readonly(command), "{command}");
+        }
+    }
+
+    #[test]
     fn destructive_command_no_false_positives() {
+        assert_eq!(classify("rm -rf /"), CallRisk::Critical);
         for command in [
             "git add .",
             "git add src/main.rs",
@@ -264,7 +184,7 @@ mod tests {
             "echo middle",
             "cat address.txt",
         ] {
-            assert!(!is_destructive(command), "{command}");
+            assert_ne!(classify(command), CallRisk::RequiresApproval, "{command}");
         }
         for command in [
             "rm file.txt",
@@ -277,17 +197,37 @@ mod tests {
             "git clean -f",
             "echo hi && rm -rf bad",
         ] {
-            assert!(is_destructive(command), "{command}");
+            assert_eq!(classify(command), CallRisk::RequiresApproval, "{command}");
         }
     }
 
     #[test]
     fn readonly_commands_cannot_hide_writes_or_chained_commands() {
-        for command in ["ls -la", "git status", "cat file.txt", " pwd "] {
+        for command in [
+            "ls -la",
+            "git status",
+            "tree -L 2 src",
+            "git branch --show-current",
+            "git diff --cached --stat",
+            "git log -5 --oneline",
+            "cat file.txt",
+            " pwd ",
+        ] {
             assert_eq!(classify(command), CallRisk::Readonly, "{command}");
         }
         for command in [
             "",
+            "git branch feature",
+            "git branch -D old",
+            "git diff --output=report",
+            "git diff -- src\ntouch report",
+            "git log --output report",
+            "env cargo build",
+            "hostname renamed",
+            "date -s tomorrow",
+            "tree -o report src",
+            "tree -ao report src",
+            "rg --pre helper needle",
             "cargo test",
             "mkdir demo",
             "cat a > b.txt",
@@ -338,7 +278,13 @@ mod tests {
         // Silencing a stream is not a write of its own: the line reads outside
         // and writes only to `/dev/null`, so nothing here is a reach to grant.
         assert_eq!(
-            classify_in(&format!("grep -rn foo {}/src 2>/dev/null | head -20", other.display()), &ctx),
+            classify_in(
+                &format!(
+                    "grep -rn foo {}/src 2>/dev/null | head -20",
+                    other.display()
+                ),
+                &ctx
+            ),
             CallRisk::Normal
         );
         // A write that stays in the workspace or in scrub space asks nothing —
@@ -366,7 +312,10 @@ mod tests {
     fn a_confining_sandbox_adds_no_question() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = crate::TestCtx::with_sandbox(dir.path(), Arc::new(Confining));
-        assert_eq!(classify_in("echo x > /tmp/elsewhere/a", &ctx), CallRisk::Normal);
+        assert_eq!(
+            classify_in("echo x > /tmp/elsewhere/a", &ctx),
+            CallRisk::Normal
+        );
     }
 
     struct Confining;

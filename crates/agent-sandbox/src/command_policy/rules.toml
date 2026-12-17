@@ -1,0 +1,121 @@
+# Bundled policy. Only put programs with no mutating modes in readers.
+# For mixed commands every option must match a typed declaration below.
+readers = ["ls", "cat", "head", "tail", "grep", "pwd", "wc", "stat", "du", "df", "echo", "which", "uname", "id", "whoami"]
+destructive = ["rm", "mv", "dd", "mkfs", "shutdown", "reboot", "kill", "pkill"]
+wrappers = ["sudo", "doas", "env", "nohup", "xargs", "command"]
+
+# Key is the executable, optionally followed by one subcommand.
+# flags take no value. values accept a separate argument or --name=value.
+# short options also support attached values. An output is always a write.
+[query.cd]
+operands = "path"
+separator = true
+batch = false
+flags = ["-L", "-P"]
+
+[query.env]
+
+[query.date]
+flags = ["-u", "--utc"]
+
+[query.hostname]
+flags = ["-s", "-f"]
+
+[query."git status"]
+flags = ["-s", "-b", "-sb", "--short", "--branch", "--porcelain", "--porcelain=v1", "--porcelain=v2", "--ignored", "--show-stash"]
+separator = true
+operands = "path"
+
+[query."git branch"]
+flags = ["-a", "-r", "--list", "--all", "--remotes", "--show-current", "-v", "-vv"]
+
+[query."git diff"]
+flags = ["--stat", "--cached", "--staged", "--name-only", "--name-status", "--check", "--no-ext-diff", "--no-textconv", "--numstat", "--shortstat", "--summary", "--no-color", "-p"]
+values = { "-U" = "integer", "--unified" = "integer", "--output" = "output" }
+operands = "revision"
+separator = true
+
+[query."git log"]
+flags = ["--oneline", "--stat", "--name-only", "--name-status", "--no-patch", "--graph", "--decorate", "--all", "--no-merges", "--first-parent", "--reverse", "--no-color", "--abbrev-commit", "-p"]
+numeric_shorthand = true
+operands = "revision"
+separator = true
+[query."git log".values]
+"-n" = "integer"
+"--max-count" = "integer"
+"--skip" = "integer"
+"--author" = "text"
+"--committer" = "text"
+"--grep" = "text"
+"--since" = "date"
+"--after" = "date"
+"--until" = "date"
+"--before" = "date"
+"--output" = "output"
+
+[query."git show"]
+flags = ["--oneline", "--stat", "--name-only", "--name-status", "--no-patch", "--graph", "--decorate", "--all", "--no-color", "-p"]
+operands = "revision"
+separator = true
+values = { "--output" = "output" }
+
+[query.tree]
+operands = "path"
+flags = ["-a", "-d", "-f", "--noreport"]
+values = { "-L" = "integer", "-o" = "output" }
+clusters = true
+
+[query.rg]
+operands = "path"
+separator = true
+clusters = true
+flags = ["-n", "-i", "-s", "-S", "-F", "-w", "-x", "-l", "-L", "-c", "-v", "-U", "-P", "-H", "-I", "-o", "-q", "-z", "-0", "--pretty", "--files", "--hidden", "--no-ignore", "--ignore-case", "--smart-case", "--case-sensitive", "--fixed-strings", "--line-number", "--no-line-number", "--files-with-matches", "--files-without-match", "--count", "--count-matches", "--multiline", "--multiline-dotall", "--json", "--stats", "--no-heading", "--heading", "--no-config", "--only-matching", "--word-regexp", "--invert-match", "--with-filename", "--no-filename"]
+[query.rg.values]
+"-e" = "pattern"
+"--regexp" = "pattern"
+"-g" = "text"
+"--glob" = "text"
+"-t" = "text"
+"--type" = "text"
+"-T" = "text"
+"--type-not" = "text"
+"-m" = "integer"
+"--max-count" = "integer"
+"--max-depth" = "integer"
+"-A" = "integer"
+"-B" = "integer"
+"-C" = "integer"
+"--context" = "integer"
+"--before-context" = "integer"
+"--after-context" = "integer"
+"--color" = "text"
+
+[query.find]
+operands = "path"
+flags = ["-H", "-L", "-P", "-print", "-print0", "-empty", "-depth", "-prune", "-quit", "-not", "-and", "-or", "-o", "-a", "-xdev"]
+values = { "-name" = "text", "-iname" = "text", "-path" = "text", "-ipath" = "text", "-type" = "text", "-maxdepth" = "integer", "-mindepth" = "integer", "-fprint" = "output", "-fprint0" = "output", "-fls" = "output", "-fprintf" = "output" }
+
+[query.file]
+operands = "path"
+separator = true
+clusters = true
+flags = ["-b", "-i", "-I", "-L", "-h", "-s", "-z", "--brief", "--mime", "--mime-type", "--mime-encoding", "--version"]
+
+# These operations require escalation even when they aren't read candidates.
+[vcs]
+global_values = ["-C", "-c", "--git-dir", "--work-tree"]
+[vcs.danger.push]
+flags = ["-f", "--force", "--force-with-lease"]
+label = "git push --force"
+[vcs.danger.reset]
+flags = ["--hard"]
+label = "git reset --hard"
+[vcs.danger.clean]
+flags = ["-f", "--force"]
+label = "git clean -f"
+[vcs.danger.checkout]
+flags = ["-f", "--force", "--"]
+label = "git discards changes"
+[vcs.danger.restore]
+flags = ["-f", "--force", "--"]
+label = "git discards changes"

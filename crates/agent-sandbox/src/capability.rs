@@ -164,9 +164,19 @@ fn walk(node: &Node, caps: &mut Vec<Capability>) {
 /// Readonly verbs contribute `Execute` only — the resource verbs below add
 /// the file/network/process capabilities policy actually gates on.
 fn extract_command(cmd: &Command, caps: &mut Vec<Capability>) {
-    let prog = cmd.program.as_str();
+    extract_local(cmd, caps);
+    for sub in &cmd.substitutions {
+        walk(sub, caps);
+    }
+}
+
+pub(crate) fn extract_local(cmd: &Command, caps: &mut Vec<Capability>) {
+    let prog = cmd.program.rsplit('/').next().unwrap_or_default();
     caps.push(Capability::Execute {
         program: prog.into(),
+    });
+    crate::command_policy::output_paths(prog, &cmd.args, |path| {
+        caps.push(Capability::WriteFile { path: path.into() })
     });
     if let Some(toolchain) = runtime_of(prog) {
         caps.push(Capability::Runtime { toolchain });
@@ -185,73 +195,72 @@ fn extract_command(cmd: &Command, caps: &mut Vec<Capability>) {
         });
     }
 
-    let arg_path = |i: usize| {
+    // Keep the write targets used for audit and unconfined path checks identical.
+    let operands = || {
+        let mut options = true;
         cmd.args
-            .get(i)
-            .map(|a| PathBuf::from(a.trim_matches('"').trim_matches('\'')))
+            .iter()
+            .filter_map(move |arg| {
+                if options && arg == "--" {
+                    options = false;
+                    return None;
+                }
+                if options && arg.starts_with('-') {
+                    return None;
+                }
+                Some(PathBuf::from(arg))
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
     };
-
+    if matches!(prog, "sed" | "perl" | "ruby")
+        && cmd.args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+            a.starts_with("-i") || a.starts_with("-pi") || a.split('=').next() == Some("--in-place")
+        })
+    {
+        caps.extend(operands().map(|path| Capability::WriteFile { path }));
+    }
     match prog {
         "rm" | "unlink" | "rmdir" => {
-            // Any flag carrying a recursive delete: `-r`, `-rf`, `-R`,
-            // `--recursive`. GNU long opts match too.
-            let recursive = cmd.args.iter().any(|a| {
-                (a.starts_with('-')
-                    && !a.starts_with("--")
-                    && a[1..].chars().any(|c| c == 'r' || c == 'R'))
-                    || a == "--recursive"
-            }) || prog == "rmdir";
-            for a in &cmd.args {
-                // Skip every flag (incl. `--no-preserve-root`) — only bare
-                // operands are paths.
-                if !a.starts_with('-') {
-                    caps.push(Capability::DeleteFile {
-                        path: PathBuf::from(a),
-                        recursive,
-                    });
+            let recursive = prog == "rmdir"
+                || cmd.args.iter().take_while(|a| a.as_str() != "--").any(|a| {
+                    a == "--recursive"
+                        || a.strip_prefix('-').is_some_and(|flags| {
+                            !flags.starts_with('-') && flags.contains(['r', 'R'])
+                        })
+                });
+            caps.extend(operands().map(|path| Capability::DeleteFile { path, recursive }));
+        }
+        "cp" | "mv" | "rename" | "ln" | "install" => {
+            let mut files = operands();
+            let mut target = None;
+            let mut args = cmd.args.iter().take_while(|a| a.as_str() != "--");
+            while let Some(arg) = args.next() {
+                if matches!(arg.as_str(), "-t" | "--target-directory") {
+                    target = args.next().map(PathBuf::from);
+                } else if let Some(path) = arg
+                    .strip_prefix("--target-directory=")
+                    .or_else(|| arg.strip_prefix("-t").filter(|p| !p.is_empty()))
+                {
+                    target = Some(path.into());
+                }
+            }
+            if let Some(to) = target.or_else(|| files.next_back()) {
+                if matches!(prog, "mv" | "rename") {
+                    caps.push(Capability::WriteFile { path: to.clone() });
+                    caps.extend(files.map(|from| Capability::RenameFile {
+                        from,
+                        to: to.clone(),
+                    }));
+                } else {
+                    caps.push(Capability::WriteFile { path: to });
+                    caps.extend(files.map(|path| Capability::ReadFile { path }));
                 }
             }
         }
-        "mv" | "rename" => {
-            if let (Some(f), Some(t)) = (arg_path(0), arg_path(1)) {
-                caps.push(Capability::RenameFile { from: f, to: t });
-            }
-        }
-        "cp" => {
-            if let Some(t) = arg_path(1) {
-                caps.push(Capability::WriteFile { path: t });
-            }
-            if let Some(f) = arg_path(0) {
-                caps.push(Capability::ReadFile { path: f });
-            }
-        }
-        "mkdir" => {
-            for a in &cmd.args {
-                if !a.starts_with('-') {
-                    caps.push(Capability::CreateDirectory {
-                        path: PathBuf::from(a),
-                    });
-                }
-            }
-        }
-        "touch" => {
-            for a in &cmd.args {
-                if !a.starts_with('-') {
-                    caps.push(Capability::CreateFile {
-                        path: PathBuf::from(a),
-                    });
-                }
-            }
-        }
-        "tee" => {
-            for a in &cmd.args {
-                if !a.starts_with('-') {
-                    caps.push(Capability::WriteFile {
-                        path: PathBuf::from(a),
-                    });
-                }
-            }
-        }
+        "mkdir" => caps.extend(operands().map(|path| Capability::CreateDirectory { path })),
+        "touch" => caps.extend(operands().map(|path| Capability::CreateFile { path })),
+        "tee" | "truncate" => caps.extend(operands().map(|path| Capability::WriteFile { path })),
         "cat" | "head" | "tail" | "less" | "more" | "file" | "stat" | "wc" => {
             for a in &cmd.args {
                 if !a.starts_with('-') {
@@ -399,43 +408,14 @@ fn extract_command(cmd: &Command, caps: &mut Vec<Capability>) {
         }
         "git" => {
             let sub = cmd.args.first().map(|s| s.as_str()).unwrap_or("");
+            if let Some(operation) =
+                crate::command_policy::destructive_git(cmd.args.iter().map(String::as_str))
+            {
+                caps.push(Capability::DestructiveVcs {
+                    operation: operation.into(),
+                });
+            }
             match sub {
-                "push"
-                    if cmd
-                        .args
-                        .iter()
-                        .any(|a| a == "--force" || a == "-f" || a == "--force-with-lease") =>
-                {
-                    caps.push(Capability::DestructiveVcs {
-                        operation: "git push --force".into(),
-                    });
-                    caps.push(Capability::Network { target: None });
-                }
-                "reset" if cmd.args.iter().any(|a| a == "--hard") => {
-                    caps.push(Capability::DestructiveVcs {
-                        operation: "git reset --hard".into(),
-                    });
-                }
-                "clean"
-                    if cmd
-                        .args
-                        .iter()
-                        .any(|a| a.contains('f') && a.starts_with('-')) =>
-                {
-                    caps.push(Capability::DestructiveVcs {
-                        operation: "git clean -f".into(),
-                    });
-                }
-                "checkout" | "restore"
-                    if cmd
-                        .args
-                        .iter()
-                        .any(|a| a == "--" || a.starts_with('-') && a.contains('f')) =>
-                {
-                    caps.push(Capability::DestructiveVcs {
-                        operation: format!("git {sub} — discards changes"),
-                    });
-                }
                 "push" | "pull" | "fetch" | "clone" | "submodule" | "remote" => {
                     caps.push(Capability::Network { target: None });
                 }
@@ -479,11 +459,6 @@ fn extract_command(cmd: &Command, caps: &mut Vec<Capability>) {
         }
         _ => {}
     }
-
-    // Recurse into `$( )` / backtick substitutions — they run commands too.
-    for sub in &cmd.substitutions {
-        walk(sub, caps);
-    }
 }
 
 /// Compute the aggregate risk level for a capability set — the max of the
@@ -506,9 +481,9 @@ pub fn risk_of(caps: &[Capability]) -> RiskLevel {
                 if s == "/"
                     || s == "/*"
                     || s == "~"
-                    || s.starts_with("/etc")
-                    || s.starts_with("/usr")
-                    || s.starts_with("/bin")
+                    || path.starts_with("/etc")
+                    || path.starts_with("/usr")
+                    || path.starts_with("/bin")
                 {
                     RiskLevel::Critical
                 } else {
@@ -520,12 +495,11 @@ pub fn risk_of(caps: &[Capability]) -> RiskLevel {
             | Capability::CreateFile { path }
             | Capability::CreateDirectory { path }
             | Capability::RenameFile { to: path, .. } => {
-                let s = path.to_string_lossy();
-                if s.starts_with("/etc")
-                    || s.starts_with("/usr")
-                    || s.starts_with("/bin")
-                    || s.starts_with("~/.ssh")
-                    || s.starts_with("$HOME/.ssh")
+                if path.starts_with("/etc")
+                    || path.starts_with("/usr")
+                    || path.starts_with("/bin")
+                    || path.starts_with("~/.ssh")
+                    || path.starts_with("$HOME/.ssh")
                 {
                     RiskLevel::High
                 } else {

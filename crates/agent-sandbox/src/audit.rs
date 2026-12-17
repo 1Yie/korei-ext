@@ -73,8 +73,16 @@ pub fn audit_command_rooted(
     readable: &[std::path::PathBuf],
     writable: &[std::path::PathBuf],
 ) -> AuditResult {
-    let ast = parse(cmd);
-    let mut caps = extract(&ast);
+    audit_tree(&parse(cmd), workspace, readable, writable)
+}
+
+pub fn audit_tree(
+    ast: &Node,
+    workspace: Option<&std::path::Path>,
+    readable: &[PathBuf],
+    writable: &[PathBuf],
+) -> AuditResult {
+    let mut caps = extract(ast);
 
     // Mark out-of-scope file caps — a write/delete/read outside the
     // granted roots is a scope violation, not a generic file op.
@@ -153,6 +161,8 @@ pub fn writes_out_of_scope(
             out.push(p);
         }
     }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -179,17 +189,15 @@ fn step(
     match node {
         Node::And(a, b) | Node::Or(a, b) | Node::Seq(a, b) => {
             let cwd = step(a, workspace, writable, out);
-            step(b, &cwd, writable, out);
-            cwd
+            step(b, &cwd, writable, out)
         }
         // A pipeline's segments see the same directory; only the last one's
         // `cd` could matter and it does not escape the pipeline anyway.
         Node::Pipe(cmds) => {
-            let mut cwd = workspace.to_path_buf();
             for c in cmds {
-                cwd = step(c, &cwd, writable, out);
+                step(c, workspace, writable, out);
             }
-            cwd
+            workspace.to_path_buf()
         }
         Node::Subshell(inner) => {
             step(inner, workspace, writable, out);
@@ -199,46 +207,39 @@ fn step(
     }
 }
 
-/// Binaries whose non-flag arguments are files they overwrite, move or remove.
-const WRITE_VERBS: &[&str] = &[
-    "rm", "rmdir", "mv", "cp", "touch", "mkdir", "ln", "dd", "install", "truncate", "tee",
-];
-
 fn simple_writes(
     cmd: &crate::shell_ast::Command,
     workspace: &std::path::Path,
-    _writable: &[std::path::PathBuf],
+    writable: &[std::path::PathBuf],
     out: &mut Vec<PathBuf>,
 ) -> PathBuf {
-    let mut cwd = workspace.to_path_buf();
+    let mut caps = Vec::new();
+    crate::capability::extract_local(cmd, &mut caps);
+    let mut record = |path: PathBuf| out.push(resolve_against(&path.to_string_lossy(), workspace));
+    for cap in caps {
+        match cap {
+            Capability::WriteFile { path }
+            | Capability::AppendFile { path }
+            | Capability::CreateFile { path }
+            | Capability::CreateDirectory { path }
+            | Capability::DeleteFile { path, .. }
+            | Capability::DeviceAccess { path } => record(path),
+            Capability::RenameFile { from, to } => {
+                record(from);
+                record(to);
+            }
+            _ => {}
+        }
+    }
+    for sub in &cmd.substitutions {
+        step(sub, workspace, writable, out);
+    }
     if cmd.program == "cd" {
         if let Some(target) = cmd.args.first() {
-            cwd = resolve_against(target, &cwd);
-        }
-        return cwd;
-    }
-    // Redirects are writes wherever the verb points.
-    for r in &cmd.redirects {
-        if r.write {
-            out.push(resolve_against(&r.target, &cwd));
+            return resolve_against(target, workspace);
         }
     }
-    // Modelled verbs (and the two in-place editors, whose flag is the only
-    // difference between reading and rewriting a file).
-    let in_place_editor = matches!(cmd.program.as_str(), "sed" | "perl" | "ruby")
-        && cmd
-            .args
-            .iter()
-            .any(|a| a == "-i" || a.starts_with("-i") || a.starts_with("-pi"));
-    if WRITE_VERBS.contains(&cmd.program.as_str()) || in_place_editor {
-        for a in &cmd.args {
-            if a.starts_with('-') || a.contains("://") {
-                continue;
-            }
-            out.push(resolve_against(a, &cwd));
-        }
-    }
-    cwd
+    workspace.to_path_buf()
 }
 
 /// A shell word → the path it names, with `~` expanded and relatives placed
@@ -295,10 +296,10 @@ fn collect_named(node: &Node, cwd: &mut Option<PathBuf>, out: &mut Vec<PathBuf>)
         }
         Node::Pipe(cmds) => {
             for c in cmds {
-                collect_named(c, cwd, out);
+                collect_named(c, &mut cwd.clone(), out);
             }
         }
-        Node::Subshell(inner) => collect_named(inner, cwd, out),
+        Node::Subshell(inner) => collect_named(inner, &mut cwd.clone(), out),
         Node::Simple(cmd) => {
             // `cd` names the directory the rest of the line is relative to; it
             // is not itself a place the command reaches into.
@@ -318,7 +319,7 @@ fn collect_named(node: &Node, cwd: &mut Option<PathBuf>, out: &mut Vec<PathBuf>)
                 push_path_word(&r.target, &here, base, out);
             }
             for sub in &cmd.substitutions {
-                collect_named(sub, cwd, out);
+                collect_named(sub, &mut cwd.clone(), out);
             }
         }
     }
@@ -645,6 +646,22 @@ mod tests {
             [PathBuf::from("/home/u/other/a")]
         );
         assert!(!writes_out_of_scope("rm -rf ../other", &ws, &rw).is_empty());
+    }
+
+    #[test]
+    fn write_targets_follow_argument_roles() {
+        let ws = PathBuf::from("/home/u/proj");
+        let outside = |s| writes_out_of_scope(s, &ws, &[]);
+        assert!(outside("cp /home/u/other/input local").is_empty());
+        assert_eq!(
+            outside("cp -R local '../other/a b'"),
+            [PathBuf::from("/home/u/other/a b")]
+        );
+        assert_eq!(
+            outside("git diff --output=../other/out"),
+            [PathBuf::from("/home/u/other/out")]
+        );
+        assert!(outside("git diff -- --output=../other/out").is_empty());
     }
 
     #[test]
