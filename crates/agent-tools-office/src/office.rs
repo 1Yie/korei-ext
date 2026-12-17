@@ -732,7 +732,12 @@ fn office_batch<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
         class: agent_tool::ToolClass::Process,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args,_| agent_tool::Review {
+            risk: if args.get("force").and_then(|v|v.as_bool()) == Some(true) {
+                agent_tool::CallRisk::Critical
+            } else { agent_tool::CallRisk::Normal },
+            action:Some("batch".into()), ..Default::default()
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
@@ -989,6 +994,28 @@ fn office_skill<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
     }
 }
 
+impl RawArgs {
+    fn writes(&self) -> bool {
+        self.xpath.is_some() || self.action.is_some() || self.xml.is_some()
+    }
+}
+
+fn raw_review(args: &agent_tool::Args) -> agent_tool::Review {
+    let Ok(call) = serde_json::from_value::<RawArgs>(args.clone()) else {
+        return agent_tool::Review::default();
+    };
+    let (action, risk) = if call.writes() {
+        ("raw-set", agent_tool::CallRisk::Normal)
+    } else {
+        ("raw", agent_tool::CallRisk::Readonly)
+    };
+    agent_tool::Review {
+        action: Some(action.into()),
+        risk,
+        ..Default::default()
+    }
+}
+
 fn office_raw<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
     ToolSpec {
         name: "office_raw",
@@ -1001,7 +1028,7 @@ fn office_raw<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
         class: agent_tool::ToolClass::Process,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, _| raw_review(args))),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
@@ -1009,7 +1036,7 @@ fn office_raw<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
                     .map_err(|e| ToolError::Args(format!("office_raw args: {e}")))?;
                 let file = resolve_file(&ctx, &a.file)?;
                 let mut argv = vec!["officecli".into()];
-                if a.xpath.is_some() || a.action.is_some() || a.xml.is_some() {
+                if a.writes() {
                     argv.push("raw-set".into());
                     argv.push(file);
                     argv.push(a.part);
@@ -1066,7 +1093,15 @@ fn office_exec<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
         class: agent_tool::ToolClass::Process,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, _| agent_tool::Review {
+            risk: agent_tool::CallRisk::RequiresApproval,
+            action: args
+                .get("args")
+                .and_then(|a| a.get(0))
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            ..Default::default()
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
@@ -1368,5 +1403,17 @@ mod tests {
         assert_eq!(timeout_of(None), DEFAULT_TIMEOUT);
         assert_eq!(timeout_of(Some(5)), Duration::from_secs(5));
         assert_eq!(timeout_of(Some(10_000)), Duration::from_secs(600));
+    }
+}
+
+#[test]
+fn raw_access_matches_the_dispatched_verb() {
+    use agent_tool::CallRisk;
+    let mut call = serde_json::json!({"file":"slides.pptx","part":"slide1.xml"});
+    assert_eq!(raw_review(&call).risk, CallRisk::Readonly);
+    for key in ["xpath", "action", "xml"] {
+        call[key] = serde_json::json!("value");
+        assert_eq!(raw_review(&call).risk, CallRisk::Normal);
+        call[key] = serde_json::Value::Null;
     }
 }

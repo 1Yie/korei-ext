@@ -115,7 +115,7 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
 ) -> Result<ToolResult, ToolError> {
     let parsed: ComputerArgs =
         serde_json::from_value(args).map_err(|e| ToolError::Args(format!("computer args: {e}")))?;
-    let action = parsed.action.trim().to_ascii_lowercase();
+    let action = normalized_action(&parsed.action);
 
     // Every action goes through the desktop backend, `wait` included: on a
     // host with no desktop a wait is still a lie ("I waited for the screen").
@@ -272,11 +272,11 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
 /// The normalized `action` of a raw `computer` call — the same trim +
 /// lowercase `exec` applies, so the gate and the summary agree with it.
 pub fn action_of(args: &serde_json::Value) -> String {
-    args.get("action")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
+    normalized_action(args.get("action").and_then(|v| v.as_str()).unwrap_or(""))
+}
+
+fn normalized_action(action: &str) -> String {
+    action.trim().to_ascii_lowercase()
 }
 
 /// One line saying exactly what a `computer` call will do — the text the

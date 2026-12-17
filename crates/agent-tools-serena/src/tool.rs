@@ -40,6 +40,24 @@ async fn drop_bridge<C: WorkspaceCtx>(
     }
 }
 
+// Only the local status path is guaranteed not to launch an external bridge.
+// Catalog discovery and arbitrary server methods retain their normal gate.
+fn review(args: &agent_tool::Args) -> agent_tool::Review {
+    let Ok(call) = serde_json::from_value::<SerenaCallArgs>(args.clone()) else {
+        return agent_tool::Review::default();
+    };
+    let risk = match call.tool.as_str() {
+        "serena_status" => agent_tool::CallRisk::Readonly,
+        "serena_stop" => agent_tool::CallRisk::RequiresApproval,
+        _ => agent_tool::CallRisk::Normal,
+    };
+    agent_tool::Review {
+        risk,
+        action: Some(call.tool),
+        ..Default::default()
+    }
+}
+
 pub fn spec<C>() -> ToolSpec<C>
 where
     C: WorkspaceCtx + SandboxCtx,
@@ -179,8 +197,18 @@ where
         // only consumer today, which never sees this tool (WorkspaceMutation).
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, _| review(args))),
         cancel_aware: false,
         exec,
     }
+}
+
+#[test]
+fn only_local_status_is_an_observation() {
+    use agent_tool::CallRisk;
+    let risk = |tool| review(&json!({"tool":tool})).risk;
+    assert_eq!(risk("serena_status"), CallRisk::Readonly);
+    assert_eq!(risk("serena_stop"), CallRisk::RequiresApproval);
+    assert_eq!(risk("read_unknown"), CallRisk::Normal);
+    assert_eq!(risk("serena_list_tools"), CallRisk::Normal);
 }

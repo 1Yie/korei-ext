@@ -247,6 +247,32 @@ struct ServiceArgs {
     tail_lines: Option<usize>,
 }
 
+fn review(args: &Args) -> agent_tool::Review {
+    let Ok(call) = serde_json::from_value::<ServiceArgs>(args.clone()) else {
+        return Default::default();
+    };
+    let risk = match call.action.as_str() {
+        "list" | "logs" => agent_tool::CallRisk::Readonly,
+        _ => agent_tool::CallRisk::Normal,
+    };
+    agent_tool::Review {
+        risk,
+        action: Some(call.action),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn service_review_distinguishes_status_from_control() {
+    let risk = |action| review(&serde_json::json!({"action":action})).risk;
+    for action in ["list", "logs"] {
+        assert_eq!(risk(action), agent_tool::CallRisk::Readonly);
+    }
+    for action in ["stop", "unknown"] {
+        assert_eq!(risk(action), agent_tool::CallRisk::Normal);
+    }
+}
+
 pub fn spec<C: SandboxCtx>() -> ToolSpec<C> {
     ToolSpec {
         name: "service",
@@ -261,7 +287,7 @@ pub fn spec<C: SandboxCtx>() -> ToolSpec<C> {
         class: agent_tool::ToolClass::Process,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, _| review(args))),
         cancel_aware: false,
         exec: std::sync::Arc::new(|args, ctx| exec(args, ctx).boxed()),
     }
