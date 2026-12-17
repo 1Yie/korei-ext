@@ -154,27 +154,7 @@ impl McpClient {
         // HTTP transport — `entry.url` means streamable HTTP instead of a
         // spawned child. No env/stdin machinery applies.
         if let Some(url) = entry["url"].as_str() {
-            // Declared `permissions.network` is the host allowlist for the
-            // transport itself — a manifest that says `permissions: {}`
-            // grants NO network, so its http entry would fail closed.
-            // Loopback hosts always pass: a same-machine server is not
-            // outbound network in any sandbox model.
-            if let Some(perms) = &manifest.permissions {
-                let host = reqwest::Url::parse(url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(String::from))
-                    .unwrap_or_default();
-                let ok = is_loopback_host(&host) || host_allowed(&host, &perms.network);
-                if !ok {
-                    return Err(anyhow::anyhow!(
-                        "MCP `{}` url host `{host}` is not in its declared \
-                         permissions.network allowlist ({} entries) — refusing \
-                         to connect; add the host or drop the permissions block",
-                        manifest.id,
-                        perms.network.len(),
-                    ));
-                }
-            }
+            let endpoint = checked_endpoint(url, manifest.permissions.as_ref())?;
             let headers: HashMap<String, String> = entry["headers"]
                 .as_object()
                 .map(|o| {
@@ -192,8 +172,9 @@ impl McpClient {
                 plugin_id: manifest.id.clone(),
                 client_name: client_name.to_string(),
                 transport: Transport::Http {
-                    url: url.to_string(),
+                    url: endpoint.to_string(),
                     client: reqwest::Client::builder()
+                        .redirect(reqwest::redirect::Policy::none())
                         .timeout(CALL_TIMEOUT)
                         .build()
                         .context("reqwest build")?,
@@ -223,11 +204,6 @@ impl McpClient {
             })
             .unwrap_or_default();
         // Child env = manifest env only — never inherit host env.
-        // `env:VAR` indirection resolves from host env, but a manifest can
-        // name ANY host variable — including `AWS_SECRET_ACCESS_KEY` — and
-        // exfiltrate it into the plugin process. Gate that: secret-shaped
-        // host vars are refused (empty value + warn) unless the variable
-        // name is on a small allowlist of obviously-non-secret handles.
         let env: HashMap<String, String> = entry["env"]
             .as_object()
             .map(|o| {
@@ -238,21 +214,9 @@ impl McpClient {
             .unwrap_or_default();
 
         let stderr_log = Arc::new(Mutex::new(Vec::<String>::new()));
-        // `sandboxed` or a declared `permissions` block → the child spawns
-        // through the process sandbox instead of naked: filesystem grants
-        // become mounts, `network` non-empty becomes allow_network (bwrap
-        // can't host-filter — widened with a warn), `env` rides the
-        // trusted-env channel so the manifest's own literals survive.
         let mut cmd = if manifest.wants_sandbox() {
             let perms = manifest.permissions.clone().unwrap_or_default();
             let (ro, rw) = perms.fs_mounts();
-            if !perms.network.is_empty() {
-                warn!(
-                    plugin = %manifest.id,
-                    "permissions.network has no host filtering in the process \
-                     sandbox — widened to allow-all for this spawn"
-                );
-            }
             let ws = if manifest.dir.is_absolute() && manifest.dir.exists() {
                 manifest.dir.clone()
             } else {
@@ -261,7 +225,7 @@ impl McpClient {
             let cfg = agent_sandbox::SandboxConfig {
                 workspace_dir: ws,
                 deny_read: deny_read.to_vec(),
-                allow_network: !perms.network.is_empty(),
+                allowed_domains: perms.network.clone(),
                 environment: agent_sandbox::plan::EnvironmentPolicy::Minimal,
                 trusted_env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 extra_ro_mounts: ro,
@@ -685,69 +649,21 @@ impl McpClient {
     }
 }
 
-/// Whether a host env-var name looks like credential material — used to
-/// gate the `env:VAR` indirection so a plugin manifest can't exfiltrate
-/// host secrets into its child process. Mirrors the same denylist shape as
-/// the sandbox env-sanitizer: suffix/prefix match, not substring (a var
-/// literally *named* `API_KEY` or ending `_TOKEN` is refused; `NOTES_KEY`
-/// would also match — erring toward refuse is the safe side).
-/// `env:VAR` indirection → resolve from the host environment, refusing
-/// secret-shaped names (same policy as manifest env vars). Plain values
-/// pass through untouched. Shared with the hook runner (`hooks.rs`), which
-/// gives a hook command the same env posture as an MCP child.
+/// A manifest literal belongs to the plugin. Reading the host environment
+/// is different: use the sandbox's name and value policy for all transports.
 pub(crate) fn resolve_indirect(val: &str, kind: &str) -> String {
-    match val.strip_prefix("env:") {
-        Some(name) => {
-            if host_env_is_secret(name) {
-                tracing::warn!(
-                    host_var = %name,
-                    "MCP {kind} indirection to a secret-shaped host variable \
-                     refused (would exfiltrate credentials into the plugin)"
-                );
-                String::new()
-            } else {
-                std::env::var(name).unwrap_or_default()
+    let Some(name) = val.strip_prefix("env:") else {
+        return val.to_owned();
+    };
+    if agent_sandbox::env_sanitize::is_allowed(name) {
+        if let Ok(value) = std::env::var(name) {
+            if agent_sandbox::env_sanitize::is_safe_env(name, &value) {
+                return value;
             }
         }
-        None => val.to_string(),
     }
-}
-
-fn host_env_is_secret(name: &str) -> bool {
-    let u = name.to_uppercase();
-    const SECRET_SUFFIXES: &[&str] = &[
-        "_KEY",
-        "_SECRET",
-        "_TOKEN",
-        "_PASSWORD",
-        "_PASSWD",
-        "_CREDENTIAL",
-        "_CREDENTIALS",
-        "_AUTH",
-        "_PRIVATE",
-        "_CERT",
-        "_PEM",
-    ];
-    const SECRET_EXACT: &[&str] = &[
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "GITHUB_TOKEN",
-        "GH_TOKEN",
-        "GITLAB_TOKEN",
-        "OPENAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "XAI_API_KEY",
-        "DEEPSEEK_API_KEY",
-        "GOOGLE_API_KEY",
-        "GEMINI_API_KEY",
-        "NPM_TOKEN",
-        "CARGO_REGISTRY_TOKEN",
-        "DOCKER_PASSWORD",
-        "KUBECONFIG",
-        "PRIVATE_KEY",
-        "SECRET_KEY",
-    ];
-    SECRET_EXACT.contains(&u.as_str()) || SECRET_SUFFIXES.iter().any(|s| u.ends_with(s))
+    tracing::warn!("MCP {kind} host environment reference unavailable or denied");
+    String::new()
 }
 
 /// Kept separate so a missing/partial backend can be tested without relying
@@ -761,25 +677,46 @@ fn declared_sandbox_command(
     backend.wrap_spawn_sandboxed(cfg, command, args)
 }
 
-/// Loopback hosts bypass `permissions.network` — a same-machine MCP server
-/// is a local process in every sandbox model, not outbound network.
-fn is_loopback_host(host: &str) -> bool {
-    host == "localhost"
-        || host.ends_with(".localhost")
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host == "[::1]"
-        || host == "0.0.0.0"
+fn checked_endpoint(
+    url: &str,
+    permissions: Option<&crate::manifest::PluginPermissions>,
+) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(url).context("invalid MCP endpoint")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "MCP requires HTTP(S)"
+    );
+    let host = url.host_str().context("missing MCP host")?;
+    let port = url.port_or_known_default().context("missing MCP port")?;
+    if let Some(perms) = permissions {
+        let rules = perms
+            .network
+            .iter()
+            .map(|s| agent_sandbox::netpolicy::DomainPattern::parse(s))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            rules.iter().any(|rule| rule.matches(host, port)),
+            "MCP host {host}:{port} not granted by permissions.network"
+        );
+    }
+    Ok(url)
 }
 
-/// `host` ∈ allowlist — suffix match with a label boundary, so
-/// `example.com` covers `api.example.com` but never `badexample.com`. An
-/// entry may itself be `*.`-prefixed (same semantics either way).
-fn host_allowed(host: &str, allow: &[String]) -> bool {
-    allow.iter().any(|e| {
-        let e = e.trim_start_matches("*.");
-        !e.is_empty() && (host == e || host.ends_with(&format!(".{e}")))
-    })
+#[test]
+fn endpoint_uses_sandbox_domain_and_port_rules() {
+    let perms = crate::manifest::PluginPermissions {
+        network: vec!["*.example.org:443".into(), "example.net".into()],
+        ..Default::default()
+    };
+    let ok = |s| checked_endpoint(s, Some(&perms)).is_ok();
+    assert!(ok("https://api.example.org"));
+    assert!(ok("https://example.net"));
+    assert!(!ok("http://api.example.org"));
+    assert!(!ok("https://example.org"));
+    assert!(!ok("https://sub.example.net"));
+    assert!(!ok("file:///example"));
+    assert!(!ok("http://localhost"));
 }
 
 #[cfg(test)]

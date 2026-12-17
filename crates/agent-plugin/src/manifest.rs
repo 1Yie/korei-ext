@@ -39,7 +39,7 @@ pub enum PluginKind {
 /// Declared capabilities — **exhaustive**: anything not here is denied.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PluginPermissions {
-    /// Host allowlist for the host-side `fetch` fn (empty = no network).
+    /// Exact hosts, strict wildcard subdomains, or IPs with optional ports.
     #[serde(default)]
     pub network: Vec<String>,
     /// `read:<path>` / `write:<path>` preopens (WASM) — absent = no fs.
@@ -120,7 +120,7 @@ pub struct HookRun {
     #[serde(default)]
     pub args: Vec<String>,
     /// Literal values, plus `env:VAR` indirection into the host environment
-    /// — secret-shaped host vars are refused (see `mcp::resolve_indirect`).
+    /// — only sandbox-approved host variables can be read.
     #[serde(default)]
     pub env: HashMap<String, String>,
 }
@@ -197,6 +197,11 @@ pub struct Capabilities {
 impl PluginManifest {
     /// Validate structural rules (hook declarations, schema validity).
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(permissions) = &self.permissions {
+            for entry in &permissions.network {
+                agent_sandbox::netpolicy::DomainPattern::parse(entry)?;
+            }
+        }
         if self.id.is_empty() {
             return Err("manifest id empty".into());
         }

@@ -419,7 +419,7 @@ fn with_manifest_sandbox(
     hook.with_sandbox(agent_sandbox::SandboxConfig {
         workspace_dir: manifest.dir.clone(),
         deny_read: deny_read.to_vec(),
-        allow_network: !perms.network.is_empty(),
+        allowed_domains: perms.network.clone(),
         environment: agent_sandbox::plan::EnvironmentPolicy::Minimal,
         trusted_env,
         extra_ro_mounts: ro,
@@ -436,6 +436,7 @@ mod sandbox_policy_tests {
     fn manifest_hooks_protect_host_supplied_paths() {
         let manifest: crate::PluginManifest = serde_json::from_value(serde_json::json!({
             "id": "protected-hook",
+            "permissions":{"network":["example.org:443"]},
             "name": "Protected Hook",
             "sandboxed": true,
             "capabilities": {
@@ -449,7 +450,10 @@ mod sandbox_policy_tests {
         let protected = vec![PathBuf::from("/private/product-config")];
         let hooks = hooks_from_manifest(&manifest, &protected);
         assert_eq!(hooks.len(), 1);
-        assert_eq!(hooks[0].sandbox.as_ref().unwrap().deny_read, protected);
+        let cfg = hooks[0].sandbox.as_ref().unwrap();
+        assert_eq!(cfg.deny_read, protected);
+        assert!(!cfg.allow_network);
+        assert_eq!(cfg.allowed_domains, ["example.org:443"]);
     }
 }
 
@@ -759,7 +763,7 @@ mod tests {
     async fn secret_env_indirection_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::env::set_var("HOOK_TEST_PLAIN", "hello");
+        std::env::set_var("LC_HUSK_TEST_PLAIN", "hello");
         std::env::set_var("HOOK_TEST_FAKE_TOKEN", "sekrit");
 
         // `$REFUSED:$PLAIN` — the refused var must come through empty.
@@ -774,7 +778,7 @@ mod tests {
             serde_json::json!({
                 "run": {
                     "command": "./env.sh",
-                    "env": {"REFUSED": "env:HOOK_TEST_FAKE_TOKEN", "PLAIN": "env:HOOK_TEST_PLAIN"},
+                    "env": {"REFUSED": "env:HOOK_TEST_FAKE_TOKEN", "PLAIN": "env:LC_HUSK_TEST_PLAIN"},
                 },
             }),
         );
