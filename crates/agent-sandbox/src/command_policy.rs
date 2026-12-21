@@ -74,10 +74,19 @@ fn analyze_tree(tree: Node, syntax: shell_ast::Syntax) -> Analysis {
     Analysis {
         effect,
         action,
-        batchable: effect == Effect::Read
-            && !syntax.redirect
-            && matches!(&tree, Node::Simple(c) if c.redirects.is_empty() && RULES.batch(c.program.rsplit('/').next().unwrap_or_default(), &c.args)),
+        batchable: effect == Effect::Read && !syntax.redirect && batchable_node(&tree),
         reads_and_scratch: literal && effect == Effect::Other && segment(&tree, true),
+    }
+}
+
+fn batchable_node(node: &Node) -> bool {
+    match node {
+        Node::And(a, b) => batchable_node(a) && batchable_node(b),
+        Node::Simple(c) => {
+            c.redirects.is_empty()
+                && RULES.batch(c.program.rsplit('/').next().unwrap_or_default(), &c.args)
+        }
+        _ => false,
     }
 }
 
@@ -202,5 +211,36 @@ fn typed_query_policy_applies_to_shell_and_process_calls() {
             assert_eq!(analysis.batchable, expected, "{line}");
             assert_eq!(analysis.effect == Effect::Read, expected, "{line}");
         }
+    }
+}
+
+#[test]
+fn batchable_allows_readonly_and_chains_without_other_shell_syntax() {
+    for line in [
+        "git status --short && git branch --show-current",
+        "git status --short && git branch --show-current && git log -5 --oneline",
+        "git status && git diff --stat -- 'a && b.md'",
+    ] {
+        let analysis = analyze(line);
+        assert_eq!(analysis.effect, Effect::Read, "{line}");
+        assert!(analysis.batchable, "{line}");
+    }
+    let cd_chain = analyze("cd src && git status");
+    assert_eq!(cd_chain.effect, Effect::Read);
+    assert!(!cd_chain.batchable);
+    for line in [
+        "git status && git branch new",
+        "git status && git log --output=report",
+        "git status && pwd > report",
+        "git status && pwd &",
+        "git status &&",
+        "&& git status",
+        "git status &&& pwd",
+        "git status; pwd",
+        "git status || pwd",
+        "git status && git diff | head",
+        "(git status && pwd)",
+    ] {
+        assert!(!analyze(line).batchable, "{line}");
     }
 }
