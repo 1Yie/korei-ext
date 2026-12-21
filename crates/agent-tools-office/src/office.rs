@@ -23,13 +23,60 @@ use std::time::Duration;
 use futures::FutureExt;
 use serde::Deserialize;
 
-use agent_capabilities::SandboxCtx;
-use agent_capabilities::WorkspaceCtx;
+use agent_capabilities::{PathScope, RootAccess, SandboxCtx, WorkspaceCtx};
 use agent_tool::{schema_for, ToolError, ToolResult, ToolSpec};
 use agent_tools_shell::sandbox_cfg::prepare;
 
 const MAX_OUTPUT_CHARS: usize = 20 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Whether the external `officecli` binary is discoverable on `PATH` or in the
+/// standard user/Homebrew bin directories that GUI launches omit from `PATH`
+/// (matching `agent_sandbox::env_sanitize::rebuild_path`).
+pub fn is_available() -> bool {
+    let mut dirs: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(std::path::PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(std::path::PathBuf::from("/usr/local/bin"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".cargo/bin"));
+    }
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into())
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for dir in dirs {
+        #[cfg(windows)]
+        {
+            for ext in &exts {
+                let candidate = dir.join(format!("officecli{ext}"));
+                if candidate.is_file() {
+                    return true;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let candidate = dir.join("officecli");
+            if candidate
+                .metadata()
+                .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 // ---------------------------------------------------------------------------
 // Shared exec helper
@@ -127,10 +174,100 @@ fn fold(s: &str) -> String {
     out
 }
 
-/// Resolve a model-supplied file path inside the workspace; `officecli` then
-/// gets the absolute workspace path.
-fn resolve_file<C: WorkspaceCtx>(ctx: &Arc<C>, file: &str) -> Result<String, ToolError> {
+/// Resolve a model-supplied file path for reading (workspace or any linked root).
+fn resolve_read_file<C: WorkspaceCtx>(ctx: &Arc<C>, file: &str) -> Result<String, ToolError> {
+    Ok(ctx.resolve_read(file)?.display().to_string())
+}
+
+/// Resolve a model-supplied file path for writing (workspace or read-write linked root).
+fn resolve_write_file<C: WorkspaceCtx>(ctx: &Arc<C>, file: &str) -> Result<String, ToolError> {
     Ok(ctx.resolve(file)?.display().to_string())
+}
+
+fn is_file_prop_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "src"
+            | "image"
+            | "picture"
+            | "file"
+            | "media"
+            | "source"
+            | "csv"
+            | "background-image"
+            | "background_image"
+    )
+}
+
+fn is_remote_or_data_uri(val: &str) -> bool {
+    let lower = val.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:")
+}
+
+/// Validate and normalize any host file paths inside a `--prop` map so an
+/// unconfined `officecli` run cannot embed arbitrary files from outside the
+/// granted workspace / linked roots.
+fn sanitize_props<C: WorkspaceCtx>(
+    ctx: &Arc<C>,
+    props: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>, ToolError> {
+    let mut out = props.clone();
+    for (k, v) in out.iter_mut() {
+        if !is_file_prop_key(k) {
+            continue;
+        }
+        if let Some(raw) = v.as_str() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || is_remote_or_data_uri(trimmed) {
+                continue;
+            }
+            let resolved = resolve_read_file(ctx, trimmed)?;
+            *v = serde_json::Value::String(resolved);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate and normalize file-embedding paths inside `office_batch` commands JSON.
+fn sanitize_batch_commands<C: WorkspaceCtx>(
+    ctx: &Arc<C>,
+    commands: &serde_json::Value,
+) -> Result<serde_json::Value, ToolError> {
+    let mut cloned = commands.clone();
+    if let Some(items) = cloned.as_array_mut() {
+        for item in items {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            if let Some(props) = obj.get_mut("props").and_then(|v| v.as_object_mut()) {
+                for (k, v) in props.iter_mut() {
+                    if !is_file_prop_key(k) {
+                        continue;
+                    }
+                    if let Some(raw) = v.as_str() {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() || is_remote_or_data_uri(trimmed) {
+                            continue;
+                        }
+                        *v = serde_json::Value::String(resolve_read_file(ctx, trimmed)?);
+                    }
+                }
+            }
+            for (k, v) in obj.iter_mut() {
+                if !is_file_prop_key(k) {
+                    continue;
+                }
+                if let Some(raw) = v.as_str() {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() || is_remote_or_data_uri(trimmed) {
+                        continue;
+                    }
+                    *v = serde_json::Value::String(resolve_read_file(ctx, trimmed)?);
+                }
+            }
+        }
+    }
+    Ok(cloned)
 }
 
 fn timeout_of(secs: Option<u64>) -> Duration {
@@ -347,12 +484,11 @@ struct ExecArgs {
 
 /// Every `office_*` spec. The engine registers the returned vec into the
 /// office registry — keeping them out of the shared builtin set.
+/// Resident-mode lifecycle verbs (`open`/`save`/`close`) are omitted because
+/// `OFFICECLI_NO_AUTO_RESIDENT=1` persists every write directly to disk.
 pub fn specs<C: WorkspaceCtx + SandboxCtx>() -> Vec<ToolSpec<C>> {
     vec![
         office_create(),
-        office_open(),
-        office_close(),
-        office_save(),
         office_get(),
         office_query(),
         office_set(),
@@ -373,6 +509,125 @@ pub fn specs<C: WorkspaceCtx + SandboxCtx>() -> Vec<ToolSpec<C>> {
 
 // -- individual specs -------------------------------------------------------
 
+fn is_sensitive_office_path(path: &str) -> bool {
+    path.split(['/', '\\']).any(|part| {
+        let lower = part.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            ".git"
+                | ".github"
+                | ".husky"
+                | ".husk"
+                | ".agents"
+                | ".claude"
+                | ".pi"
+                | ".cargo"
+                | ".ssh"
+                | ".npmrc"
+                | ".gitconfig"
+                | "credentials"
+                | "id_rsa"
+                | "id_ed25519"
+                | "agents.md"
+        ) || lower == ".env"
+            || lower.starts_with(".env.")
+            || lower.ends_with(".pem")
+            || lower.ends_with(".key")
+    })
+}
+
+fn is_sensitive_office_target<C: WorkspaceCtx>(ctx: &C, path: &str) -> bool {
+    is_sensitive_office_path(path)
+        || ctx
+            .resolve(path)
+            .is_ok_and(|target| is_sensitive_office_path(&target.to_string_lossy()))
+}
+
+fn l2_write_review<C: WorkspaceCtx>(
+    action: &'static str,
+    file_key: &'static str,
+    base_risk: agent_tool::CallRisk,
+    args: &agent_tool::Args,
+    ctx: &Arc<C>,
+) -> agent_tool::Review {
+    let file = args.get(file_key).and_then(|v| v.as_str()).unwrap_or_default();
+    if !file.is_empty() && is_sensitive_office_target(&**ctx, file) {
+        return agent_tool::Review {
+            risk: agent_tool::CallRisk::Critical,
+            action: Some("sensitive_edit".into()),
+            summary: Some(format!("{action} {file}")),
+            ..Default::default()
+        };
+    }
+    agent_tool::Review {
+        risk: base_risk,
+        action: Some(action.into()),
+        summary: (!file.is_empty()).then(|| format!("{action} {file}")),
+        ..Default::default()
+    }
+}
+
+fn batch_review<C: WorkspaceCtx>(args: &agent_tool::Args, ctx: &Arc<C>) -> agent_tool::Review {
+    let file = args.get("file").and_then(|v| v.as_str()).unwrap_or_default();
+    let summary = (!file.is_empty()).then(|| format!("batch {file}"));
+    if !file.is_empty() && is_sensitive_office_target(&**ctx, file) {
+        return agent_tool::Review {
+            risk: agent_tool::CallRisk::Critical,
+            action: Some("sensitive_edit".into()),
+            summary,
+            ..Default::default()
+        };
+    }
+    if args.get("force").and_then(|v| v.as_bool()) == Some(true) {
+        return agent_tool::Review {
+            risk: agent_tool::CallRisk::Critical,
+            action: Some("batch".into()),
+            summary,
+            ..Default::default()
+        };
+    }
+    let Some(items) = args.get("commands").and_then(|v| v.as_array()) else {
+        return agent_tool::Review {
+            risk: agent_tool::CallRisk::RequiresApproval,
+            action: Some("batch".into()),
+            summary,
+            ..Default::default()
+        };
+    };
+    let has_destructive_or_raw = items.iter().any(|item| {
+        item.get("command")
+            .and_then(|v| v.as_str())
+            .is_some_and(|cmd| {
+                matches!(
+                    cmd.trim().to_ascii_lowercase().as_str(),
+                    "remove" | "delete" | "raw-set" | "raw_set"
+                )
+            })
+    });
+    if has_destructive_or_raw {
+        return agent_tool::Review {
+            risk: agent_tool::CallRisk::RequiresApproval,
+            action: Some("destructive_edit".into()),
+            summary,
+            ..Default::default()
+        };
+    }
+    if items.len() >= 50 {
+        return agent_tool::Review {
+            risk: agent_tool::CallRisk::RequiresApproval,
+            action: Some("bulk_edit".into()),
+            summary,
+            ..Default::default()
+        };
+    }
+    agent_tool::Review {
+        risk: agent_tool::CallRisk::Normal,
+        action: Some("batch".into()),
+        summary,
+        ..Default::default()
+    }
+}
+
 fn office_create<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
     ToolSpec {
         name: "office_create",
@@ -381,16 +636,18 @@ fn office_create<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
              format: .docx, .xlsx or .pptx.",
         ),
         readonly: false,
-        class: agent_tool::ToolClass::Process,
+        class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, ctx| {
+            l2_write_review("create", "file", agent_tool::CallRisk::Normal, args, ctx)
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
                 let a: CreateArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_create args: {e}")))?;
-                let f = resolve_file(&ctx, &a.file)?;
+                let f = resolve_write_file(&ctx, &a.file)?;
                 // `officecli create` does not create missing parent dirs —
                 // the output-layout contract puts every deliverable in its
                 // own `<slug>/` folder, which usually does not exist yet.
@@ -402,98 +659,6 @@ fn office_create<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
                 run(
                     ctx,
                     vec!["officecli".into(), "create".into(), f, "--json".into()],
-                    timeout_of(a.timeout_secs),
-                )
-                .await
-            }
-            .boxed()
-        }),
-    }
-}
-
-fn office_open<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
-    ToolSpec {
-        name: "office_open",
-        schema: schema_for::<FileArgs>(
-            "No-op kept for workflow compatibility: resident mode is disabled \
-             in this sandbox (each `office_*` call writes the file directly), \
-             so there is nothing to open.",
-        ),
-        readonly: false,
-        class: agent_tool::ToolClass::Process,
-        network: false,
-        staged: false,
-        review: None,
-        cancel_aware: false,
-        // Starting a real resident would leave a doomed process holding
-        // unflushed state — every command's process group is killed when the
-        // call returns — and the corpse marks the file "unflushed session",
-        // spraying a warning onto every subsequent call. Honest no-op instead.
-        exec: Arc::new(|_args, _ctx| {
-            async move {
-                Ok(ToolResult::text(
-                    "Resident mode is disabled in this sandbox — every \
-                     `office_*` call reads and writes the file directly, so \
-                     nothing needs opening (and `office_save`/`office_close` \
-                     are unnecessary).",
-                ))
-            }
-            .boxed()
-        }),
-    }
-}
-
-fn office_close<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
-    ToolSpec {
-        name: "office_close",
-        schema: schema_for::<FileArgs>(
-            "Flush a resident document to disk and stop its process. Use \
-             `office_save` to flush but keep it open.",
-        ),
-        readonly: false,
-        class: agent_tool::ToolClass::Process,
-        network: false,
-        staged: false,
-        review: None,
-        cancel_aware: false,
-        exec: Arc::new(|args, ctx| {
-            async move {
-                let a: FileArgs = serde_json::from_value(args)
-                    .map_err(|e| ToolError::Args(format!("office_close args: {e}")))?;
-                let f = resolve_file(&ctx, &a.file)?;
-                run(
-                    ctx,
-                    vec!["officecli".into(), "close".into(), f, "--json".into()],
-                    timeout_of(a.timeout_secs),
-                )
-                .await
-            }
-            .boxed()
-        }),
-    }
-}
-
-fn office_save<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
-    ToolSpec {
-        name: "office_save",
-        schema: schema_for::<FileArgs>(
-            "Flush in-memory document changes to disk while keeping the \
-             resident process warm.",
-        ),
-        readonly: false,
-        class: agent_tool::ToolClass::Process,
-        network: false,
-        staged: false,
-        review: None,
-        cancel_aware: false,
-        exec: Arc::new(|args, ctx| {
-            async move {
-                let a: FileArgs = serde_json::from_value(args)
-                    .map_err(|e| ToolError::Args(format!("office_save args: {e}")))?;
-                let f = resolve_file(&ctx, &a.file)?;
-                run(
-                    ctx,
-                    vec!["officecli".into(), "save".into(), f, "--json".into()],
                     timeout_of(a.timeout_secs),
                 )
                 .await
@@ -520,7 +685,7 @@ fn office_get<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
             async move {
                 let a: GetArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_get args: {e}")))?;
-                let f = resolve_file(&ctx, &a.file)?;
+                let f = resolve_read_file(&ctx, &a.file)?;
                 run(
                     ctx,
                     vec![
@@ -557,7 +722,7 @@ fn office_query<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
             async move {
                 let a: QueryArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_query args: {e}")))?;
-                let f = resolve_file(&ctx, &a.file)?;
+                let f = resolve_read_file(&ctx, &a.file)?;
                 run(
                     ctx,
                     vec![
@@ -583,16 +748,19 @@ fn office_set<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
             "Modify a document node's properties (`props` becomes `--prop k=v`).",
         ),
         readonly: false,
-        class: agent_tool::ToolClass::Process,
+        class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, ctx| {
+            l2_write_review("set", "file", agent_tool::CallRisk::Normal, args, ctx)
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
                 let a: SetArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_set args: {e}")))?;
-                let file = resolve_file(&ctx, &a.file)?;
+                let file = resolve_write_file(&ctx, &a.file)?;
+                let props = sanitize_props(&ctx, &a.props)?;
                 let mut argv = vec!["officecli".into(), "set".into(), file, a.path.clone()];
                 if let Some(f) = a.find {
                     argv.extend(["--find".into(), f]);
@@ -600,7 +768,7 @@ fn office_set<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
                 if let Some(r) = a.replace {
                     argv.extend(["--replace".into(), r]);
                 }
-                push_props(&mut argv, &a.props);
+                push_props(&mut argv, &props);
                 argv.push("--json".into());
                 run(ctx, argv, timeout_of(a.timeout_secs)).await
             }
@@ -616,16 +784,23 @@ fn office_add<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
             "Add a new element (shape/paragraph/row/slide…) under a parent path.",
         ),
         readonly: false,
-        class: agent_tool::ToolClass::Process,
+        class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, ctx| {
+            l2_write_review("add", "file", agent_tool::CallRisk::Normal, args, ctx)
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
                 let a: AddArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_add args: {e}")))?;
-                let file = resolve_file(&ctx, &a.file)?;
+                let file = resolve_write_file(&ctx, &a.file)?;
+                let props = a
+                    .props
+                    .as_ref()
+                    .map(|p| sanitize_props(&ctx, p))
+                    .transpose()?;
                 let mut argv = vec!["officecli".into(), "add".into(), file, a.parent];
                 if let Some(t) = a.elem_type {
                     argv.extend(["--type".into(), t]);
@@ -642,7 +817,7 @@ fn office_add<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
                 if let Some(f) = a.from {
                     argv.extend(["--from".into(), f]);
                 }
-                if let Some(p) = a.props {
+                if let Some(p) = props {
                     push_props(&mut argv, &p);
                 }
                 argv.push("--json".into());
@@ -658,16 +833,24 @@ fn office_remove<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
         name: "office_remove",
         schema: schema_for::<RemoveArgs>("Remove an element from the document."),
         readonly: false,
-        class: agent_tool::ToolClass::Process,
+        class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, ctx| {
+            l2_write_review(
+                "remove",
+                "file",
+                agent_tool::CallRisk::RequiresApproval,
+                args,
+                ctx,
+            )
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
                 let a: RemoveArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_remove args: {e}")))?;
-                let file = resolve_file(&ctx, &a.file)?;
+                let file = resolve_write_file(&ctx, &a.file)?;
                 run(
                     ctx,
                     vec![
@@ -693,16 +876,18 @@ fn office_move<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
             "Move an element to a new parent (`to`) or position (`after`/`before`).",
         ),
         readonly: false,
-        class: agent_tool::ToolClass::Process,
+        class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, ctx| {
+            l2_write_review("move", "file", agent_tool::CallRisk::Normal, args, ctx)
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
                 let a: MoveArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_move args: {e}")))?;
-                let file = resolve_file(&ctx, &a.file)?;
+                let file = resolve_write_file(&ctx, &a.file)?;
                 let mut argv = vec!["officecli".into(), "move".into(), file, a.path];
                 if let Some(t) = a.to {
                     argv.extend(["--to".into(), t]);
@@ -729,22 +914,18 @@ fn office_batch<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
              objects like `{\"command\":\"add\",\"parent\":\"/slide[1]\",\"type\":\"shape\",\"props\":{...}}`.",
         ),
         readonly: false,
-        class: agent_tool::ToolClass::Process,
+        class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: false,
-        review: Some(Arc::new(|args,_| agent_tool::Review {
-            risk: if args.get("force").and_then(|v|v.as_bool()) == Some(true) {
-                agent_tool::CallRisk::Critical
-            } else { agent_tool::CallRisk::Normal },
-            action:Some("batch".into()), ..Default::default()
-        })),
+        review: Some(Arc::new(|args, ctx| batch_review(args, ctx))),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
                 let a: BatchArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_batch args: {e}")))?;
-                let file = resolve_file(&ctx, &a.file)?;
-                let cmds = serde_json::to_string(&a.commands)
+                let file = resolve_write_file(&ctx, &a.file)?;
+                let commands = sanitize_batch_commands(&ctx, &a.commands)?;
+                let cmds = serde_json::to_string(&commands)
                     .map_err(|e| ToolError::Args(format!("office_batch commands: {e}")))?;
                 let mut argv = vec![
                     "officecli".into(),
@@ -775,17 +956,24 @@ fn office_merge<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
              `output`.",
         ),
         readonly: false,
-        class: agent_tool::ToolClass::Process,
+        class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, ctx| {
+            l2_write_review("merge", "output", agent_tool::CallRisk::Normal, args, ctx)
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
                 let a: MergeArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_merge args: {e}")))?;
-                let template = resolve_file(&ctx, &a.template)?;
-                let output = resolve_file(&ctx, &a.output)?;
+                let template = resolve_read_file(&ctx, &a.template)?;
+                let output = resolve_write_file(&ctx, &a.output)?;
+                if let Some(parent) = std::path::Path::new(&output).parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        ToolError::Failed(format!("office_merge: mkdir {}: {e}", parent.display()))
+                    })?;
+                }
                 let data = serde_json::to_string(&a.data)
                     .map_err(|e| ToolError::Args(format!("office_merge data: {e}")))?;
                 run(
@@ -815,17 +1003,19 @@ fn office_import<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
             "Import CSV/TSV `source` into an .xlsx sheet at `parent`.",
         ),
         readonly: false,
-        class: agent_tool::ToolClass::Process,
+        class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: false,
-        review: None,
+        review: Some(Arc::new(|args, ctx| {
+            l2_write_review("import", "file", agent_tool::CallRisk::Normal, args, ctx)
+        })),
         cancel_aware: false,
         exec: Arc::new(|args, ctx| {
             async move {
                 let a: ImportArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_import args: {e}")))?;
-                let file = resolve_file(&ctx, &a.file)?;
-                let source = resolve_file(&ctx, &a.source)?;
+                let file = resolve_write_file(&ctx, &a.file)?;
+                let source = resolve_read_file(&ctx, &a.source)?;
                 run(
                     ctx,
                     vec![
@@ -881,7 +1071,7 @@ fn office_view<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
                 // overwrite another session's deliverable — so refuse it here.
                 // Writing a render is an `office_exec` call, which is gated.
                 view_read_only(&a)?;
-                let file = resolve_file(&ctx, &a.file)?;
+                let file = resolve_read_file(&ctx, &a.file)?;
                 let mut argv = vec!["officecli".into(), "view".into(), file];
                 // `mode` is a required positional in officecli; default to text.
                 argv.push(a.mode.unwrap_or_else(|| "text".into()));
@@ -919,7 +1109,7 @@ fn office_validate<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
             async move {
                 let a: FileArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_validate args: {e}")))?;
-                let f = resolve_file(&ctx, &a.file)?;
+                let f = resolve_read_file(&ctx, &a.file)?;
                 run(
                     ctx,
                     vec!["officecli".into(), "validate".into(), f, "--json".into()],
@@ -1002,16 +1192,31 @@ impl RawArgs {
 
 fn raw_review(args: &agent_tool::Args) -> agent_tool::Review {
     let Ok(call) = serde_json::from_value::<RawArgs>(args.clone()) else {
-        return agent_tool::Review::default();
+        return agent_tool::Review {
+            risk: agent_tool::CallRisk::RequiresApproval,
+            action: Some("raw-set".into()),
+            ..Default::default()
+        };
     };
-    let (action, risk) = if call.writes() {
-        ("raw-set", agent_tool::CallRisk::Normal)
-    } else {
-        ("raw", agent_tool::CallRisk::Readonly)
-    };
+    if call.writes() {
+        if is_sensitive_office_path(&call.file) {
+            return agent_tool::Review {
+                action: Some("sensitive_edit".into()),
+                risk: agent_tool::CallRisk::Critical,
+                summary: Some(format!("raw-set {}", call.file)),
+                ..Default::default()
+            };
+        }
+        return agent_tool::Review {
+            action: Some("raw-set".into()),
+            risk: agent_tool::CallRisk::RequiresApproval,
+            summary: Some(format!("raw-set {}", call.file)),
+            ..Default::default()
+        };
+    }
     agent_tool::Review {
-        action: Some(action.into()),
-        risk,
+        action: Some("raw".into()),
+        risk: agent_tool::CallRisk::Readonly,
         ..Default::default()
     }
 }
@@ -1034,7 +1239,11 @@ fn office_raw<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
             async move {
                 let a: RawArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("office_raw args: {e}")))?;
-                let file = resolve_file(&ctx, &a.file)?;
+                let file = if a.writes() {
+                    resolve_write_file(&ctx, &a.file)?
+                } else {
+                    resolve_read_file(&ctx, &a.file)?
+                };
                 let mut argv = vec!["officecli".into()];
                 if a.writes() {
                     argv.push("raw-set".into());
@@ -1062,22 +1271,288 @@ fn office_raw<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
     }
 }
 
-/// Refuse an `office_exec` argument that names a file outside the workspace:
-/// a `..` path segment, or a leading `/` that is an existing host path.
-/// A leading `/` that is not on the host (`/body`, `/slide[1]`) is an
-/// officecli document path and is allowed. Symlinks are not resolved here —
-/// the sandbox mount policy is the backstop for those.
-fn check_exec_arg(arg: &str) -> Result<(), ToolError> {
-    let has_parent = std::path::Path::new(arg)
+fn has_parent_dir(raw: &str) -> bool {
+    std::path::Path::new(raw)
         .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir));
-    if has_parent {
-        return Err(ToolError::PathEscape(arg.to_string()));
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn is_home_path(raw: &str) -> bool {
+    raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\")
+}
+
+fn is_output_flag(flag: &str) -> bool {
+    matches!(flag, "-o" | "--output" | "--out")
+}
+
+fn is_input_file_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-f" | "--file" | "-i" | "--input" | "--source" | "--template" | "--src" | "--image" | "--csv"
+    )
+}
+
+fn looks_like_host_file_extension(raw: &str) -> bool {
+    let Some(ext) = std::path::Path::new(raw)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "docx"
+            | "doc"
+            | "xlsx"
+            | "xls"
+            | "pptx"
+            | "ppt"
+            | "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "bmp"
+            | "html"
+            | "htm"
+            | "csv"
+            | "tsv"
+            | "json"
+            | "txt"
+            | "xml"
+            | "zip"
+            | "md"
+            | "sh"
+            | "py"
+            | "js"
+            | "ts"
+            | "env"
+            | "log"
+            | "tmp"
+    )
+}
+
+/// Whether an absolute Unix-style path like `/body` or `/slide[1]` is an
+/// in-document officecli node path rather than a host filesystem path.
+/// Any path whose top-level host directory exists (e.g. `/tmp/new.docx`,
+/// `/Users/.../out.pdf`, `/etc/hosts`), or that carries a host file extension,
+/// or a Windows prefix path, is treated as a host path and MUST pass
+/// `WorkspaceCtx` scope checks.
+fn is_document_node_path(raw: &str) -> bool {
+    let path = std::path::Path::new(raw);
+    if !raw.starts_with('/') || looks_like_host_file_extension(raw) {
+        return false;
     }
-    if std::path::Path::new(arg).is_absolute() && std::path::Path::new(arg).exists() {
-        return Err(ToolError::PathEscape(arg.to_string()));
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::Prefix(_)))
+    {
+        return false;
     }
-    Ok(())
+    let mut normals = path.components().filter_map(|c| match c {
+        std::path::Component::Normal(s) => Some(s),
+        _ => None,
+    });
+    let Some(first) = normals.next() else {
+        // Bare `/` is the document root.
+        return true;
+    };
+    // If `/<first>` exists on the host filesystem (e.g. `/tmp`, `/Users`,
+    // `/var`, `/etc`, `/home`, `/private`), treat it as a host path even when
+    // the full leaf file does not exist yet.
+    !std::path::Path::new("/").join(first).exists()
+}
+
+fn check_exec_path<C: WorkspaceCtx>(
+    ctx: &Arc<C>,
+    raw: &str,
+    write: bool,
+    allow_doc_node: bool,
+) -> Result<Option<String>, ToolError> {
+    if has_parent_dir(raw) || is_home_path(raw) {
+        return Err(ToolError::PathEscape(raw.to_string()));
+    }
+    let path = std::path::Path::new(raw);
+    let is_abs = path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::Prefix(_)));
+    if is_abs {
+        match ctx.scope_of(raw)? {
+            PathScope::Workspace(p) => return Ok(Some(p.display().to_string())),
+            PathScope::Linked {
+                path: p,
+                access: RootAccess::ReadWrite,
+                ..
+            } => return Ok(Some(p.display().to_string())),
+            PathScope::Linked { path: p, root, .. } => {
+                if write {
+                    return Err(ToolError::Failed(format!(
+                        "`{raw}` is in the linked workspace {} which is linked read-only — \
+                         the user can grant read-write access to it",
+                        root.display()
+                    )));
+                }
+                return Ok(Some(p.display().to_string()));
+            }
+            PathScope::Outside(_) => {
+                if allow_doc_node && is_document_node_path(raw) {
+                    return Ok(None);
+                }
+                return Err(ToolError::PathEscape(raw.to_string()));
+            }
+        }
+    }
+    // Relative path: enforce workspace confinement (catches symlink escapes).
+    if write {
+        Ok(Some(resolve_write_file(ctx, raw)?))
+    } else {
+        Ok(Some(resolve_read_file(ctx, raw)?))
+    }
+}
+
+/// Validate and normalize every `office_exec` argument against `WorkspaceCtx`.
+/// Blocks `..`, `~`, non-existent host absolute paths, `-o=/abs/path` forms,
+/// and symlink escapes even when process sandboxing is off, while allowing
+/// in-document node paths (`/body`, `/slide[1]`) and granted linked roots.
+fn validate_exec_args<C: WorkspaceCtx>(
+    ctx: &Arc<C>,
+    args: &[String],
+) -> Result<Vec<String>, ToolError> {
+    let verb = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let verb_writes_target = matches!(
+        verb.as_str(),
+        "create" | "set" | "add" | "remove" | "move" | "batch" | "merge" | "import" | "raw-set"
+    );
+    let mut out = Vec::with_capacity(args.len());
+    let mut expect_output = false;
+    let mut expect_input = false;
+    let mut expect_prop = false;
+
+    for (idx, arg) in args.iter().enumerate() {
+        if expect_output {
+            expect_output = false;
+            let resolved = check_exec_path(ctx, arg, true, false)?
+                .unwrap_or_else(|| arg.clone());
+            out.push(resolved);
+            continue;
+        }
+        if expect_input {
+            expect_input = false;
+            let resolved = check_exec_path(ctx, arg, false, false)?
+                .unwrap_or_else(|| arg.clone());
+            out.push(resolved);
+            continue;
+        }
+        if expect_prop {
+            expect_prop = false;
+            if let Some((k, v)) = arg.split_once('=') {
+                if is_file_prop_key(k) && !v.trim().is_empty() && !is_remote_or_data_uri(v) {
+                    let resolved = resolve_read_file(ctx, v.trim())?;
+                    out.push(format!("{k}={resolved}"));
+                    continue;
+                }
+            }
+            out.push(arg.clone());
+            continue;
+        }
+        if is_output_flag(arg) {
+            expect_output = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if is_input_file_flag(arg) {
+            expect_input = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if arg == "--prop" || arg == "-p" {
+            expect_prop = true;
+            out.push(arg.clone());
+            continue;
+        }
+        if let Some((flag, val)) = arg.split_once('=') {
+            if is_output_flag(flag) {
+                let resolved = check_exec_path(ctx, val, true, false)?
+                    .unwrap_or_else(|| val.to_string());
+                out.push(format!("{flag}={resolved}"));
+                continue;
+            }
+            if is_input_file_flag(flag) {
+                let resolved = check_exec_path(ctx, val, false, false)?
+                    .unwrap_or_else(|| val.to_string());
+                out.push(format!("{flag}={resolved}"));
+                continue;
+            }
+            if (flag == "--prop" || flag == "-p") && val.contains('=') {
+                if let Some((k, v)) = val.split_once('=') {
+                    if is_file_prop_key(k) && !v.trim().is_empty() && !is_remote_or_data_uri(v) {
+                        let resolved = resolve_read_file(ctx, v.trim())?;
+                        out.push(format!("{flag}={k}={resolved}"));
+                        continue;
+                    }
+                }
+            }
+            if is_file_prop_key(flag) && !val.trim().is_empty() && !is_remote_or_data_uri(val) {
+                let resolved = resolve_read_file(ctx, val.trim())?;
+                out.push(format!("{flag}={resolved}"));
+                continue;
+            }
+            // Any other `--flag=val` whose value looks like an absolute/home/parent path.
+            if has_parent_dir(val) || is_home_path(val) || std::path::Path::new(val).is_absolute() {
+                if let Some(resolved) = check_exec_path(ctx, val, false, true)? {
+                    out.push(format!("{flag}={resolved}"));
+                    continue;
+                }
+            }
+            out.push(arg.clone());
+            continue;
+        }
+        // Standalone flags (`--json`, `-v`, etc.) pass through.
+        if arg.starts_with('-') {
+            out.push(arg.clone());
+            continue;
+        }
+        if has_parent_dir(arg) || is_home_path(arg) {
+            return Err(ToolError::PathEscape(arg.clone()));
+        }
+        let path = std::path::Path::new(arg);
+        let is_abs = path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::Prefix(_)));
+        let is_file_slot = (idx == 1 && verb_writes_target)
+            || (idx == 2 && verb == "merge")
+            || looks_like_host_file_extension(arg);
+        if is_abs {
+            let write = (idx == 1 && verb_writes_target && verb != "merge")
+                || (idx == 2 && verb == "merge");
+            let allow_doc = !is_file_slot;
+            if let Some(resolved) = check_exec_path(ctx, arg, write, allow_doc)? {
+                out.push(resolved);
+            } else {
+                out.push(arg.clone());
+            }
+            continue;
+        }
+        if is_file_slot || arg.contains('/') || arg.contains('\\') {
+            let write = (idx == 1 && verb_writes_target && verb != "merge")
+                || (idx == 2 && verb == "merge");
+            let resolved = check_exec_path(ctx, arg, write, false)?
+                .unwrap_or_else(|| arg.clone());
+            out.push(resolved);
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    if expect_output || expect_input {
+        return Err(ToolError::Args(
+            "office_exec: file flag missing its path argument".into(),
+        ));
+    }
+    Ok(out)
 }
 
 fn office_exec<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
@@ -1112,14 +1587,9 @@ fn office_exec<C: WorkspaceCtx + SandboxCtx>() -> ToolSpec<C> {
                         "office_exec needs a non-empty `args` argv".into(),
                     ));
                 }
-                // Argv is free-form, so a file path can sit in any slot. Refuse
-                // the two forms that name a file outside the workspace; in-document
-                // paths like `/body` or `/slide[1]` are legitimate and pass.
-                for arg in &a.args {
-                    check_exec_arg(arg)?;
-                }
+                let validated = validate_exec_args(&ctx, &a.args)?;
                 let mut argv = vec!["officecli".into()];
-                argv.extend(a.args);
+                argv.extend(validated);
                 argv.push("--json".into());
                 run(ctx, argv, timeout_of(a.timeout_secs)).await
             }
@@ -1226,18 +1696,154 @@ mod tests {
         assert!(err.to_string().contains("read-only"), "{err}");
     }
 
-    /// `office_exec` must refuse a `..` escape and a real host absolute path,
-    /// but let an in-document path (`/body`) and ordinary values through.
+    /// `office_exec` must refuse `..`, `~`, non-existent host absolute paths,
+    /// attached `-o=/abs/path` forms and read-only linked-root writes, while
+    /// allowing in-document node paths (`/body`, `/slide[1]`), workspace paths,
+    /// and legitimately linked roots.
     #[test]
-    fn exec_arg_guard_blocks_escapes_but_keeps_document_paths() {
-        assert!(check_exec_arg("/body").is_ok());
-        assert!(check_exec_arg("/slide[1]").is_ok());
-        assert!(check_exec_arg("text=hello").is_ok());
-        assert!(check_exec_arg("deck.pptx").is_ok());
-        assert!(check_exec_arg("../secret.docx").is_err());
-        assert!(check_exec_arg("assets/../../x").is_err());
-        let file = tempfile::NamedTempFile::new().unwrap();
-        assert!(check_exec_arg(file.path().to_str().unwrap()).is_err());
+    fn exec_arg_guard_blocks_escapes_and_allows_document_paths_and_linked_roots() {
+        use agent_capabilities::{LinkedRoot, LinkedRoots};
+        use agent_tool::ToolContext;
+
+        #[derive(Default)]
+        struct Ctx(agent_tool::Extensions);
+        impl ToolContext for Ctx {
+            fn extensions(&self) -> &agent_tool::Extensions {
+                &self.0
+            }
+            fn extensions_mut(&mut self) -> &mut agent_tool::Extensions {
+                &mut self.0
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        let ro = base.join("ro");
+        let rw = base.join("rw");
+        let outside = base.join("outside");
+        for d in [&ws, &ro, &rw, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(ro.join("tpl.docx"), "tpl").unwrap();
+        std::fs::write(outside.join("secret.docx"), "secret").unwrap();
+
+        let links = Arc::new(LinkedRoots::default());
+        links.set(vec![
+            LinkedRoot {
+                path: ro.clone(),
+                access: RootAccess::Read,
+            },
+            LinkedRoot {
+                path: rw.clone(),
+                access: RootAccess::ReadWrite,
+            },
+        ]);
+        let mut ctx = Ctx::default().with_workspace(&ws);
+        ctx.install_linked_roots(links);
+        let ctx = Arc::new(ctx);
+
+        // Allowed: document node paths, plain values, workspace files, linked reads/writes.
+        assert!(validate_exec_args(&ctx, &argv(&["get", "deck.pptx", "/slide[1]"])).is_ok());
+        assert!(validate_exec_args(&ctx, &argv(&["dump", "a.docx", "/body"])).is_ok());
+        assert!(validate_exec_args(&ctx, &argv(&["mark", "deck.pptx", "/slide[1]/shape[2]", "--prop", "text=hello"])).is_ok());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&["get", ro.join("tpl.docx").to_str().unwrap(), "/"])
+        )
+        .is_ok());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&["view", "deck.pptx", "pdf", "-o", rw.join("out.pdf").to_str().unwrap()])
+        )
+        .is_ok());
+
+        // Blocked: parent traversal, home paths, existing & NON-EXISTENT host absolute paths,
+        // attached `-o=/...` flags, and writes into read-only linked roots.
+        assert!(validate_exec_args(&ctx, &argv(&["get", "../secret.docx", "/"])).is_err());
+        assert!(validate_exec_args(&ctx, &argv(&["get", "assets/../../x.docx", "/"])).is_err());
+        assert!(validate_exec_args(&ctx, &argv(&["create", "~/evil.docx"])).is_err());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&["get", outside.join("secret.docx").to_str().unwrap(), "/"])
+        )
+        .is_err());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&["create", outside.join("nonexistent.docx").to_str().unwrap()])
+        )
+        .is_err());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&["view", "deck.pptx", "pdf", "-o", outside.join("new.pdf").to_str().unwrap()])
+        )
+        .is_err());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&[
+                "view",
+                "deck.pptx",
+                "pdf",
+                &format!("-o={}", outside.join("secret.docx").display()),
+            ])
+        )
+        .is_err());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&[
+                "view",
+                "deck.pptx",
+                "pdf",
+                &format!("--output={}", outside.join("new.pdf").display()),
+            ])
+        )
+        .is_err());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&["view", "deck.pptx", "pdf", "-o", ro.join("out.pdf").to_str().unwrap()])
+        )
+        .is_err());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&[
+                "add",
+                "deck.pptx",
+                "/slide[1]",
+                "--prop",
+                &format!("src={}", outside.join("secret.docx").display()),
+            ])
+        )
+        .is_err());
+
+        // Read-only linked root resolves for read, refuses for write.
+        assert!(resolve_read_file(&ctx, ro.join("tpl.docx").to_str().unwrap()).is_ok());
+        assert!(resolve_write_file(&ctx, ro.join("tpl.docx").to_str().unwrap()).is_err());
+
+        // `sanitize_props` and `sanitize_batch_commands` enforce read scope on `src`.
+        let mut bad_props = std::collections::BTreeMap::new();
+        bad_props.insert(
+            "src".into(),
+            serde_json::Value::String(outside.join("secret.docx").display().to_string()),
+        );
+        assert!(sanitize_props(&ctx, &bad_props).is_err());
+        let bad_batch = serde_json::json!([
+            {
+                "command": "add",
+                "parent": "/slide[1]",
+                "type": "picture",
+                "props": { "src": outside.join("secret.docx").display().to_string() }
+            }
+        ]);
+        assert!(sanitize_batch_commands(&ctx, &bad_batch).is_err());
+        let good_batch = serde_json::json!([
+            {
+                "command": "add",
+                "parent": "/slide[1]",
+                "type": "picture",
+                "props": { "src": ro.join("tpl.docx").display().to_string() }
+            }
+        ]);
+        assert!(sanitize_batch_commands(&ctx, &good_batch).is_ok());
     }
 
     /// A prepared view must hand officecli its private file, not the host
@@ -1366,14 +1972,14 @@ mod tests {
         ctx.install_sandbox(Arc::new(LeasedBackend));
         let ctx = Arc::new(ctx);
 
-        let resolved = resolve_file(&ctx, "original").unwrap();
+        let resolved = resolve_write_file(&ctx, "original").unwrap();
         let lease = ctx.workspace_lease().unwrap();
         let (id, relative) = lease.map_source(&source.join("original")).unwrap();
         let private_file = lease.working_root(id).unwrap().join(relative);
         assert_eq!(resolved, private_file.display().to_string());
         assert_ne!(resolved, source.join("original").display().to_string());
-        assert!(resolve_file(&ctx, "../secret").is_err());
-        assert!(check_exec_arg(source.join("original").to_str().unwrap()).is_err());
+        assert!(resolve_write_file(&ctx, "../secret").is_err());
+        assert!(validate_exec_args(&ctx, &argv(&["get", "../secret", "/"])).is_err());
 
         let cmd = format!("printf leased > {}", shell_join(&[resolved]));
         let (_verdict, cfg) = prepare(&*ctx, &cmd, Duration::from_secs(30)).unwrap();
@@ -1413,7 +2019,84 @@ fn raw_access_matches_the_dispatched_verb() {
     assert_eq!(raw_review(&call).risk, CallRisk::Readonly);
     for key in ["xpath", "action", "xml"] {
         call[key] = serde_json::json!("value");
-        assert_eq!(raw_review(&call).risk, CallRisk::Normal);
+        assert_eq!(raw_review(&call).risk, CallRisk::RequiresApproval);
         call[key] = serde_json::Value::Null;
     }
+    let sensitive = serde_json::json!({"file":".husk/x.pptx","part":"slide1.xml","xml":"<a/>"});
+    assert_eq!(raw_review(&sensitive).risk, CallRisk::Critical);
+}
+
+#[test]
+fn l2_and_batch_reviews_are_explicit_and_escalate_destructive_ops() {
+    use agent_tool::{CallRisk, ToolContext};
+
+    #[derive(Default)]
+    struct Ctx(agent_tool::Extensions);
+    impl ToolContext for Ctx {
+        fn extensions(&self) -> &agent_tool::Extensions {
+            &self.0
+        }
+        fn extensions_mut(&mut self) -> &mut agent_tool::Extensions {
+            &mut self.0
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = Arc::new(Ctx::default().with_workspace(tmp.path()));
+    let all = specs::<Ctx>();
+    let review_of = |name: &str, args: serde_json::Value| {
+        let spec = all.iter().find(|s| s.name == name).unwrap();
+        let review_fn = spec.review.as_ref().expect(name);
+        review_fn(&args, &ctx)
+    };
+    for (name, args) in [
+        ("office_create", serde_json::json!({"file": "deck.pptx"})),
+        ("office_set", serde_json::json!({"file": "deck.pptx", "path": "/slide[1]", "props": {}})),
+        ("office_add", serde_json::json!({"file": "deck.pptx", "parent": "/slide[1]"})),
+        ("office_move", serde_json::json!({"file": "deck.pptx", "path": "/slide[1]"})),
+        ("office_merge", serde_json::json!({"template": "t.docx", "output": "out.docx", "data": {}})),
+        ("office_import", serde_json::json!({"file": "book.xlsx", "parent": "/Sheet1", "source": "a.csv"})),
+    ] {
+        assert_eq!(review_of(name, args).risk, CallRisk::Normal, "{name}");
+    }
+    assert_eq!(
+        review_of(
+            "office_remove",
+            serde_json::json!({"file": "deck.pptx", "path": "/slide[1]"})
+        )
+        .risk,
+        CallRisk::RequiresApproval
+    );
+    assert_eq!(
+        review_of(
+            "office_batch",
+            serde_json::json!({"file": "deck.pptx", "commands": [{"command": "add"}]})
+        )
+        .risk,
+        CallRisk::Normal
+    );
+    assert_eq!(
+        review_of(
+            "office_batch",
+            serde_json::json!({"file": "deck.pptx", "commands": [{"command": "remove"}]})
+        )
+        .risk,
+        CallRisk::RequiresApproval
+    );
+    assert_eq!(
+        review_of(
+            "office_batch",
+            serde_json::json!({"file": "deck.pptx", "commands": [{"command": "raw-set"}]})
+        )
+        .risk,
+        CallRisk::RequiresApproval
+    );
+    assert_eq!(
+        review_of(
+            "office_batch",
+            serde_json::json!({"file": "deck.pptx", "commands": [{"command": "add"}], "force": true})
+        )
+        .risk,
+        CallRisk::Critical
+    );
 }
