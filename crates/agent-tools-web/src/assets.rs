@@ -406,6 +406,34 @@ mod tests {
         assert!(!root.join(".agent/attachments").exists());
     }
 
+    #[tokio::test]
+    async fn view_image_allows_read_only_linked_root_when_unleased() {
+        use agent_capabilities::{LinkedRoot, LinkedRoots, RootAccess};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        let ro = base.join("ro");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::write(ro.join("ref.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let links = Arc::new(LinkedRoots::default());
+        links.set(vec![LinkedRoot {
+            path: ro.clone(),
+            access: RootAccess::Read,
+        }]);
+        let mut ctx = Ctx::default().with_workspace(&ws);
+        ctx.install_linked_roots(links);
+        let ctx = Arc::new(ctx);
+        let res = (view_image::<Ctx>().exec)(
+            serde_json::json!({"file": ro.join("ref.png")}),
+            ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.images.len(), 1);
+        assert_eq!(res.images[0].path, ro.join("ref.png"));
+    }
+
     #[cfg(all(feature = "sandbox", unix))]
     mod leased {
         use super::*;
@@ -767,7 +795,7 @@ fn view_image<C: WorkspaceCtx>() -> ToolSpec<C> {
                 let a: ViewImageArgs = serde_json::from_value(args)
                     .map_err(|e| ToolError::Args(format!("view_image args: {e}")))?;
                 let io = ctx.workspace_io()?;
-                let path = io.resolve(Path::new(&a.file), !io.is_leased())?;
+                let path = io.resolve(Path::new(&a.file), false)?;
                 let file = if io.is_leased() {
                     Some(io.open(&path)?)
                 } else {
