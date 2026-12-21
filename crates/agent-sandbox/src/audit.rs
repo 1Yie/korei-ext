@@ -83,11 +83,22 @@ pub fn audit_tree(
     writable: &[PathBuf],
 ) -> AuditResult {
     let mut caps = extract(ast);
+    // Compute risk before workspace scoping rewrites out-of-scope file caps to
+    // `Capability::OutOfScope` (`RiskLevel::High`), so Critical deletions like
+    // `rm -rf /` or `rm -rf /etc/...` are never downgraded out of `Critical`.
+    let mut preserved_risk = risk_of(&caps);
 
     // Mark out-of-scope file caps — a write/delete/read outside the
     // granted roots is a scope violation, not a generic file op.
     if let Some(ws) = workspace {
         for c in &mut caps {
+            if let Capability::DeleteFile { path, recursive } = c {
+                let normalized = normalize_in_workspace(path, ws);
+                preserved_risk = preserved_risk.max(risk_of(&[Capability::DeleteFile {
+                    path: normalized,
+                    recursive: *recursive,
+                }]));
+            }
             let (path, write) = match c {
                 Capability::WriteFile { path }
                 | Capability::AppendFile { path }
@@ -110,7 +121,7 @@ pub fn audit_tree(
         }
     }
 
-    let risk = risk_of(&caps);
+    let risk = preserved_risk.max(risk_of(&caps));
     let reasons = reasons_for(&caps);
     // Separate the package-install tier from generic network — a `git push`
     // or `curl` is Elevated (network), NOT a package-manager mutation.
@@ -284,42 +295,96 @@ fn resolve_against(word: &str, cwd: &std::path::Path) -> PathBuf {
 pub fn paths_named(cmd: &str, workspace: Option<&std::path::Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut cwd = workspace.map(|w| w.to_path_buf());
-    collect_named(&parse(cmd), &mut cwd, &mut out);
+    collect_named(&parse(cmd), &mut cwd, &mut out, false);
     out
 }
 
-fn collect_named(node: &Node, cwd: &mut Option<PathBuf>, out: &mut Vec<PathBuf>) {
+/// Explicit path operands for the unconfined shell. Include relative operands
+/// and directory changes so the host can check real symlink destinations.
+/// This is a preflight, never a substitute for process confinement.
+pub fn shell_targets(
+    cmd: &str,
+    root: &std::path::Path,
+    writable: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let node = parse(cmd);
+    let mut paths = Vec::new();
+    collect_named(&node, &mut Some(root.to_owned()), &mut paths, true);
+    paths.sort();
+    paths.dedup();
+    (paths, walk_writes(&node, root, writable))
+}
+
+fn collect_named(node: &Node, cwd: &mut Option<PathBuf>, out: &mut Vec<PathBuf>, operands: bool) {
     match node {
         Node::And(a, b) | Node::Or(a, b) | Node::Seq(a, b) => {
-            collect_named(a, cwd, out);
-            collect_named(b, cwd, out);
+            collect_named(a, cwd, out, operands);
+            collect_named(b, cwd, out, operands);
         }
         Node::Pipe(cmds) => {
             for c in cmds {
-                collect_named(c, &mut cwd.clone(), out);
+                collect_named(c, &mut cwd.clone(), out, operands);
             }
         }
-        Node::Subshell(inner) => collect_named(inner, &mut cwd.clone(), out),
+        Node::Subshell(inner) => collect_named(inner, &mut cwd.clone(), out, operands),
         Node::Simple(cmd) => {
             // `cd` names the directory the rest of the line is relative to; it
             // is not itself a place the command reaches into.
             if cmd.program == "cd" {
                 if let Some(target) = cmd.args.first() {
                     let base = cwd.clone().unwrap_or_default();
-                    *cwd = Some(resolve_against(target, &base));
+                    let path = resolve_against(target, &base);
+                    if operands {
+                        out.push(path.clone());
+                    }
+                    *cwd = Some(path);
                 }
-                return;
+                if !operands {
+                    return;
+                }
             }
             let here = cwd.clone().unwrap_or_default();
             let base = cwd.as_deref();
-            for word in std::iter::once(&cmd.program).chain(cmd.args.iter()) {
-                push_path_word(word, &here, base, out);
+            if operands {
+                for arg in cmd
+                    .args
+                    .iter()
+                    .filter(|_| cmd.program != "cd")
+                    .chain(cmd.redirects.iter().map(|r| &r.target))
+                {
+                    let word = arg.split_once('=').map_or(arg.as_str(), |(_, v)| v);
+                    if word.is_empty() || word.contains("://") || word.starts_with('~') {
+                        continue;
+                    }
+                    let path = here.join(word);
+                    if word.contains('/')
+                        || word == ".."
+                        || path.symlink_metadata().is_ok_and(|m| m.is_symlink())
+                    {
+                        out.push(path);
+                    }
+                }
+            }
+            // System executables are not file operands. Keep checking every
+            // argument, including an identical path passed as data.
+            let system_program = ["/bin/", "/usr/bin/"].iter().any(|prefix| {
+                cmd.program.strip_prefix(prefix).is_some_and(|tail| {
+                    !tail.is_empty() && !tail.contains('/') && tail != "." && tail != ".."
+                })
+            });
+            if !operands || !system_program {
+                push_path_word(&cmd.program, &here, base, out);
+            }
+            if !operands || cmd.program != "cd" {
+                for word in &cmd.args {
+                    push_path_word(word, &here, base, out);
+                }
             }
             for r in &cmd.redirects {
                 push_path_word(&r.target, &here, base, out);
             }
             for sub in &cmd.substitutions {
-                collect_named(sub, &mut cwd.clone(), out);
+                collect_named(sub, &mut cwd.clone(), out, operands);
             }
         }
     }
@@ -472,13 +537,9 @@ fn is_sensitive_path(path: &std::path::Path) -> bool {
         })
 }
 
-fn is_out_of_scope<'a>(
-    path: &std::path::Path,
-    workspace: &std::path::Path,
-    mut granted: impl Iterator<Item = &'a std::path::PathBuf>,
-) -> bool {
-    use std::path::{Component, PathBuf};
-    // Resolve relative paths against the workspace, then normalize so a
+fn normalize_in_workspace(path: &std::path::Path, workspace: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    // Resolve relative paths against the workspace root, then normalize so a
     // `..` can't climb above the root.
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -495,6 +556,15 @@ fn is_out_of_scope<'a>(
             c => normalized.push(c),
         }
     }
+    normalized
+}
+
+fn is_out_of_scope<'a>(
+    path: &std::path::Path,
+    workspace: &std::path::Path,
+    mut granted: impl Iterator<Item = &'a std::path::PathBuf>,
+) -> bool {
+    let normalized = normalize_in_workspace(path, workspace);
     // Before the sensitive-dir list: `/dev/null` sits under `/dev`, and `/var`
     // being sensitive must not take `/var/tmp` with it.
     if is_scratch(&normalized) {
@@ -521,6 +591,17 @@ mod tests {
         assert_eq!(v.level, AuditLevel::Critical);
         assert_eq!(v.risk, RiskLevel::Critical);
         assert_eq!(v.force_snapshot, Some(SnapshotMode::Required));
+    }
+
+    #[test]
+    fn scoped_critical_deletes_stay_critical_with_required_snapshot() {
+        let ws = PathBuf::from("/home/u/proj");
+        for cmd in ["rm -rf /", "rm -rf /etc/passwd", "rm -rf ../../../../../", "rm -rf ../../../etc/passwd"] {
+            let v = audit_command_scoped(cmd, Some(&ws));
+            assert_eq!(v.level, AuditLevel::Critical, "{cmd}");
+            assert_eq!(v.risk, RiskLevel::Critical, "{cmd}");
+            assert_eq!(v.force_snapshot, Some(SnapshotMode::Required), "{cmd}");
+        }
     }
 
     #[test]

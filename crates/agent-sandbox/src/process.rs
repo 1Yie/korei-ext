@@ -211,6 +211,55 @@ impl Drop for ManagedChild {
     }
 }
 
+/// Drain both pipes even after reaching the shared budget so a verbose
+/// child cannot stall on a full pipe. Keep the original exit status.
+pub(crate) async fn bounded_output(
+    mut child: tokio::process::Child,
+) -> io::Result<std::process::Output> {
+    async fn drain(
+        mut pipe: impl AsyncRead + Unpin,
+        remaining: &AtomicUsize,
+    ) -> io::Result<Vec<u8>> {
+        let mut buf = [0; 8192];
+        let mut out = Vec::new();
+        let mut truncated = false;
+        loop {
+            let n = pipe.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let available = remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                    Some(left.saturating_sub(n))
+                })
+                .unwrap();
+            out.extend_from_slice(&buf[..n.min(available)]);
+            truncated |= n > available;
+        }
+        if truncated {
+            out.extend_from_slice(b"\n[output truncated at capture limit]\n");
+        }
+        Ok(out)
+    }
+    let remaining = AtomicUsize::new(MAX_CAPTURE_BYTES);
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout pipe"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
+    drop(child.stdin.take());
+    let (stdout, stderr) = tokio::try_join!(drain(stdout, &remaining), drain(stderr, &remaining))?;
+    let status = child.wait().await?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 async fn capture(pipe: Option<ProcessOutput>, captured: &AtomicUsize) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     let Some(mut pipe) = pipe else {
@@ -236,6 +285,24 @@ mod tests {
     use super::*;
     use std::process::Stdio;
     use tokio::io::AsyncReadExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_output_drains_both_streams_and_preserves_status() {
+        let child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "head -c 1100000 /dev/zero; head -c 1100000 /dev/zero >&2; exit 7",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = bounded_output(child).await.unwrap();
+        assert_eq!(out.status.code(), Some(7));
+        assert!(out.stdout.len() + out.stderr.len() <= MAX_CAPTURE_BYTES + 100);
+        assert!(out.stderr.ends_with(b"limit]\n"));
+    }
 
     #[tokio::test]
     async fn native_pipes_status_and_reaping_remain_available() {

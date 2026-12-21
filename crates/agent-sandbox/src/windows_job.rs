@@ -162,7 +162,7 @@ impl SandboxBackend for WindowsJob {
                 return Err(std::io::Error::last_os_error()).context("AssignProcessToJobObject");
             }
         }
-        let status = tokio::time::timeout(timeout, child.wait_with_output()).await;
+        let status = tokio::time::timeout(timeout, crate::process::bounded_output(child)).await;
         let elapsed = started.elapsed().as_millis() as u64;
         let (out, err, code, is_timeout) = match status {
             Ok(Ok(o)) => (

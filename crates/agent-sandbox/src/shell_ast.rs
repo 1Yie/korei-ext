@@ -78,11 +78,12 @@ pub(crate) fn parsed(input: &str) -> (Node, Syntax) {
     let mut p = Parser {
         toks: &tokens,
         pos: 0,
+        syntax: &mut syntax,
     };
     let node = p.parse_list();
     // Trailing tokens → wrap the remainder so nothing is lost.
     let node = if p.pos < p.toks.len() {
-        syntax.dynamic = true;
+        p.syntax.dynamic = true;
         let rest = p.toks[p.pos..].join(" ");
         Node::Seq(
             Box::new(node),
@@ -246,6 +247,11 @@ fn tokenize(input: &str, syntax: &mut Syntax) -> Vec<String> {
                             chars.next();
                             flush(&mut cur, &mut out);
                             out.push(">>".into());
+                        } else if chars.peek() == Some(&'|') {
+                            // `>|file`: POSIX clobber override writes the file.
+                            chars.next();
+                            flush(&mut cur, &mut out);
+                            out.push(">".into());
                         } else if chars.peek() == Some(&'&') {
                             // `>&2` / `2>&1` / `>&-`: duplicating an open
                             // descriptor writes no file. The target is consumed
@@ -272,12 +278,50 @@ fn tokenize(input: &str, syntax: &mut Syntax) -> Vec<String> {
                         }
                     }
                     '<' if subst_depth == 0 => {
-                        // `0<file`: same fd prefix as above.
+                        // `0<file` / `1<>file`: same fd prefix as above.
                         if !cur.is_empty() && cur.bytes().all(|b| b.is_ascii_digit()) {
                             cur.clear();
                         }
-                        flush(&mut cur, &mut out);
-                        out.push("<".into());
+                        if chars.peek() == Some(&'>') {
+                            // `<>file`: POSIX read-write redirection creates/writes.
+                            chars.next();
+                            flush(&mut cur, &mut out);
+                            out.push("<>".into());
+                        } else if chars.peek() == Some(&'<') {
+                            // `<<EOF` / `<<-EOF` / `<<<word`: here-doc / here-string.
+                            chars.next();
+                            syntax.dynamic = true;
+                            flush(&mut cur, &mut out);
+                            if chars.peek() == Some(&'<') {
+                                chars.next();
+                                out.push("<<<".into());
+                            } else {
+                                if chars.peek() == Some(&'-') {
+                                    chars.next();
+                                }
+                                out.push("<<".into());
+                            }
+                        } else if chars.peek() == Some(&'&') {
+                            // `<&0` / `<&-`: descriptor dup on input.
+                            chars.next();
+                            let mut dup = false;
+                            while let Some(&c) = chars.peek() {
+                                if c.is_ascii_digit() || (c == '-' && !dup) {
+                                    dup = true;
+                                    chars.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if !dup {
+                                syntax.dynamic = true;
+                                flush(&mut cur, &mut out);
+                                out.push("<".into());
+                            }
+                        } else {
+                            flush(&mut cur, &mut out);
+                            out.push("<".into());
+                        }
                     }
                     '(' | ')' if subst_depth == 0 => {
                         flush(&mut cur, &mut out);
@@ -326,9 +370,17 @@ fn literal(raw: &str) -> String {
     word
 }
 
+fn is_operator(tok: &str) -> bool {
+    matches!(
+        tok,
+        "|" | "&&" | "||" | ";" | "&" | "(" | ")" | ">" | ">>" | "<>" | "<" | "<<" | "<<<"
+    )
+}
+
 struct Parser<'a> {
     toks: &'a [String],
     pos: usize,
+    syntax: &'a mut Syntax,
 }
 
 impl<'a> Parser<'a> {
@@ -390,11 +442,17 @@ impl<'a> Parser<'a> {
         while let Some(t) = self.peek() {
             match t {
                 "|" | "&&" | "||" | ";" | "&" | ")" => break,
-                ">" | ">>" | "<" => {
+                ">" | ">>" | "<>" | "<" | "<<" | "<<<" => {
                     let op = self.next().unwrap();
-                    let target = self.next().unwrap_or_default();
+                    let target = match self.peek() {
+                        Some(next) if !is_operator(next) => self.next().unwrap(),
+                        _ => {
+                            self.syntax.dynamic = true;
+                            String::new()
+                        }
+                    };
                     redirects.push(Redirect {
-                        write: op != "<",
+                        write: matches!(op.as_str(), ">" | ">>" | "<>"),
                         append: op == ">>",
                         target: literal(&target),
                     });
@@ -580,6 +638,37 @@ mod tests {
                 assert_eq!(first_simple(&cmds[1]).program, "bash");
             }
             _ => panic!("expected Pipe"),
+        }
+    }
+
+    #[test]
+    fn read_write_and_noclobber_redirects_parse_as_writes_with_real_targets() {
+        for cmd in [
+            "echo pwned 1<>target.txt",
+            "echo pwned <>target.txt",
+            "echo pwned >| target.txt",
+        ] {
+            let n = parse(cmd);
+            let c = first_simple(&n);
+            assert_eq!(c.program, "echo", "{cmd}");
+            assert_eq!(c.args, ["pwned"], "{cmd}");
+            assert_eq!(c.redirects.len(), 1, "{cmd}");
+            assert!(c.redirects[0].write, "{cmd}");
+            assert_eq!(c.redirects[0].target, "target.txt", "{cmd}");
+        }
+    }
+
+    #[test]
+    fn malformed_redirect_does_not_swallow_following_operator() {
+        let (n, syntax) = parsed("cat < | echo hi");
+        assert!(syntax.dynamic);
+        match n {
+            Node::Pipe(cmds) => {
+                assert_eq!(cmds.len(), 2);
+                assert_eq!(first_simple(&cmds[0]).redirects[0].target, "");
+                assert_eq!(first_simple(&cmds[1]).program, "echo");
+            }
+            other => panic!("expected Pipe, got {other:?}"),
         }
     }
 }

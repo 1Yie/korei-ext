@@ -93,7 +93,9 @@ fn sbpl(cfg: &SandboxConfig, ws: &Path, net: &MacNet) -> String {
     p.push_str("(allow process-exec process-fork)(allow signal (target same-sandbox))");
     // Mach + sysctl: runtimes (dyld, CF, node/python) look up services and
     // sysctls during startup — denying these breaks almost everything.
-    p.push_str("(allow mach-lookup sysctl-read sysctl-write (regex \"^hw\\.\") iokit-open)");
+    // Rust (including Volta and rustup) needs kernel stack metadata at startup.
+    // Keep this separate from the hardware filter and grant no sysctl writes.
+    p.push_str("(allow sysctl-read)(allow mach-lookup (regex \"^hw\\.\") iokit-open)");
 
     // --- filesystem: read everything, write only where granted ---
     p.push_str("(allow file-read* file-map-executable (subpath \"/\"))");
@@ -104,15 +106,7 @@ fn sbpl(cfg: &SandboxConfig, ws: &Path, net: &MacNet) -> String {
          (regex \"^/dev/ptmx\") (regex \"^/dev/ttys\"))",
     );
     // Writable roots — scratch, workspace, caller mounts, toolchain caches.
-    let mut writable: Vec<PathBuf> = vec![
-        "/tmp".into(),
-        "/private/tmp".into(),
-        "/private/var/folders".into(),
-        "/var/tmp".into(),
-    ];
-    writable.push(ws.to_path_buf());
-    writable.extend(cfg.extra_rw_mounts.iter().cloned());
-    writable.extend(cache_mounts());
+    let writable = writable_roots(cfg, ws);
     for d in &writable {
         p.push_str(&format!(
             "(allow file-read* file-write* file-map-executable (subpath \"{}\"))",
@@ -161,11 +155,155 @@ fn sbpl(cfg: &SandboxConfig, ws: &Path, net: &MacNet) -> String {
     p
 }
 
+fn writable_roots(cfg: &SandboxConfig, ws: &Path) -> Vec<PathBuf> {
+    let mut writable: Vec<PathBuf> = vec![
+        "/tmp".into(),
+        "/private/tmp".into(),
+        "/private/var/folders".into(),
+        "/var/tmp".into(),
+    ];
+    writable.push(ws.to_path_buf());
+    writable.extend(cfg.extra_rw_mounts.iter().cloned());
+    writable.extend(cache_mounts());
+    writable
+}
+
+/// Both foreground commands and services use the same filtered toolchain.
+fn command_env(cfg: &SandboxConfig, ws: &Path) -> Vec<(String, String)> {
+    let mut envs = sanitize_env(&cfg.env_vars);
+    let mut denied = writable_roots(cfg, ws);
+    denied.push(cfg.workspace_dir.clone());
+    denied.push("/private/var/tmp".into());
+    denied.push("/var/folders".into());
+    denied.extend(cfg.deny_read.iter().cloned());
+    crate::env_sanitize::apply_environment_policy(&mut envs, &cfg.environment, None, &denied);
+    envs.extend(cfg.trusted_env.iter().cloned());
+    envs
+}
+
 /// Env for a proxied run — same vars as Linux but pointing at the
 /// loopback TCP port directly (no in-sandbox socat listeners).
 fn proxied_env(run: &ProxiedRun) -> Vec<(String, String)> {
     let endpoint = format!("127.0.0.1:{}", run.proxy.tcp_port());
     crate::shared::proxy_env_vars(&run.user, &run.pass, &endpoint, None)
+}
+
+// A private view cannot fork a version manager or load its shell profile.
+// Resolve the installed default without running a host-side command.
+fn prepared_program(
+    cfg: &SandboxConfig,
+    cmd: &str,
+    read_only: &mut Vec<PathBuf>,
+) -> Result<(PathBuf, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    let env = command_env(cfg, &cfg.workspace_dir);
+    let path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
+    let program = if cmd.contains('/') {
+        anyhow::ensure!(
+            Path::new(cmd).is_absolute(),
+            "prepared executable requires a name or absolute path"
+        );
+        PathBuf::from(cmd)
+    } else {
+        std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(cmd))
+            .find(|file| {
+                file.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+            .with_context(|| format!("program {cmd} not found on sandbox PATH"))?
+    };
+    let mut executable = program
+        .canonicalize()
+        .with_context(|| format!("canonicalize prepared executable {cmd}"))?;
+    if matches!(
+        cfg.environment,
+        crate::plan::EnvironmentPolicy::DevToolchain
+    ) {
+        if let Some(home) = crate::shared::dirs_home() {
+            if let Some(runtime) = managed_runtime(&home, &program, read_only)? {
+                executable = runtime;
+            }
+        }
+    }
+    Ok((executable, path))
+}
+
+fn managed_runtime(
+    home: &Path,
+    program: &Path,
+    read_only: &mut Vec<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    if program == home.join(".volta/bin/node") {
+        let root = home.join(".volta/tools");
+        let platform: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("user/platform.json"))?)?;
+        let version = platform
+            .pointer("/node/runtime")
+            .and_then(|v| v.as_str())
+            .context("missing Volta default Node version")?;
+        anyhow::ensure!(
+            version
+                .split('.')
+                .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())),
+            "invalid Volta version"
+        );
+        return Ok(Some(
+            root.join("image/node")
+                .join(version)
+                .join("bin/node")
+                .canonicalize()?,
+        ));
+    }
+
+    let name = program
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    let rustup_dirs = [
+        home.join(".cargo/bin"),
+        "/opt/homebrew/opt/rustup/bin".into(),
+        "/usr/local/opt/rustup/bin".into(),
+    ];
+    let root = home.join(".rustup");
+    if !matches!(name, "rustc" | "cargo" | "rustdoc" | "rustfmt")
+        || !rustup_dirs.iter().any(|dir| program.parent() == Some(dir))
+        || !root.join("settings.toml").is_file()
+    {
+        return Ok(None);
+    }
+    let settings: toml::Value =
+        toml::from_str(&std::fs::read_to_string(root.join("settings.toml"))?)?;
+    let version = settings
+        .get("default_toolchain")
+        .and_then(|v| v.as_str())
+        .context("missing rustup default toolchain")?;
+    anyhow::ensure!(
+        version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+            && version.starts_with(|c: char| c.is_ascii_alphanumeric()),
+        "invalid rustup toolchain"
+    );
+    let toolchain = root.join("toolchains").join(version);
+    let lib = toolchain.join("lib");
+    anyhow::ensure!(
+        lib.is_dir() && lib.canonicalize()? == lib,
+        "rustup runtime must be a local directory"
+    );
+    read_only.push(lib);
+    // Apple's libcurl initializes LibreSSL even for cargo -V.
+    let ssl = Path::new("/private/etc/ssl/openssl.cnf");
+    if name == "cargo" && ssl.is_file() && ssl.canonicalize()? == ssl {
+        read_only.push(ssl.to_owned());
+    }
+    Ok(Some(toolchain.join("bin").join(name).canonicalize()?))
 }
 
 #[async_trait::async_trait]
@@ -203,10 +341,7 @@ impl SandboxBackend for MacSandboxExec {
             MacNet::Proxied(r) => Some(r.key.clone()),
             _ => None,
         };
-        let mut envs = sanitize_env(&cfg.env_vars);
-        for (k, v) in &cfg.trusted_env {
-            envs.push((k.clone(), v.clone()));
-        }
+        let mut envs = command_env(cfg, &ws);
         if let MacNet::Proxied(run) = &net {
             envs.extend(proxied_env(run));
         }
@@ -234,8 +369,10 @@ impl SandboxBackend for MacSandboxExec {
         // Held across the wait: if this future is dropped (a cancelled turn),
         // the guard kills the whole group, not just `sh`.
         let mut group = crate::group_kill::GroupGuard::new(child_id);
-        let status = tokio::time::timeout(timeout, child.wait_with_output()).await;
-        group.disarm();
+        let status = tokio::time::timeout(timeout, crate::process::bounded_output(child)).await;
+        if !matches!(status, Ok(Err(_))) {
+            group.disarm();
+        }
         let elapsed = started.elapsed().as_millis() as u64;
         let (out, err, code, is_timeout) = match status {
             Ok(Ok(o)) => (
@@ -295,11 +432,12 @@ impl SandboxBackend for MacSandboxExec {
         let net = mac_net_plan(cfg);
         let profile = sbpl(cfg, &ws, &net);
         let mut c = tokio::process::Command::new("/usr/bin/sandbox-exec");
-        c.arg("-p").arg(&profile).arg(cmd).args(args);
-        let mut envs = sanitize_env(&cfg.env_vars);
-        for (k, v) in &cfg.trusted_env {
-            envs.push((k.clone(), v.clone()));
-        }
+        c.arg("-p")
+            .arg(&profile)
+            .arg(cmd)
+            .args(args)
+            .current_dir(&ws);
+        let mut envs = command_env(cfg, &ws);
         // A registered run keeps its policy forever — the service may live
         // for hours; the proxy drops it at process exit (same semantics as
         // the Linux wrap_spawn path).
@@ -329,8 +467,18 @@ impl SandboxBackend for MacSandboxExec {
         if cfg.max_processes > 1 {
             anyhow::bail!("prepared macOS execution supports exactly one process");
         }
-        let executable = std::fs::canonicalize(cmd)
-            .with_context(|| format!("canonicalize prepared executable {cmd}"))?;
+        let mut read_only = vec!["/usr/lib".into(), "/System/Library".into()];
+        let (executable, path) = prepared_program(cfg, cmd, &mut read_only)?;
+        let mut env = vec![("PATH".into(), path)];
+        if let Ok(home) = std::env::var("HOME") {
+            if crate::env_sanitize::is_safe_env("HOME", &home) {
+                env.push(("HOME".into(), home));
+            }
+        }
+        // spawn_isolated merges policy variables last. Do not let a raw PATH
+        // override the filtered search path after program resolution.
+        let mut policy = cfg.clone();
+        policy.env_vars.retain(|(name, _)| name != "PATH");
         let request = crate::spawn::IsolatedSpawn {
             executable,
             linux_launcher: None,
@@ -338,10 +486,10 @@ impl SandboxBackend for MacSandboxExec {
             args: args.iter().map(std::ffi::OsString::from).collect(),
             root: Some(lease.map_source(&cfg.workspace_dir)?.0),
             kind: crate::spawn::ExecutionKind::Tool,
-            read_only: vec!["/usr/lib".into(), "/System/Library".into()],
+            read_only,
             deny_read: Vec::new(),
             deny_write: Vec::new(),
-            env: Vec::new(),
+            env,
             // A zero host cap cannot be expressed as an absent monitor limit.
             max_memory_bytes: if cfg.max_memory_mb == 0 {
                 u64::MAX
@@ -350,7 +498,7 @@ impl SandboxBackend for MacSandboxExec {
             },
             max_processes: 1,
             memory_enforcement: crate::spawn::MemoryEnforcement::MonitoredRss,
-            tool_policy: Some(cfg.clone()),
+            tool_policy: Some(policy),
         };
         crate::spawn::spawn_isolated(lease, &request)
     }
@@ -378,6 +526,69 @@ mod tests {
     use crate::snapshot::{SnapshotBudget, SnapshotPreference, WorkspaceSnapshot};
     use crate::spawn::SandboxedChild;
     use crate::traits::{SandboxBackend, SandboxConfig};
+
+    #[tokio::test]
+    async fn both_command_paths_start_rust_and_respect_the_environment_policy() {
+        // Reuse this Rust binary to check runtime initialization without
+        // requiring any particular package manager on the test machine.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SandboxConfig {
+            workspace_dir: dir.path().to_owned(),
+            env_vars: vec![
+                ("PATH".into(), "/usr/bin:/bin:.:/tmp/bin:/linked/bin".into()),
+                ("DEMO_TOKEN".into(), "filtered".into()),
+                (
+                    "PROBE".into(),
+                    std::env::current_exe().unwrap().display().to_string(),
+                ),
+            ],
+            extra_rw_mounts: vec!["/linked".into()],
+            ..Default::default()
+        };
+        let script = r#"test -z "$DEMO_TOKEN" && "$PROBE" --list >/dev/null && echo "$PATH""#;
+        let out = MacSandboxExec.run_command(script, &[], &cfg).await.unwrap();
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        let child = MacSandboxExec
+            .wrap_spawn(&cfg, "/bin/sh", &["-c", script])
+            .unwrap()
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert_eq!(out.stdout.as_bytes(), child.stdout);
+        let path: Vec<_> = out.stdout.trim().split(':').collect();
+        assert_eq!(&path[..2], &["/usr/bin", "/bin"]);
+        for entry in [".", "/tmp/bin", "/linked/bin"] {
+            assert!(!path.contains(&entry));
+        }
+        for entry in [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/opt/rustup/bin",
+            "/usr/local/opt/rustup/bin",
+        ] {
+            if std::path::Path::new(entry).is_dir() {
+                assert!(path.contains(&entry), "missing {entry}");
+            }
+        }
+    }
+
+    #[test]
+    fn persistent_commands_start_in_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SandboxConfig {
+            workspace_dir: dir.path().to_owned(),
+            ..Default::default()
+        };
+        let command = MacSandboxExec.wrap_spawn(&cfg, "/bin/pwd", &[]).unwrap();
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(dir.path().canonicalize().unwrap().as_path())
+        );
+    }
 
     fn prepared() -> (tempfile::TempDir, WorkspaceSnapshot, SandboxConfig) {
         let temp = tempfile::tempdir().unwrap();
@@ -428,6 +639,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_program_resolves_names_without_using_the_host_cwd() {
+        let (_temp, snapshot, cfg) = prepared();
+        let lease = Arc::new(snapshot.lease().unwrap());
+        let child = MacSandboxExec
+            .spawn_leased(lease.clone(), &cfg, "cat", &["original"])
+            .unwrap();
+        let out = crate::process::ManagedChild::from(child)
+            .output(std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, "unchanged");
+        assert!(MacSandboxExec
+            .spawn_leased(lease, &cfg, "./cat", &[])
+            .is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires locally installed Node and Rust toolchains"]
+    async fn prepared_local_development_tools() {
+        let (_temp, snapshot, mut cfg) = prepared();
+        cfg.env_vars
+            .push(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()));
+        for (name, args, expected) in [
+            ("node", vec!["-e", "console.log(6*7)"], "42"),
+            ("rustc", vec!["-V"], "rustc "),
+            ("cargo", vec!["-V"], "cargo "),
+        ] {
+            let child = MacSandboxExec
+                .spawn_leased(Arc::new(snapshot.lease().unwrap()), &cfg, name, &args)
+                .unwrap();
+            let out = crate::process::ManagedChild::from(child)
+                .output(std::time::Duration::from_secs(10))
+                .await
+                .unwrap();
+            assert_eq!(out.status, 0, "{name}: {}", out.stderr);
+            assert!(out.stdout.starts_with(expected), "{name}: {}", out.stdout);
+        }
+    }
+
+    #[tokio::test]
     async fn prepared_launch_writes_the_private_view_and_releases_the_lease() {
         let (_temp, mut snapshot, cfg) = prepared();
         let source = cfg.workspace_dir.clone();
@@ -439,7 +691,10 @@ mod tests {
                 lease.clone(),
                 &cfg,
                 "/bin/sh",
-                &["-c", "printf leased > original && printf 1 && read -r release"],
+                &[
+                    "-c",
+                    "printf leased > original && printf 1 && read -r release",
+                ],
             )
             .unwrap();
         // Spawning does not guarantee the shell has run its first instruction.

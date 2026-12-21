@@ -464,7 +464,22 @@ fn is_mask_setup_race(o: &std::process::Output) -> bool {
         && String::from_utf8_lossy(&o.stderr).starts_with("bwrap: Can't mkdir parents for")
 }
 
-/// Format proxy denials into the human-facing list on `CommandOutput`.
+/// Apply the same limits to foreground and persistent commands. Refuse if the shell cannot set a requested limit.
+fn command_preamble(cfg: &SandboxConfig, net: &NetPlan) -> String {
+    let mut inner = String::new();
+    if cfg.max_memory_mb > 0 {
+        inner.push_str(&format!(
+            "ulimit -v {} || exit 125; ",
+            cfg.max_memory_mb.saturating_mul(1024)
+        ));
+    }
+    if cfg.max_processes > 0 {
+        inner.push_str(&format!("ulimit -u {} || exit 125; ", cfg.max_processes));
+    }
+    inner.push_str(&sandbox_preamble(net));
+    inner
+}
+
 #[async_trait::async_trait]
 impl SandboxBackend for LinuxBwrap {
     fn id(&self) -> &'static str {
@@ -474,6 +489,10 @@ impl SandboxBackend for LinuxBwrap {
     fn tier(&self) -> SandboxTier {
         SandboxTier::L2
     }
+    fn supports_command_limits(&self) -> bool {
+        true
+    }
+
     fn capabilities(&self) -> crate::SandboxCapabilities {
         crate::SandboxCapabilities {
             filesystem: true,
@@ -501,14 +520,7 @@ impl SandboxBackend for LinuxBwrap {
             _ => None,
         };
 
-        let mut inner = String::new();
-        if cfg.max_memory_mb > 0 {
-            inner.push_str(&format!("ulimit -v {}; ", cfg.max_memory_mb * 1024));
-        }
-        if cfg.max_processes > 0 {
-            inner.push_str(&format!("ulimit -u {}; ", cfg.max_processes));
-        }
-        inner.push_str(&sandbox_preamble(&net));
+        let mut inner = command_preamble(cfg, &net);
         inner.push_str(cmd);
 
         let timeout = std::time::Duration::from_secs(cfg.timeout_secs.min(600));
@@ -529,7 +541,7 @@ impl SandboxBackend for LinuxBwrap {
                 .kill_on_drop(true)
                 .spawn()
                 .context("spawn bwrap")?;
-            let status = tokio::time::timeout(timeout, child.wait_with_output()).await;
+            let status = tokio::time::timeout(timeout, crate::process::bounded_output(child)).await;
             if let Ok(Ok(o)) = &status {
                 if attempt < 3 && is_mask_setup_race(o) {
                     attempt += 1;
@@ -595,7 +607,7 @@ impl SandboxBackend for LinuxBwrap {
             .unwrap_or_else(|_| cfg.workspace_dir.clone());
         let net = net_plan(cfg, &run_dir);
         let mut argv = sandbox_argv(cfg, &run_dir, &ws, &net);
-        let preamble = sandbox_preamble(&net);
+        let preamble = command_preamble(cfg, &net);
         if preamble.is_empty() {
             argv.push(cmd.into());
             argv.extend(args.iter().map(|a| (*a).into()));

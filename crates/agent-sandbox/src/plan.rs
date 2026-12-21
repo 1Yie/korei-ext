@@ -5,7 +5,7 @@
 //! Linux bwrap, macOS seatbelt, or landlock backend each translate to their
 //! own mechanism. Policy never calls a Linux API directly.
 
-use crate::capability::{Capability, RiskLevel};
+use crate::capability::Capability;
 use std::path::PathBuf;
 
 /// Filesystem access the sandbox grants — the only writable roots.
@@ -204,13 +204,15 @@ impl SandboxPlan {
             // mode for a dev agent. `Minimal`/`Select` exist for future
             // strict callers that trust detection end-to-end.
             environment: EnvironmentPolicy::DevToolchain,
+            // Only audits that explicitly force a snapshot (`Critical` risk →
+            // `SnapshotMode::Required`) require snapshot isolation here.
+            // `RiskLevel::High` covers routine commands (`python3 -c`,
+            // `npm install`, `curl`, `git push`, etc.) that are gated by
+            // approval and sandbox confinement rather than requiring a live
+            // `SnapshotLease` in ordinary unleased sessions.
             snapshot: audit
                 .force_snapshot
-                .unwrap_or(if audit.risk >= RiskLevel::High {
-                    crate::traits::SnapshotMode::Cow
-                } else {
-                    crate::traits::SnapshotMode::Off
-                }),
+                .unwrap_or(crate::traits::SnapshotMode::Off),
         }
     }
 }
@@ -375,6 +377,7 @@ pub fn mandatory_deny_write(workspace: &std::path::Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability::RiskLevel;
 
     #[test]
     fn mandatory_deny_write_finds_git_internals_and_rc_files() {
@@ -427,6 +430,58 @@ mod tests {
                 assert!(h.iter().any(|d| d.contains("npmjs.org")), "{h:?}")
             }
             other => panic!("npm install should narrow to registries: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn high_risk_commands_default_to_snapshot_off() {
+        for cmd in [
+            "python3 -c 'print(1)'",
+            "npm install react",
+            "curl https://example.com",
+            "git push --force origin main",
+            "kill -9 12345",
+        ] {
+            let audit = crate::audit::audit_command(cmd);
+            assert_eq!(audit.risk, RiskLevel::High, "expected High risk for `{cmd}`");
+            assert_eq!(audit.force_snapshot, None, "`{cmd}` must not force snapshot");
+            let plan = SandboxPlan::from_audit(
+                &audit,
+                PathBuf::from("/tmp/ws"),
+                PathBuf::from("/tmp/run"),
+            );
+            assert_eq!(
+                plan.snapshot,
+                crate::traits::SnapshotMode::Off,
+                "unforced High-risk command `{cmd}` must default to SnapshotMode::Off"
+            );
+        }
+    }
+
+    #[test]
+    fn critical_risk_commands_force_required_snapshot() {
+        for cmd in ["rm -rf /", "rm -rf /etc/passwd"] {
+            let audit = crate::audit::audit_command(cmd);
+            assert_eq!(
+                audit.risk,
+                RiskLevel::Critical,
+                "expected Critical risk for `{cmd}`"
+            );
+            assert_eq!(
+                audit.force_snapshot,
+                Some(crate::traits::SnapshotMode::Required),
+                "`{cmd}` must force Required snapshot"
+            );
+            let plan = SandboxPlan::from_audit(
+                &audit,
+                PathBuf::from("/tmp/ws"),
+                PathBuf::from("/tmp/run"),
+            );
+            assert_eq!(
+                plan.snapshot,
+                crate::traits::SnapshotMode::Required,
+                "Critical command `{cmd}` must keep SnapshotMode::Required"
+            );
         }
     }
 }

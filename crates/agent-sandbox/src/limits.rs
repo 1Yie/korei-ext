@@ -18,9 +18,9 @@ pub struct SandboxLimits {
     /// `None` → the command's audit plan decides (default);
     /// `Some(true)` → force-allow network; `Some(false)` → force-deny.
     pub network: Option<bool>,
-    /// Per-command resident memory cap (MB) — overrides the plan's 2048.
+    /// Per-command resident memory cap (MB) — absent means no user limit.
     pub max_memory_mb: Option<u64>,
-    /// Fork-bomb guard (max spawned processes) — overrides the plan's 256.
+    /// Fork-bomb guard (max spawned processes) — absent means no user limit.
     pub max_processes: Option<u32>,
     /// Standing egress allowlist — merged into every run's
     /// `SandboxConfig.allowed_domains` on top of what the audit derived.

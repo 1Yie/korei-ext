@@ -151,6 +151,11 @@ pub trait SandboxBackend: Send + Sync {
         SandboxCapabilities::default()
     }
 
+    /// Can apply both user limits to short commands and persistent spawns.
+    fn supports_command_limits(&self) -> bool {
+        false
+    }
+
     /// Reject unsupported snapshot requests before any process can start.
     /// Both Cow and Required are requests, not best-effort hints.
     fn validate_config(&self, cfg: &SandboxConfig) -> anyhow::Result<()> {

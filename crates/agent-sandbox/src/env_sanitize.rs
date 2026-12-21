@@ -333,21 +333,31 @@ pub fn prune_path(
 /// sandbox even though their directories are mounted.
 fn rebuild_path(out: &mut Vec<(String, String)>) {
     use std::collections::BTreeSet;
+    // Command::envs applies the last value for duplicate names. Rebuild
+    // that same entry when a caller supplied an explicit PATH override.
     let inherited = out
         .iter()
-        .find(|(n, _)| n.eq_ignore_ascii_case("PATH"))
+        .rfind(|(n, _)| n.eq_ignore_ascii_case("PATH"))
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
     let mut parts: Vec<std::path::PathBuf> =
         std::env::split_paths(std::ffi::OsStr::new(&inherited)).collect();
-    if parts.is_empty() {
+    if !parts.iter().any(|p| p.is_absolute()) {
         parts = ["/usr/local/bin", "/usr/bin", "/bin"]
             .iter()
             .map(std::path::PathBuf::from)
             .collect();
     }
-    for dir in dev_bin_dirs() {
-        parts.push(dir);
+    parts.extend(dev_bin_dirs());
+    // Finder launches omit Homebrew and its keg-only rustup proxies.
+    #[cfg(target_os = "macos")]
+    for prefix in ["/opt/homebrew", "/usr/local"] {
+        for rel in ["bin", "sbin", "opt/rustup/bin", "opt/node/bin"] {
+            let dir = std::path::Path::new(prefix).join(rel);
+            if dir.is_dir() {
+                parts.push(dir);
+            }
+        }
     }
     // Dedup the whole list, keeping first occurrence, so inherited duplicates
     // and discovered dirs that were already present both collapse.
@@ -356,7 +366,10 @@ fn rebuild_path(out: &mut Vec<(String, String)>) {
     let merged = std::env::join_paths(parts)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| inherited.clone());
-    match out.iter_mut().find(|(n, _)| n.eq_ignore_ascii_case("PATH")) {
+    match out
+        .iter_mut()
+        .rfind(|(n, _)| n.eq_ignore_ascii_case("PATH"))
+    {
         Some(entry) => entry.1 = merged,
         None => out.push(("PATH".into(), merged)),
     }
@@ -530,11 +543,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn missing_path_keeps_system_tools_available() {
+        let mut env = Vec::new();
+        apply_environment_policy(
+            &mut env,
+            &crate::plan::EnvironmentPolicy::DevToolchain,
+            None,
+            &[],
+        );
+        let path = env.iter().find(|(name, _)| name == "PATH").unwrap();
+        assert!(path.1.split(':').any(|dir| dir == "/usr/bin"));
+        assert!(path.1.split(':').any(|dir| dir == "/bin"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn minimal_policy_skips_dev_bins() {
         // `Minimal` must not grow PATH or inject toolchain vars — the
         // environment decision lives in the plan, not the sanitizer.
-        std::env::set_var("PATH", "/usr/bin:/bin");
-        let mut out = sanitize_env(&[]);
+        let mut out = vec![("PATH".into(), "/usr/bin:/bin".into())];
         apply_environment_policy(
             &mut out,
             &crate::plan::EnvironmentPolicy::Minimal,
