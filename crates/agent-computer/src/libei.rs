@@ -64,7 +64,7 @@ struct Connection {
     scale: f32,
     /// One frame at a time: `start_emulating` … `stop_emulating` must not
     /// interleave between concurrent tool calls.
-    gate: tokio::sync::Mutex<u32>,
+    gate: std::sync::Mutex<u32>,
 }
 
 /// A device's protocol objects plus the `serial` the compositor last resumed
@@ -263,7 +263,7 @@ async fn negotiate_inner() -> Result<(Arc<Connection>, reis::tokio::EiConvertEve
             keyboard,
             region_logical,
             scale,
-            gate: tokio::sync::Mutex::new(0),
+            gate: std::sync::Mutex::new(0),
         }),
         events,
     ))
@@ -329,11 +329,12 @@ pub fn scroll_delta(dir: ScrollDir, steps: i32) -> (i32, i32) {
 /// Send one frame of input: `start_emulating` → the events → `frame` →
 /// `stop_emulating`, all tagged with the device's resume serial. Without the
 /// bracketing the compositor drops the events without an error.
-async fn emit<F>(conn: &Connection, dev: &Emitter, f: F) -> Result<()>
+fn emit<F>(conn: &Connection, dev: &Emitter, f: F) -> Result<()>
 where
     F: FnOnce(&Emitter),
 {
-    let mut seq = conn.gate.lock().await;
+    // No suspension inside a frame. Drop guards can send key-up synchronously.
+    let mut seq = conn.gate.lock().unwrap_or_else(|e| e.into_inner());
     *seq = seq.wrapping_add(1);
     let sequence = *seq;
     dev.device.start_emulating(dev.serial, sequence);
@@ -445,26 +446,23 @@ impl DesktopBackend for LibeiBackend {
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        let (conn, t) = self.logical(at).await?;
-        let code = button_code(button);
-        emit(&conn, &conn.pointer, |d| {
-            if let Some(a) = &d.absolute {
-                a.motion_absolute(t[0], t[1]);
-            }
-        })
-        .await?;
-        emit(&conn, &conn.pointer, |d| {
-            if let Some(b) = &d.button {
-                b.button(code, reis::ei::button::ButtonState::Press);
-            }
-        })
-        .await?;
-        emit(&conn, &conn.pointer, |d| {
-            if let Some(b) = &d.button {
-                b.button(code, reis::ei::button::ButtonState::Released);
-            }
-        })
-        .await
+        let (conn, target) = self.logical(at).await?;
+        let button = button_code(button);
+        let device = conn
+            .pointer
+            .button
+            .as_ref()
+            .ok_or_else(|| anyhow!("pointer has no buttons"))?;
+        motion(&conn, target)?;
+        let release = crate::keys::Release::new(|| {
+            emit(&conn, &conn.pointer, |_| {
+                device.button(button, ei::button::ButtonState::Released);
+            })
+        });
+        emit(&conn, &conn.pointer, |_| {
+            device.button(button, ei::button::ButtonState::Press)
+        })?;
+        release.finish()
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
@@ -473,91 +471,50 @@ impl DesktopBackend for LibeiBackend {
     }
 
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
-        let (conn, t) = self.logical(at).await?;
-        emit(&conn, &conn.pointer, |d| {
-            if let Some(a) = &d.absolute {
-                a.motion_absolute(t[0], t[1]);
-            }
-        })
-        .await
+        let (conn, target) = self.logical(at).await?;
+        motion(&conn, target)
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        self.move_to(from).await?;
-        let (conn, t) = self.logical(from).await?;
-        emit(&conn, &conn.pointer, |d| {
-            if let Some(b) = &d.button {
-                b.button(BTN_LEFT, reis::ei::button::ButtonState::Press);
-            }
-        })
-        .await?;
-        let (conn, t2) = self.logical(to).await?;
-        emit(&conn, &conn.pointer, |d| {
-            if let Some(a) = &d.absolute {
-                a.motion_absolute(t2[0], t2[1]);
-            }
-        })
-        .await?;
-        let _ = t;
-        emit(&conn, &conn.pointer, |d| {
-            if let Some(b) = &d.button {
-                b.button(BTN_LEFT, reis::ei::button::ButtonState::Released);
-            }
-        })
-        .await
+        let (conn, start) = self.logical(from).await?;
+        let (_, end) = self.logical(to).await?;
+        let device = conn
+            .pointer
+            .button
+            .as_ref()
+            .ok_or_else(|| anyhow!("pointer has no buttons"))?;
+        motion(&conn, start)?;
+        let release = crate::keys::Release::new(|| {
+            emit(&conn, &conn.pointer, |_| {
+                device.button(BTN_LEFT, ei::button::ButtonState::Released);
+            })
+        });
+        emit(&conn, &conn.pointer, |_| {
+            device.button(BTN_LEFT, ei::button::ButtonState::Press)
+        })?;
+        motion(&conn, end)?;
+        release.finish()
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
-        // Keys are evdev positions, so only the US layout is mapped here.
-        // Anything else is refused: typing the wrong character is worse than
-        // typing nothing.
+        // Validate the entire string before sending its first character.
+        let keys: Vec<_> = text
+            .chars()
+            .map(|ch| {
+                us_keycode(ch)
+                    .ok_or_else(|| anyhow!("only US-layout ASCII is supported over libei"))
+            })
+            .collect::<Result<_>>()?;
         let conn = connection().await?;
-        let kb = conn
-            .keyboard
-            .as_ref()
-            .ok_or_else(|| anyhow!("the compositor granted no keyboard"))?;
-        for ch in text.chars() {
-            let (code, shift) = us_keycode(ch).ok_or_else(|| {
-                anyhow!("cannot type {ch:?} — only US-layout ASCII is supported over libei")
-            })?;
-            if shift {
-                emit(&conn, kb, |d| {
-                    if let Some(k) = &d.keyboard {
-                        k.key(KEY_LEFTSHIFT, reis::ei::keyboard::KeyState::Press);
-                    }
-                })
-                .await?;
-            }
-            emit(&conn, kb, |d| {
-                if let Some(k) = &d.keyboard {
-                    k.key(code, reis::ei::keyboard::KeyState::Press);
-                }
-            })
-            .await?;
-            emit(&conn, kb, |d| {
-                if let Some(k) = &d.keyboard {
-                    k.key(code, reis::ei::keyboard::KeyState::Released);
-                }
-            })
-            .await?;
-            if shift {
-                emit(&conn, kb, |d| {
-                    if let Some(k) = &d.keyboard {
-                        k.key(KEY_LEFTSHIFT, reis::ei::keyboard::KeyState::Released);
-                    }
-                })
-                .await?;
-            }
+        for (code, shift) in keys {
+            let parts = [KEY_LEFTSHIFT, code];
+            chord(&conn, if shift { &parts } else { &parts[1..] }, None).await?;
+            tokio::task::yield_now().await;
         }
         Ok(())
     }
 
     async fn key(&self, combo: &str, hold_ms: Option<u64>) -> Result<()> {
-        let conn = connection().await?;
-        let kb = conn
-            .keyboard
-            .as_ref()
-            .ok_or_else(|| anyhow!("the compositor granted no keyboard"))?;
         let parts: Vec<u32> = combo
             .split('+')
             .map(str::trim)
@@ -567,50 +524,22 @@ impl DesktopBackend for LibeiBackend {
         if parts.is_empty() {
             bail!("empty key combo");
         }
-        let hold = Duration::from_millis(hold_ms.unwrap_or(0).min(30_000));
-        // Keys are released in reverse even if a press fails — a stuck Ctrl or
-        // Shift on the user's desktop is worse than a short tool error.
-        let mut pressed: Vec<u32> = Vec::new();
-        let mut result: Result<()> = Ok(());
-        for &code in &parts {
-            let r = emit(&conn, kb, |d| {
-                if let Some(k) = &d.keyboard {
-                    k.key(code, reis::ei::keyboard::KeyState::Press);
-                }
-            })
-            .await;
-            pressed.push(code);
-            if r.is_err() {
-                result = r;
-                break;
-            }
-        }
-        if result.is_ok() && hold_ms.is_some() {
-            tokio::time::sleep(hold).await;
-        }
-        for &code in pressed.iter().rev() {
-            let _ = emit(&conn, kb, |d| {
-                if let Some(k) = &d.keyboard {
-                    k.key(code, reis::ei::keyboard::KeyState::Released);
-                }
-            })
-            .await;
-        }
-        result
+        let conn = connection().await?;
+        chord(&conn, &parts, hold_ms).await
     }
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
+        let conn = connection().await?;
+        let wheel = conn
+            .pointer
+            .scroll
+            .as_ref()
+            .ok_or_else(|| anyhow!("pointer has no scroll interface"))?;
         if let Some(at) = at {
             self.move_to(at).await?;
         }
-        let conn = connection().await?;
         let (dx, dy) = scroll_delta(dir, amount.clamp(1, 500));
-        emit(&conn, &conn.pointer, |d| {
-            if let Some(s) = &d.scroll {
-                s.scroll_discrete(dx, dy);
-            }
-        })
-        .await
+        emit(&conn, &conn.pointer, |_| wheel.scroll_discrete(dx, dy))
     }
 
     async fn cursor_position(&self) -> Result<[i32; 2]> {
@@ -626,6 +555,46 @@ impl DesktopBackend for LibeiBackend {
     async fn prepare(&self) -> Result<()> {
         connection().await.map(|_| ())
     }
+}
+
+fn motion(conn: &Connection, point: [f32; 2]) -> Result<()> {
+    let device = conn
+        .pointer
+        .absolute
+        .as_ref()
+        .ok_or_else(|| anyhow!("no absolute pointer"))?;
+    emit(conn, &conn.pointer, |_| {
+        device.motion_absolute(point[0], point[1])
+    })
+}
+
+async fn chord(conn: &Connection, parts: &[u32], hold_ms: Option<u64>) -> Result<()> {
+    let kb = conn
+        .keyboard
+        .as_ref()
+        .ok_or_else(|| anyhow!("the compositor granted no keyboard"))?;
+    let device = kb
+        .keyboard
+        .as_ref()
+        .ok_or_else(|| anyhow!("no keyboard interface"))?;
+    let mut releases = Vec::with_capacity(parts.len());
+    for &code in parts {
+        releases.push(crate::keys::Release::new(move || {
+            emit(conn, kb, |_| {
+                device.key(code, ei::keyboard::KeyState::Released);
+            })
+        }));
+        emit(conn, kb, |_| {
+            device.key(code, ei::keyboard::KeyState::Press)
+        })?;
+    }
+    if let Some(ms) = hold_ms {
+        tokio::time::sleep(Duration::from_millis(ms).min(crate::keys::MAX_HOLD)).await;
+    }
+    while let Some(release) = releases.pop() {
+        release.finish()?;
+    }
+    Ok(())
 }
 
 /// evdev code for left Shift.

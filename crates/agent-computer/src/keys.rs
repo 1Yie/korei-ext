@@ -49,14 +49,56 @@ pub(crate) async fn hold_chord<'a>(
         guard.pressed.push(p);
         down(p)?;
     }
-    tokio::time::sleep(hold.min(MAX_HOLD)).await;
+    if !hold.is_zero() {
+        tokio::time::sleep(hold.min(MAX_HOLD)).await;
+    }
     Ok(())
+}
+
+/// Release a button or chord on errors and on cancellation at an await point.
+pub(crate) struct Release<F: FnOnce() -> Result<()>>(Option<F>);
+
+impl<F: FnOnce() -> Result<()>> Release<F> {
+    pub fn new(release: F) -> Self {
+        Self(Some(release))
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.0.take().unwrap()()
+    }
+}
+
+impl<F: FnOnce() -> Result<()>> Drop for Release<F> {
+    fn drop(&mut self) {
+        if let Some(release) = self.0.take() {
+            let _ = release();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[tokio::test]
+    async fn drag_release_runs_once_on_success_and_cancel() {
+        let count = std::cell::Cell::new(0);
+        let release = || {
+            count.set(count.get() + 1);
+            Ok(())
+        };
+        Release::new(release).finish().unwrap();
+        assert_eq!(count.get(), 1);
+        let drag = async {
+            let _up = Release::new(release);
+            std::future::pending::<()>().await;
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(5), drag)
+            .await
+            .is_err());
+        assert_eq!(count.get(), 2);
+    }
 
     #[tokio::test]
     async fn releases_in_reverse_after_the_hold() {

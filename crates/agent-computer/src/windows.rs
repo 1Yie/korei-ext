@@ -100,6 +100,7 @@ impl DesktopBackend for WindowsBackend {
         let [x2, y2] = self.map(to);
         move_abs(x1, y1)?;
         mouse_button(true, MouseButton::Left)?;
+        let release = crate::keys::Release::new(|| mouse_button(false, MouseButton::Left));
         // A real drag needs intermediate moves so apps that poll see a path,
         // not a teleport — a couple of steps keeps cheap hover handlers happy.
         for i in 1..=8 {
@@ -108,7 +109,7 @@ impl DesktopBackend for WindowsBackend {
             move_abs(x, y)?;
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
-        mouse_button(false, MouseButton::Left)
+        release.finish()
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -129,28 +130,15 @@ impl DesktopBackend for WindowsBackend {
         if parts.is_empty() {
             bail!("empty key combo");
         }
-        match hold_ms {
-            Some(ms) => {
-                crate::keys::hold_chord(
-                    &parts,
-                    Duration::from_millis(ms),
-                    |k| key_vk(k, true),
-                    |k| {
-                        let _ = key_vk(k, false);
-                    },
-                )
-                .await
-            }
-            None => {
-                for p in &parts {
-                    key_vk(p, true)?;
-                }
-                for p in parts.iter().rev() {
-                    key_vk(p, false)?;
-                }
-                Ok(())
-            }
-        }
+        crate::keys::hold_chord(
+            &parts,
+            Duration::from_millis(hold_ms.unwrap_or_default()),
+            |k| key_vk(k, true),
+            |k| {
+                let _ = key_vk(k, false);
+            },
+        )
+        .await
     }
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
@@ -161,9 +149,10 @@ impl DesktopBackend for WindowsBackend {
         let delta = match dir {
             ScrollDir::Up => steps,
             ScrollDir::Down => -steps,
-            _ => bail!("horizontal scroll not supported on Windows SendInput"),
+            ScrollDir::Left => -steps,
+            ScrollDir::Right => steps,
         };
-        wheel(delta)
+        wheel(delta, matches!(dir, ScrollDir::Left | ScrollDir::Right))
     }
 
     async fn cursor_position(&self) -> Result<[i32; 2]> {
@@ -239,9 +228,10 @@ fn grab_primary(w: i32, h: i32) -> Result<Vec<u8>> {
         let mem_dc = CreateCompatibleDC(Some(screen_dc));
         let bmp = CreateCompatibleBitmap(screen_dc, w, h);
         // HBITMAP → HGDIOBJ for SelectObject/DeleteObject.
-        SelectObject(mem_dc, bmp.into());
-        BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY)
-            .map_err(|e| anyhow!("BitBlt: {e}"))?;
+        let previous = SelectObject(mem_dc, bmp.into());
+        let copied = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY);
+        // GetDIBits and DeleteObject both require a deselected bitmap.
+        SelectObject(mem_dc, previous);
 
         // Read the DIB back out as BGRA.
         let mut buf = vec![0u8; (w * h * 4) as usize];
@@ -257,7 +247,7 @@ fn grab_primary(w: i32, h: i32) -> Result<Vec<u8>> {
             },
             ..Default::default()
         };
-        GetDIBits(
+        let rows = GetDIBits(
             mem_dc,
             bmp,
             0,
@@ -271,9 +261,14 @@ fn grab_primary(w: i32, h: i32) -> Result<Vec<u8>> {
         let _ = DeleteDC(mem_dc);
         let _ = DeleteDC(screen_dc);
 
-        // BGRA → RGBA.
+        copied.map_err(|e| anyhow!("BitBlt: {e}"))?;
+        if rows != h || previous.is_invalid() {
+            bail!("GetDIBits returned {rows} of {h} rows");
+        }
+        // BI_RGB reserves the fourth byte. PNG needs opaque alpha.
         for px in buf.chunks_exact_mut(4) {
             px.swap(0, 2);
+            px[3] = 255;
         }
         Ok(buf)
     }
@@ -284,9 +279,9 @@ fn grab_primary(w: i32, h: i32) -> Result<Vec<u8>> {
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 
 /// Absolute pixel move (the whole virtual desktop, so multi-monitor works).
@@ -357,11 +352,15 @@ fn send_click(b: MouseButton, _double: bool) -> Result<()> {
     mouse_button(false, b)
 }
 
-fn wheel(delta_notches: i32) -> Result<()> {
+fn wheel(delta_notches: i32, horizontal: bool) -> Result<()> {
     send(&[mouse_input(
         0,
         0,
-        MOUSEEVENTF_WHEEL,
+        if horizontal {
+            MOUSEEVENTF_HWHEEL
+        } else {
+            MOUSEEVENTF_WHEEL
+        },
         (delta_notches * WHEEL_DELTA as i32) as u32,
     )])
 }

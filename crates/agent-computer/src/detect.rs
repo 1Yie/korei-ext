@@ -47,9 +47,7 @@ pub fn detect_backend() -> Arc<dyn DesktopBackend> {
     #[cfg(target_os = "macos")]
     fn pick() -> Result<Arc<dyn DesktopBackend>, String> {
         // macOS gates on Screen Recording (capture) + Accessibility (CGEvent).
-        // The probe preflights screen-recording so a denied app refuses at
-        // detect time with the exact Settings pane to fix, instead of failing
-        // on the first click.
+        // Permission checks are lazy so a chat alone never requests access.
         crate::macos::MacBackend::probe()
             .map(|b| Arc::new(b) as Arc<dyn DesktopBackend>)
             .map_err(|e| e.to_string())

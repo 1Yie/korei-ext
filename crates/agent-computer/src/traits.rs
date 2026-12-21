@@ -284,6 +284,11 @@ pub trait DesktopBackend: Send + Sync {
     /// (its sandbox would hide `$DISPLAY`/`/tmp/.X11-unix` by construction).
     async fn launch_app(&self, command: &str) -> Result<()>;
 
+    /// Check availability without requesting permission for synthetic input.
+    fn check_available(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Acquire whatever the backend needs before the user is asked to approve
     /// a `computer` call — on Wayland, the compositor's input grant. Lets the
     /// system permission prompt come first, so an approval the user has
@@ -291,7 +296,7 @@ pub trait DesktopBackend: Send + Sync {
     /// Errors here mean the action cannot run at all, so the approval card is
     /// never shown. Default: nothing to acquire.
     async fn prepare(&self) -> Result<()> {
-        Ok(())
+        self.check_available()
     }
 }
 

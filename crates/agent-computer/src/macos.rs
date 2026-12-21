@@ -9,10 +9,8 @@
 //! **Permissions are the gate.** macOS requires *Screen Recording* for the
 //! capture to see the desktop and *Accessibility* for `CGEventPost` to reach
 //! other apps. Both are granted in System Settings → Privacy & Security.
-//! The probe checks the screen-recording one via `CGPreflightScreenCaptureAccess`;
-//! the accessibility prompt fires lazily on the first `CGEventPost` (there's
-//! no clean preflight without prompting the user, which we don't want at
-//! detect time). Without them the calls fail loudly rather than pretend.
+//! Screen recording access is checked at capture time.
+//! Input permission is checked before the in-app approval and before posting.
 //!
 //! Coordinate space is screenshot-space like every backend — see
 //! [`traits::Capture`].
@@ -38,13 +36,8 @@ pub struct MacBackend {
 }
 
 impl MacBackend {
-    /// Screen-recording permission is preflightable via ScreenCaptureKit
-    /// (`CGPreflightScreenCaptureAccess`). Accessibility (for CGEventPost) is
-    /// not preflightable without prompting, so it's checked at first use.
     pub fn probe() -> Result<Self> {
-        if let Err(e) = screen_capture_access() {
-            bail!("{e} — grant Screen Recording in System Settings → Privacy & Security, then restart the app");
-        }
+        // Merely opening a chat must not request screen recording.
         Ok(Self {
             last: Mutex::new(None),
         })
@@ -68,17 +61,23 @@ impl DesktopBackend for MacBackend {
         "macos"
     }
 
+    async fn prepare(&self) -> Result<()> {
+        input_access()
+    }
+
     async fn screenshot(&self, dest: &Path) -> Result<ScreenshotMeta> {
+        screen_capture_access()?;
+        let display = main_display_points()?;
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
                 .with_context(|| format!("create {}", parent.display()))?;
         }
         let raw = tmp_sibling(dest);
-        // `-x` silent, `-t png` format, `-o` writes to the path.
+        // Capture only the display whose logical bounds are used by Quartz.
         run(
-            "screencapture",
-            &["-x", "-t", "png", &raw.to_string_lossy()],
+            "/usr/sbin/screencapture",
+            &["-x", "-m", "-t", "png", &raw.to_string_lossy()],
             CAPTURE_TIMEOUT,
         )
         .await
@@ -88,9 +87,10 @@ impl DesktopBackend for MacBackend {
         // The closure owns its copy of `raw`; the local one stays for cleanup.
         let dest_buf = dest.to_path_buf();
         let raw_for_task = raw.clone();
-        let meta = tokio::task::spawn_blocking(move || downscale_png(&raw_for_task, &dest_buf))
-            .await
-            .context("screenshot task panicked")??;
+        let meta =
+            tokio::task::spawn_blocking(move || downscale_png(&raw_for_task, &dest_buf, display))
+                .await
+                .context("screenshot task panicked")??;
         let _ = std::fs::remove_file(&raw);
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta.capture());
         Ok(meta)
@@ -116,13 +116,17 @@ impl DesktopBackend for MacBackend {
         let [x2, y2] = self.map(to);
         cg_move(x1, y1)?;
         cg_down(x1, y1, MouseButton::Left)?;
+        let release = crate::keys::Release::new(|| {
+            let [x, y] = cg_cursor().unwrap_or([x1, y1]);
+            cg_up(x, y, MouseButton::Left)
+        });
         for i in 1..=8 {
             let x = x1 + (x2 - x1) * i / 8;
             let y = y1 + (y2 - y1) * i / 8;
             cg_drag(x, y)?;
             tokio::time::sleep(Duration::from_millis(8)).await;
         }
-        cg_up(x2, y2, MouseButton::Left)
+        release.finish()
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -148,28 +152,15 @@ impl DesktopBackend for MacBackend {
         if parts.is_empty() {
             bail!("empty key combo");
         }
-        match hold_ms {
-            Some(ms) => {
-                crate::keys::hold_chord(
-                    &parts,
-                    Duration::from_millis(ms),
-                    |k| cg_key(k, true),
-                    |k| {
-                        let _ = cg_key(k, false);
-                    },
-                )
-                .await
-            }
-            None => {
-                for p in &parts {
-                    cg_key(p, true)?;
-                }
-                for p in parts.iter().rev() {
-                    cg_key(p, false)?;
-                }
-                Ok(())
-            }
-        }
+        crate::keys::hold_chord(
+            &parts,
+            Duration::from_millis(hold_ms.unwrap_or_default()),
+            |k| cg_key(k, true),
+            |k| {
+                let _ = cg_key(k, false);
+            },
+        )
+        .await
     }
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
@@ -211,17 +202,32 @@ impl DesktopBackend for MacBackend {
 
 /* ============================ capture ============================ */
 
-/// `CGPreflightScreenCaptureAccess` — true when the app already holds Screen
-/// Recording permission. `None` on a link/build failure is treated as "ok"
-/// so a marginal OS still probes (the actual screencapture call will fail
-/// loudly anyway).
-fn screen_capture_access() -> Result<()> {
-    let ok = unsafe { CGPreflightScreenCaptureAccess() };
-    if ok {
-        Ok(())
-    } else {
-        Err(anyhow!("Screen Recording permission not granted"))
+fn input_access() -> Result<()> {
+    if !unsafe { CGPreflightPostEventAccess() } {
+        bail!("Enable Accessibility for this app in System Settings → Privacy & Security");
     }
+    Ok(())
+}
+
+fn screen_capture_access() -> Result<()> {
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        bail!("Enable Screen Recording for this app in System Settings → Privacy & Security, then restart the app");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn main_display_points() -> Result<[u32; 2]> {
+    let size = core_graphics::display::CGDisplay::main().bounds().size;
+    if size.width < 1.0 || size.height < 1.0 {
+        bail!("main display unavailable");
+    }
+    Ok([size.width.round() as u32, size.height.round() as u32])
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main_display_points() -> Result<[u32; 2]> {
+    bail!("macOS display unavailable")
 }
 
 /// Capture lands next to `dest` under a temp name, then is downscaled +
@@ -234,7 +240,7 @@ fn tmp_sibling(dest: &Path) -> PathBuf {
     dest.with_file_name(format!(".{stem}.tmp.png"))
 }
 
-fn downscale_png(raw: &Path, dest: &Path) -> Result<ScreenshotMeta> {
+fn downscale_png(raw: &Path, dest: &Path, display: [u32; 2]) -> Result<ScreenshotMeta> {
     let img = image::open(raw).with_context(|| format!("decode capture {}", raw.display()))?;
     let (dw, dh) = img.dimensions();
     let (tw, th) = fit_dimensions(dw, dh, MAX_EDGE);
@@ -247,7 +253,7 @@ fn downscale_png(raw: &Path, dest: &Path) -> Result<ScreenshotMeta> {
         .with_context(|| format!("write screenshot {}", dest.display()))?;
     Ok(ScreenshotMeta {
         path: dest.to_path_buf(),
-        display: [dw, dh],
+        display,
         image: [tw, th],
     })
 }
@@ -295,6 +301,7 @@ fn event_source() -> Result<CGEventSource> {
 }
 
 fn post(ev: CGEvent) -> Result<()> {
+    input_access()?;
     ev.post(CGEventTapLocation::HID);
     Ok(())
 }
@@ -380,14 +387,23 @@ fn cg_scroll(dir: ScrollDir, delta: i32) -> Result<()> {
         ScrollDir::Up | ScrollDir::Down => (delta, 0),
         ScrollDir::Left | ScrollDir::Right => (0, delta),
     };
-    let ev = CGEvent::new_scroll_event(event_source()?, ScrollEventUnit::LINE, 1, w1, w2, 0)
-        .map_err(|_| anyhow!("CGEvent scroll"))?;
+    let ev = CGEvent::new_scroll_event(
+        event_source()?,
+        ScrollEventUnit::LINE,
+        if w2 == 0 { 1 } else { 2 },
+        w1,
+        w2,
+        0,
+    )
+    .map_err(|_| anyhow!("CGEvent scroll"))?;
     post(ev)
 }
 
 fn cg_cursor() -> Result<[i32; 2]> {
     // CGEventGetLocation returns the pointer's global coords.
-    let p = unsafe { CGEventGetLocation(std::ptr::null()) };
+    let p = CGEvent::new(event_source()?)
+        .map_err(|_| anyhow!("cannot read cursor"))?
+        .location();
     Ok([p.x as i32, p.y as i32])
 }
 
@@ -427,7 +443,7 @@ fn keycode_from_name(n: &str) -> Option<u16> {
         "f12" => 0x6F,
         _ => {
             // Letters/digits — macOS keycodes follow the ANSI layout.
-            return ansi_keycode(n);
+            return ansi_keycode(&n.to_ascii_lowercase());
         }
     };
     Some(code)
@@ -489,9 +505,22 @@ fn ansi_keycode(n: &str) -> Option<u16> {
     Some(c)
 }
 
-/* FFI for CGPreflightScreenCaptureAccess / CGEventGetLocation — the
-core-graphics crate doesn't re-export these yet. */
 extern "C" {
     fn CGPreflightScreenCaptureAccess() -> bool;
-    fn CGEventGetLocation(event: *const core_graphics::sys::CGEvent) -> CGPoint;
+    fn CGPreflightPostEventAccess() -> bool;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retina_png_maps_back_to_quartz_points() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().join("raw.png");
+        image::RgbImage::new(800, 600).save(&raw).unwrap();
+        let shot = downscale_png(&raw, &dir.path().join("out.png"), [400, 300]).unwrap();
+        assert_eq!(shot.capture().map_to_display([400, 300]), [200, 150]);
+        assert_eq!(shot.capture().map_to_image([200, 150]), [400, 300]);
+    }
 }

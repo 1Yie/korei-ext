@@ -145,21 +145,11 @@ impl DesktopBackend for X11Backend {
             x2.to_string(),
             y2.to_string(),
         );
-        self.x(&[
-            "mousemove",
-            "--sync",
-            &x1s,
-            &y1s,
-            "mousedown",
-            "1",
-            "mousemove",
-            "--sync",
-            &x2s,
-            &y2s,
-            "mouseup",
-            "1",
-        ])
-        .await?;
+        self.x(&["mousemove", "--sync", &x1s, &y1s]).await?;
+        let release = crate::keys::Release::new(|| run_blocking("xdotool", &["mouseup", "1"]));
+        run_blocking("xdotool", &["mousedown", "1"])?;
+        self.x(&["mousemove", "--sync", &x2s, &y2s]).await?;
+        release.finish()?;
         Ok(())
     }
 
@@ -473,7 +463,7 @@ async fn run(cmd: &str, args: &[&str], timeout: Duration) -> Result<String> {
     #[cfg(unix)]
     c.process_group(0);
 
-    tracing::debug!(cmd, ?args, "desktop backend command");
+    tracing::debug!(cmd, "desktop backend command");
     let child = c.spawn().with_context(|| format!("spawn `{cmd}`"))?;
     let pid = child.id();
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {

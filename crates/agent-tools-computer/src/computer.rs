@@ -66,7 +66,7 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
               `wait` (`duration_ms`), `cursor_position`, `launch` (`text` — the \
               program name + args, e.g. `kwrite` or `code ~/project`; runs \
               detached on the real display, never through the `bash` sandbox). \
-              Each call is a real action on the user's screen and asks for \
+              Each call is a real action on the user's screen and may require \
               confirmation. Screenshot again afterwards to verify what \
               happened — this tool reports only that the input was delivered. \
               Never batch `screenshot` together with `computer` in one call: \
@@ -91,17 +91,21 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
 /// cannot run.
 fn review<C: DesktopCtx>(args: &Args, ctx: &Arc<C>) -> agent_tool::Review {
     let ctx = ctx.clone();
+    let action = action_of(args);
+    let needs_input = !matches!(action.as_str(), "wait" | "cursor_position" | "launch");
     agent_tool::Review {
         risk: agent_tool::CallRisk::Normal,
         summary: Some(describe(args)),
-        action: Some(action_of(args)),
+        action: Some(action),
         prepare: Some(
             async move {
                 let desktop = ctx.desktop().map_err(|e| e.to_string())?;
-                desktop
-                    .prepare()
-                    .await
-                    .map_err(|e| format!("computer control unavailable: {e:#}"))
+                if needs_input {
+                    desktop.prepare().await
+                } else {
+                    desktop.check_available()
+                }
+                .map_err(|e| format!("computer control unavailable: {e:#}"))
             }
             .boxed(),
         ),
@@ -225,7 +229,7 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
             // The backend gate still applies: a host with no desktop has no
             // screen to wait for, and pretending otherwise would let the model
             // report progress that never had a subject.
-            desktop.cursor_position().await.map_err(fail)?;
+            desktop.check_available().map_err(fail)?;
             // Sliced so a user "stop" (the shared cancel flag) ends the wait
             // within ~100 ms instead of after up to MAX_WAIT_MS.
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
@@ -538,7 +542,7 @@ mod tests {
                 Ok(())
             }
             async fn cursor_position(&self) -> anyhow::Result<[i32; 2]> {
-                Ok([0, 0])
+                anyhow::bail!("send-only backend")
             }
             async fn launch_app(&self, _c: &str) -> anyhow::Result<()> {
                 Ok(())

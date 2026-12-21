@@ -33,6 +33,10 @@ impl DesktopBackend for NoneBackend {
         "none"
     }
 
+    fn check_available(&self) -> Result<()> {
+        Err(self.unavailable())
+    }
+
     async fn screenshot(&self, _dest: &Path) -> Result<ScreenshotMeta> {
         Err(self.unavailable())
     }

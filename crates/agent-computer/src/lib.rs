@@ -1,6 +1,6 @@
 //! agent-computer — desktop control for computer-use tools.
 //!
-//! `detect_backend()` picks the best implemented backend (X11 today) and
+//! `detect_backend()` picks the native backend for the current platform and
 //! otherwise returns a loud `none` that reports exactly why it cannot act.
 //!
 //! **This crate is deliberately not part of `agent-sandbox`.** The sandbox's

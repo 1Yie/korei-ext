@@ -80,6 +80,13 @@ pub mod event {
     }
 
     impl CGEvent {
+        pub fn new(_source: CGEventSource) -> Result<CGEvent, ()> {
+            Err(())
+        }
+        pub fn location(&self) -> CGPoint {
+            CGPoint::default()
+        }
+
         pub fn new_mouse_event(
             _source: CGEventSource,
             _mouse_type: CGEventType,
@@ -138,10 +145,4 @@ pub mod event_source {
             Err(())
         }
     }
-}
-
-pub mod sys {
-    /// Opaque raw-event type used only behind a pointer in the
-    /// `CGEventGetLocation` extern declaration.
-    pub enum CGEvent {}
 }
