@@ -82,7 +82,7 @@ async fn exec<C: WorkspaceCtx + SandboxCtx>(
     // The boundary the file tools hold, held the same way here: a write
     // outside every granted root is refused when nothing confines the process —
     // otherwise `bash` is the way around each grant the host hands out.
-    crate::sandbox_cfg::refuse_unconfined_write(&*ctx, &parsed.command)?;
+    crate::sandbox_cfg::check_shell_scope(&*ctx, &parsed.command)?;
 
     // Audit before spawn; its verdict becomes the result's risk tier.
     let (verdict, cfg) = prepare(&*ctx, &parsed.command, timeout)?;

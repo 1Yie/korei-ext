@@ -724,7 +724,7 @@ where
 
     // A background job is a shell command with a longer life: the same
     // boundary applies before it is spawned.
-    crate::sandbox_cfg::refuse_unconfined_write(&**ctx, command)?;
+    crate::sandbox_cfg::check_shell_scope(&**ctx, command)?;
 
     // The monitor owns this job's wall-clock deadline across tool calls.
     let (verdict, cfg) =
@@ -1149,7 +1149,10 @@ fn review<C: WorkspaceCtx + SandboxCtx>(args: &Args, ctx: &Arc<C>) -> Review {
     let risk = match action {
         "list" | "status" | "logs" | "wait" => CallRisk::Readonly,
         "run" => match args.get("command").and_then(|v| v.as_str()) {
-            Some(command) => crate::risk::classify_in(command, &**ctx),
+            Some(command) => match crate::risk::classify_in(command, &**ctx) {
+                CallRisk::Readonly | CallRisk::Normal => CallRisk::RequiresApproval,
+                risk => risk,
+            },
             // No command: the call is invalid, and an invalid call must not
             // ride in as a harmless one.
             None => CallRisk::RequiresApproval,
@@ -1166,7 +1169,7 @@ fn review<C: WorkspaceCtx + SandboxCtx>(args: &Args, ctx: &Arc<C>) -> Review {
         .then(|| args.get("command").and_then(|v| v.as_str()))
         .flatten()
         .and_then(|command| {
-            crate::sandbox_cfg::refuse_unconfined_write(&**ctx, command)
+            crate::sandbox_cfg::check_shell_scope(&**ctx, command)
                 .err()
                 .map(|e| e.to_string())
         });
@@ -2146,7 +2149,10 @@ mod tests {
             CallRisk::RequiresApproval
         );
         let run = serde_json::json!({ "command": "cargo test" });
-        assert_eq!(review::<crate::TestCtx>(&run, &ctx).risk, CallRisk::Normal);
+        assert_eq!(
+            review::<crate::TestCtx>(&run, &ctx).risk,
+            CallRisk::RequiresApproval
+        );
         // No command at all is a broken call, not a harmless one.
         let empty = serde_json::json!({ "action": "run" });
         assert_eq!(

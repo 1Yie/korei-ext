@@ -14,33 +14,22 @@ pub fn review<C: WorkspaceCtx + SandboxCtx>(args: &Args, ctx: &Arc<C>) -> Review
     let risk = contextual_risk(command, &**ctx, &analysis);
     let persistent = args.get("persistent").and_then(|v| v.as_bool()) == Some(true);
     Review {
-        risk: if persistent && risk == CallRisk::Readonly {
-            CallRisk::Normal
+        risk: if persistent && risk != CallRisk::Critical {
+            CallRisk::RequiresApproval
         } else {
             risk
         },
         action: analysis.action,
         // A command the run would refuse anyway must not raise a card first:
         // clicking 允许 on it changes nothing, and the refusal is the answer.
-        deny: crate::sandbox_cfg::refuse_unconfined_write(&**ctx, command)
+        deny: crate::sandbox_cfg::check_shell_scope(&**ctx, command)
             .err()
             .map(|e| e.to_string()),
         ..Default::default()
     }
 }
 
-/// [`classify`], plus the two facts only the context knows: whether anything
-/// contains the command, and which places it names.
-///
-/// With the sandbox off nothing stops a write outside the workspace, so a
-/// command that reaches outside it and every read-write linked workspace asks
-/// first — the same boundary the file tools hold. Two signals, because the
-/// audit understands verbs and a shell does not have to use the ones it knows:
-/// a *write the extractor recognized* (`rm`, `>`, `cp`), or *any path the line
-/// names* at all. The second is what catches `sed -i`, `tee`, `patch`,
-/// `git checkout` in another tree, or a program the audit never heard of —
-/// the case where "we could not prove the target is in scope" and "it writes
-/// elsewhere" are the same answer.
+/// Scope denial is independent of the approval verdict (see review).
 pub fn classify_in<C: WorkspaceCtx + SandboxCtx>(command: &str, ctx: &C) -> CallRisk {
     contextual_risk(command, ctx, &analyze(command))
 }
@@ -48,8 +37,14 @@ pub fn classify_in<C: WorkspaceCtx + SandboxCtx>(command: &str, ctx: &C) -> Call
 /// Native process calls already have typed arguments and a private workspace.
 pub fn review_argv(program: &str, args: &[String]) -> Review {
     let analysis = analyze_argv(program, args);
+    let argv = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .collect::<Vec<_>>();
     Review {
-        risk: call_risk(analysis.effect),
+        risk: match call_risk(analysis.effect) {
+            CallRisk::Normal if !local_build(&argv) => CallRisk::RequiresApproval,
+            risk => risk,
+        },
         action: analysis.action,
         ..Default::default()
     }
@@ -61,40 +56,36 @@ fn contextual_risk<C: WorkspaceCtx + SandboxCtx>(
     analysis: &Analysis,
 ) -> CallRisk {
     let risk = call_risk(analysis.effect);
-    // An explicitly destructive call already asks. A read-only line changes
-    // nothing wherever it points, so where it reads is not a question.
-    if risk != CallRisk::Normal || !crate::sandbox_cfg::is_unconfined(ctx) {
+    if risk != CallRisk::Normal {
         return risk;
     }
-    // Nor is a line that only reads and stages into scrub space: `2>/dev/null`
-    // and a `/tmp` scratch file leave nothing to grant.
-    if analysis.reads_and_scratch {
-        return risk;
-    }
-    let Ok(root) = ctx.root() else {
-        return risk;
-    };
-    let (_, writable) = crate::sandbox_cfg::linked_mounts(ctx);
-    // Scrub space (`/tmp`, `/dev/null`) is never a reach worth a card — see
-    // `agent_sandbox::is_scratch` for what counts.
-    let granted = |p: &std::path::Path| {
-        p.starts_with(root)
-            || writable.iter().any(|r| p.starts_with(r))
-            || agent_sandbox::is_scratch(p)
-    };
-    if !agent_sandbox::writes_out_of_scope(command, root, &writable).is_empty() {
-        return CallRisk::RequiresApproval;
-    }
-    // Both lists come back resolved against the directory `cd` established, so
-    // `../sibling` landing in a linked root reads as in scope instead of as an
-    // outside path.
-    if agent_sandbox::paths_named(command, Some(root))
-        .iter()
-        .any(|p| !granted(p))
+    // Only a bounded set of literal local builds is eligible for unattended
+    // execution. A process can run project scripts, so check real isolation.
+    let confined = ctx.sandbox().is_ok_and(|backend| {
+        let caps = backend.capabilities();
+        caps.filesystem && caps.network
+    });
+    if confined
+        && analysis.action.is_some()
+        && local_build(&command.split_whitespace().collect::<Vec<_>>())
     {
-        return CallRisk::RequiresApproval;
+        return CallRisk::Normal;
     }
-    risk
+    CallRisk::RequiresApproval
+}
+
+fn local_build(argv: &[&str]) -> bool {
+    matches!(
+        argv,
+        ["cargo", "build" | "check" | "test" | "fmt" | "clippy"]
+            | ["cargo", "build" | "check" | "test" | "clippy", "--offline"]
+            | ["npm" | "pnpm" | "bun", "test"]
+            | [
+                "npm" | "pnpm" | "bun",
+                "run",
+                "build" | "test" | "lint" | "typecheck"
+            ]
+    )
 }
 
 fn call_risk(effect: Effect) -> CallRisk {
@@ -117,6 +108,22 @@ pub fn batch_readonly(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_process_requires_a_known_build_or_read() {
+        assert_eq!(
+            review_argv("cargo", &["test".into()]).risk,
+            CallRisk::Normal
+        );
+        assert_eq!(
+            review_argv("npm", &["publish".into()]).risk,
+            CallRisk::RequiresApproval
+        );
+        assert_eq!(
+            review_argv("cargo", &["test --offline".into()]).risk,
+            CallRisk::RequiresApproval
+        );
+    }
 
     #[test]
     fn batch_checks_parameters_and_rejects_shell_syntax() {
@@ -241,81 +248,37 @@ mod tests {
         assert_eq!(classify("ls && rm -rf x"), CallRisk::RequiresApproval);
     }
 
-    /// Without a sandbox, a write outside every granted root asks; a write
-    /// inside the workspace, a read-write linked root or scrub space does not,
-    /// and a line that only reads never asks at all.
-    ///
-    /// The paths are lexical on purpose — the audit compares places, it never
-    /// touches the filesystem — and they sit outside `/tmp` so the scrub-space
-    /// allowance cannot make the assertions pass by accident.
     #[test]
-    fn unsandboxed_writes_outside_the_granted_roots_ask() {
-        use agent_capabilities::{LinkedRoot, LinkedRoots, RootAccess};
-        let (ws, rw, other) = (
-            std::path::PathBuf::from("/zx/ws"),
-            std::path::PathBuf::from("/zx/rw"),
-            std::path::PathBuf::from("/zx/other"),
-        );
-        let roots = Arc::new(LinkedRoots::default());
-        roots.set(vec![LinkedRoot {
-            path: rw.clone(),
-            access: RootAccess::ReadWrite,
-        }]);
-        let mut ctx = crate::TestCtx::with_sandbox(&ws, Arc::new(agent_sandbox::NoneBackend));
-        ctx.install_linked_roots(roots);
-        let at = |p: &std::path::Path| format!("echo x > {}/a", p.display());
-        assert_eq!(classify_in(&at(&ws), &ctx), CallRisk::Normal);
-        assert_eq!(classify_in(&at(&rw), &ctx), CallRisk::Normal);
-        assert_eq!(classify_in(&at(&other), &ctx), CallRisk::RequiresApproval);
-        // Reading anywhere is ordinary shell work, chain or not.
-        for read in [
-            format!("cat {}/a", other.display()),
-            format!("cd {} && grep -rn foo .", other.display()),
-            format!("ls {} 2>&1 | head -3", other.display()),
+    fn approval_and_scope_are_independent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let ctx = Arc::new(crate::TestCtx::with_sandbox(
+            &root,
+            Arc::new(agent_sandbox::NoneBackend),
+        ));
+        let assess = |cmd| review(&serde_json::json!({"command":cmd}), &ctx);
+        assert!(assess("cat ../outside").deny.is_some());
+        assert!(assess("cat local").deny.is_none());
+        assert_eq!(assess("cat local").risk, CallRisk::Readonly);
+        for cmd in [
+            "cargo test",
+            "other-task",
+            "git push",
+            "npm publish",
+            "echo test > file",
         ] {
-            assert_eq!(classify_in(&read, &ctx), CallRisk::Readonly, "{read}");
+            assert_eq!(assess(cmd).risk, CallRisk::RequiresApproval, "{cmd}");
         }
-        // Silencing a stream is not a write of its own: the line reads outside
-        // and writes only to `/dev/null`, so nothing here is a reach to grant.
-        assert_eq!(
-            classify_in(
-                &format!(
-                    "grep -rn foo {}/src 2>/dev/null | head -20",
-                    other.display()
-                ),
-                &ctx
-            ),
-            CallRisk::Normal
-        );
-        // A write that stays in the workspace or in scrub space asks nothing —
-        // the shape of "save a copy before touching the file".
-        for write in [
-            "cp Cargo.lock /tmp/Cargo.lock.bak".to_string(),
-            "cargo build 2>&1 | tee /tmp/build.log".to_string(),
-            format!("cp Cargo.lock {}/backup", ws.display()),
+        let confined = crate::TestCtx::with_sandbox(&root, Arc::new(Confining));
+        assert_eq!(classify_in("cargo test", &confined), CallRisk::Normal);
+        for cmd in [
+            "cargo test && other-task",
+            "unknown",
+            "git push",
+            "npm publish",
         ] {
-            assert_eq!(classify_in(&write, &ctx), CallRisk::Normal, "{write}");
+            assert_eq!(classify_in(cmd, &confined), CallRisk::RequiresApproval);
         }
-        // A write verb pointed at a place no grant reaches still asks.
-        assert_eq!(
-            classify_in(&format!("cp a.txt {}/b.txt", other.display()), &ctx),
-            CallRisk::RequiresApproval
-        );
-        assert_eq!(
-            classify_in(&format!("tar xf a.tgz -C {}", other.display()), &ctx),
-            CallRisk::RequiresApproval
-        );
-    }
-
-    /// A real sandbox enforces the boundary itself — no extra question.
-    #[test]
-    fn a_confining_sandbox_adds_no_question() {
-        let dir = tempfile::tempdir().unwrap();
-        let ctx = crate::TestCtx::with_sandbox(dir.path(), Arc::new(Confining));
-        assert_eq!(
-            classify_in("echo x > /tmp/elsewhere/a", &ctx),
-            CallRisk::Normal
-        );
     }
 
     struct Confining;
@@ -324,6 +287,13 @@ mod tests {
     impl agent_sandbox::SandboxBackend for Confining {
         fn id(&self) -> &'static str {
             "bwrap"
+        }
+        fn capabilities(&self) -> agent_sandbox::SandboxCapabilities {
+            agent_sandbox::SandboxCapabilities {
+                filesystem: true,
+                network: true,
+                ..Default::default()
+            }
         }
         fn tier(&self) -> agent_sandbox::SandboxTier {
             agent_sandbox::SandboxTier::L2

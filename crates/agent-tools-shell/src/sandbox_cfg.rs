@@ -27,19 +27,14 @@ pub fn linked_mounts<C: WorkspaceCtx>(ctx: &C) -> (Vec<PathBuf>, Vec<PathBuf>) {
 /// Is anything actually containing the command's reach? The `none` backend —
 /// what the host installs when the sandbox is off or unavailable — is not.
 pub fn is_unconfined<C: SandboxCtx>(ctx: &C) -> bool {
-    ctx.sandbox().map(|s| s.id() == "none").unwrap_or(true)
+    ctx.sandbox()
+        .map(|s| !s.capabilities().filesystem)
+        .unwrap_or(true)
 }
 
-/// Refuse a shell command that writes outside every granted root when nothing
-/// can contain it.
-///
-/// The file tools answer a path outside their reach with `PathEscape`; without
-/// a sandbox the shell has to answer the same way, or "the workspace boundary"
-/// would mean two different things depending on which tool the model picked —
-/// and the shell would be the way around every grant this host hands out.
-/// Reads are left alone: reading a dependency's source outside the tree is
-/// ordinary shell work, and the sandbox-less run may still do it.
-pub fn refuse_unconfined_write<C: WorkspaceCtx + SandboxCtx>(
+/// Check both reads and writes before approval and again at execution.
+/// A read-only linked root never authorizes an opaque process to write there.
+pub fn check_shell_scope<C: WorkspaceCtx + SandboxCtx>(
     ctx: &C,
     command: &str,
 ) -> Result<(), ToolError> {
@@ -48,21 +43,39 @@ pub fn refuse_unconfined_write<C: WorkspaceCtx + SandboxCtx>(
     }
     let root = ctx.root()?;
     let (_, writable) = linked_mounts(ctx);
-    let outside = agent_sandbox::writes_out_of_scope(command, root, &writable);
-    if outside.is_empty() {
-        return Ok(());
-    }
-    let list = outside
+    let (paths, writes) = agent_sandbox::audit::shell_targets(command, root, &writable);
+    let read_only = crate::risk::classify(command) == agent_tool::CallRisk::Readonly;
+    for (path, writing) in writes
         .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(ToolError::Failed(format!(
-        "refused — no sandbox is active, so a write outside the workspace cannot be contained: \
-         {list} is outside it and outside every read-write linked workspace. Use the file tools, \
-         or ask the user to link that directory."
-    )))
+        .map(|p| (p, true))
+        .chain(paths.iter().map(|p| (p, !read_only)))
+    {
+        if path == Path::new("/dev/null") {
+            continue;
+        }
+        let raw = path
+            .to_str()
+            .ok_or_else(|| ToolError::Failed("invalid shell path".into()))?;
+        let checked = if writing {
+            ctx.resolve(raw)
+        } else {
+            ctx.resolve_read(raw)
+        };
+        if checked.is_err() {
+            return Err(ToolError::Failed(format!("refused — {raw} is outside the granted shell scope. Use the file tools or link that directory with the required access.")));
+        }
+    }
+    // Keep the existing sensitive-path policy in addition to canonical checks.
+    if !agent_sandbox::writes_out_of_scope(command, root, &writable).is_empty() {
+        return Err(ToolError::Failed(
+            "refused — protected shell write outside granted scope".into(),
+        ));
+    }
+    Ok(())
 }
+
+/// Compatibility for callers of the former write-only check.
+pub use check_shell_scope as refuse_unconfined_write;
 
 /// Audit `command` against the workspace and its linked roots and derive the
 /// run's sandbox config — the one path every process tool takes, so a linked
@@ -116,7 +129,7 @@ fn prepare_tree<C: WorkspaceCtx + SandboxCtx>(
 ///
 /// Policy → SandboxPlan → SandboxConfig: the plan derives network/fs limits
 /// from the audit's capabilities (Network/PackageInstall flips `allow_network`;
-/// High+ risk forces a CoW snapshot), and the L2 backend consumes the config.
+/// Critical risk forces a Required snapshot), and the L2 backend consumes the config.
 /// Split out from the tools' `exec` so the mount policy is assertable without
 /// spawning anything.
 pub fn sandbox_config(
@@ -253,9 +266,6 @@ mod tests {
     /// able to edit another workspace silently. It now refuses — the same
     /// answer the file tools give — and names the workspace it would have
     /// reached, so the model can ask for a link instead of guessing.
-    ///
-    /// `other` is a lexical path outside `/tmp`: the rule compares places and
-    /// never touches disk, and scrub space is deliberately not a reach.
     #[test]
     fn an_unconfined_shell_refuses_writes_outside_the_granted_roots() {
         let dir = tempfile::tempdir().unwrap();
@@ -279,41 +289,44 @@ mod tests {
             assert!(err.contains(&*other.display().to_string()), "{cmd}: {err}");
             assert!(err.contains("link"), "{cmd}: {err}");
         }
-        // Reads and workspace-local work stay allowed — the rule is about
-        // writing somewhere this process cannot be contained.
         for cmd in [
             format!("cat {}", other_file.display()),
             format!("grep -n x {}", other_file.display()),
-            "cargo test --offline".to_string(),
-            "echo hi > notes.txt".to_string(),
-            format!("echo hi > {}/notes.txt", ws.display()),
+            format!("cd {} && ls", other.display()),
+            format!("patch -p0 < {}", other_file.display()),
         ] {
-            assert!(
-                refuse_unconfined_write(&ctx, &cmd).is_ok(),
-                "must allow: {cmd}"
-            );
+            assert!(check_shell_scope(&ctx, &cmd).is_err(), "{cmd}");
         }
+        for cmd in [
+            "cargo test --offline",
+            "echo hi > notes.txt",
+            "cat f.rs",
+            "/bin/cat f.rs",
+            "ls 2>/dev/null",
+        ] {
+            assert!(check_shell_scope(&ctx, cmd).is_ok(), "{cmd}");
+        }
+    }
 
-        // A verb the audit does not model (`sed -i`, `tee`, `patch`) cannot be
-        // proven harmless, so the permission gate asks instead of refusing —
-        // the user's click is the authorization, and a legitimate read through
-        // the same kind of verb never turns into an edit.
-        for cmd in [format!("patch -p0 < {}", other_file.display())] {
-            assert!(
-                refuse_unconfined_write(&ctx, &cmd).is_ok(),
-                "not refused, it must ask: {cmd}"
-            );
-            assert_eq!(
-                crate::risk::classify_in(&cmd, &ctx),
-                agent_tool::CallRisk::RequiresApproval,
-                "must ask: {cmd}"
-            );
+    #[cfg(unix)]
+    #[test]
+    fn relative_symlinks_and_temp_siblings_require_a_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::write(root.join("sample"), "test").unwrap();
+        std::os::unix::fs::symlink(root.join("sample"), ws.join("alias")).unwrap();
+        let ctx = unconfined_ctx(&ws);
+        for cmd in [
+            "cat alias",
+            "/bin/cat /bin/cat",
+            "cat ../sample",
+            "echo hi > alias",
+            "cat ./../sample",
+        ] {
+            assert!(check_shell_scope(&ctx, cmd).is_err(), "{cmd}");
         }
-        // A read through the readonly verbs is not a question.
-        assert_eq!(
-            crate::risk::classify_in(&format!("cat {}", other_file.display()), &ctx),
-            agent_tool::CallRisk::Readonly
-        );
     }
 
     /// A linked read-write root is inside the boundary again — the grant is
@@ -324,8 +337,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(&ws).unwrap();
-        // Outside `/tmp`: a link under scrub space would pass for the wrong
-        // reason, since scrub space is always reachable.
         let kernel = std::path::PathBuf::from("/zx/kernel");
         let roots = std::sync::Arc::new(LinkedRoots::default());
         roots.set(vec![LinkedRoot {
@@ -345,6 +356,49 @@ mod tests {
         }]);
         let mut ctx = unconfined_ctx(&ws);
         ctx.install_linked_roots(roots);
-        assert!(refuse_unconfined_write(&ctx, &cmd).is_err());
+        assert!(check_shell_scope(&ctx, &cmd).is_err());
+        assert!(check_shell_scope(&ctx, "cat /zx/kernel/lib.rs").is_ok());
+    }
+
+    #[test]
+    fn prepare_allows_unleased_high_risk_commands_and_keeps_critical_refused() {
+        use agent_sandbox::{SandboxBackend, SnapshotMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let ctx = unconfined_ctx(&ws);
+        let backend = agent_sandbox::NoneBackend;
+
+        for cmd in [
+            "python3 -c 'print(1)'",
+            "npm install react",
+            "curl https://example.com",
+            "git push origin main",
+        ] {
+            let (verdict, cfg) = prepare(&ctx, cmd, Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                verdict.risk,
+                agent_sandbox::capability::RiskLevel::High,
+                "{cmd}"
+            );
+            assert_eq!(cfg.snapshot, SnapshotMode::Off, "{cmd}");
+            backend
+                .validate_config(&cfg)
+                .unwrap_or_else(|e| panic!("unleased High-risk `{cmd}` must validate: {e}"));
+        }
+
+        let critical_verdict = agent_sandbox::audit_command_scoped("rm -rf /", Some(&ws));
+        let critical_cfg = sandbox_config(
+            &critical_verdict,
+            &ws,
+            Duration::from_secs(5),
+            &agent_sandbox::SandboxLimits::default(),
+        );
+        assert_eq!(critical_cfg.snapshot, SnapshotMode::Required);
+        let err = backend
+            .validate_config(&critical_cfg)
+            .expect_err("Critical command without SnapshotLease must refuse before execution")
+            .to_string();
+        assert!(err.contains("requires a live SnapshotLease"), "{err}");
     }
 }

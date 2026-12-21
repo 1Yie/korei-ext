@@ -58,7 +58,7 @@ async fn exec<C: WorkspaceCtx + SandboxCtx>(
         .map_err(|e| ToolError::Args(format!("smart_test_runner args: {e}")))?;
 
     // Same boundary as `bash` — a test run is not a lesser command.
-    crate::sandbox_cfg::refuse_unconfined_write(&*ctx, &parsed.command)?;
+    crate::sandbox_cfg::check_shell_scope(&*ctx, &parsed.command)?;
 
     // Same dispatch as `bash`: audit first, derive the config, run through the
     // backend (which owns env sanitization, limits and timeout tree-kill).
