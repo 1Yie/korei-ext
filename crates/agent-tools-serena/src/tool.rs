@@ -49,7 +49,7 @@ fn review(args: &agent_tool::Args) -> agent_tool::Review {
     let risk = match call.tool.as_str() {
         "serena_status" => agent_tool::CallRisk::Readonly,
         "serena_stop" => agent_tool::CallRisk::RequiresApproval,
-        _ => agent_tool::CallRisk::Normal,
+        _ => agent_tool::CallRisk::RequiresApproval,
     };
     agent_tool::Review {
         risk,
@@ -209,6 +209,6 @@ fn only_local_status_is_an_observation() {
     let risk = |tool| review(&json!({"tool":tool})).risk;
     assert_eq!(risk("serena_status"), CallRisk::Readonly);
     assert_eq!(risk("serena_stop"), CallRisk::RequiresApproval);
-    assert_eq!(risk("read_unknown"), CallRisk::Normal);
-    assert_eq!(risk("serena_list_tools"), CallRisk::Normal);
+    assert_eq!(risk("read_unknown"), CallRisk::RequiresApproval);
+    assert_eq!(risk("serena_list_tools"), CallRisk::RequiresApproval);
 }

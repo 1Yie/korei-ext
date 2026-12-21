@@ -44,6 +44,69 @@ struct ApplyPatchArgs {
 /// the model shouldn't control.
 const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
 
+fn review_patch(patch: &str, sensitive_path: impl Fn(&str) -> bool) -> agent_tool::Review {
+    use agent_tool::CallRisk;
+    let mut review = agent_tool::Review::default();
+    if patch.len() > MAX_PATCH_BYTES {
+        return review;
+    }
+    let Ok(ops) = parse_patch(patch) else {
+        return review;
+    };
+    let mut destructive = 0;
+    let mut sensitive = false;
+    let mut bulk = ops.len() >= 10;
+    for op in &ops {
+        let path = match op {
+            FileOp::Delete { path } => {
+                destructive += 1;
+                path
+            }
+            FileOp::Update {
+                path,
+                move_to,
+                hunks,
+            } => {
+                if let Some(dest) = move_to {
+                    destructive += 1;
+                    sensitive |= sensitive_path(dest);
+                }
+                if hunks
+                    .iter()
+                    .flat_map(|h| &h.lines)
+                    .filter(|l| l.starts_with('-'))
+                    .take(100)
+                    .count()
+                    >= 100
+                {
+                    bulk = true;
+                }
+                path
+            }
+            FileOp::Add { path, .. } => path,
+        };
+        sensitive |= sensitive_path(path);
+    }
+    if sensitive || destructive > 0 || bulk {
+        review.risk = if sensitive || destructive > 1 {
+            CallRisk::Critical
+        } else {
+            CallRisk::RequiresApproval
+        };
+        review.action = Some(
+            if sensitive {
+                "sensitive_edit"
+            } else if destructive > 0 {
+                "destructive_edit"
+            } else {
+                "bulk_edit"
+            }
+            .into(),
+        );
+    }
+    review
+}
+
 pub fn spec<C: WorkspaceCtx>() -> ToolSpec<C> {
     ToolSpec {
         name: "apply_patch",
@@ -59,7 +122,11 @@ pub fn spec<C: WorkspaceCtx>() -> ToolSpec<C> {
         class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: true,
-        review: None,
+        review: Some(Arc::new(|args, ctx: &Arc<C>| {
+            review_patch(args["patch"].as_str().unwrap_or_default(), |path| {
+                crate::sensitive_target(&**ctx, path)
+            })
+        })),
         cancel_aware: false,
         exec: std::sync::Arc::new(|args, ctx| exec(args, ctx).boxed()),
     }
@@ -620,6 +687,21 @@ fn unified_diff(old: &str, new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn patch_review_is_based_on_parsed_operations() {
+        use agent_tool::CallRisk::*;
+        let risk = |patch| review_patch(patch, crate::sensitive_edit).risk;
+        assert_eq!(risk("*** Add File: a\n+*** Delete File: a"), Normal);
+        assert_eq!(risk("*** Delete File: src/a"), RequiresApproval);
+        assert_eq!(risk("*** Delete File: a\n*** Delete File: b"), Critical);
+        assert_eq!(
+            risk("*** Update File: a\n*** Move to: b\n@@\n-a\n+b"),
+            RequiresApproval
+        );
+        assert_eq!(risk("*** Add File: .env.local\n+x"), Critical);
+        assert_eq!(risk(&"*** Add File: a\n+x\n".repeat(10)), RequiresApproval);
+    }
 
     #[test]
     fn parses_add_delete_update() {

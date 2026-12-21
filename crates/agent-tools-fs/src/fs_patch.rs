@@ -60,7 +60,23 @@ pub fn spec<C: WorkspaceCtx>() -> ToolSpec<C> {
         class: agent_tool::ToolClass::WorkspaceMutation,
         network: false,
         staged: true,
-        review: None,
+        review: Some(Arc::new(|args, ctx: &Arc<C>| {
+            let mut review = agent_tool::Review::default();
+            if crate::sensitive_target(&**ctx, args["path"].as_str().unwrap_or_default()) {
+                review.risk = agent_tool::CallRisk::Critical;
+                review.action = Some("sensitive_edit".into());
+            } else if args["search"]
+                .as_str()
+                .is_some_and(|s| s.lines().take(100).count() >= 100)
+                || args["replace"]
+                    .as_str()
+                    .is_some_and(|s| s.lines().take(100).count() >= 100)
+            {
+                review.risk = agent_tool::CallRisk::RequiresApproval;
+                review.action = Some("bulk_edit".into());
+            }
+            review
+        })),
         cancel_aware: false,
         exec: std::sync::Arc::new(|args, ctx| exec(args, ctx).boxed()),
     }
@@ -268,10 +284,16 @@ fn fuzzy_match(src: &str, search: &str) -> Option<(usize, usize, f64)> {
 
 /// `similar`-generated unified diff for the approval card.
 fn unified_diff(old: &str, new: &str) -> String {
+    unified_diff_for("file", old, new)
+}
+
+pub(crate) fn unified_diff_for(path: &str, old: &str, new: &str) -> String {
+    let a = format!("a/{path}");
+    let b = format!("b/{path}");
     TextDiff::from_lines(old, new)
         .unified_diff()
         .context_radius(3)
-        .header("a/file", "b/file")
+        .header(&a, &b)
         .to_string()
 }
 
