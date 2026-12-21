@@ -38,6 +38,13 @@ pub fn check_shell_scope<C: WorkspaceCtx + SandboxCtx>(
     ctx: &C,
     command: &str,
 ) -> Result<(), ToolError> {
+    if agent_sandbox::command_policy::analyze(command).completeness
+        == agent_sandbox::shell_ast::Completeness::ResourceLimitExceeded
+    {
+        return Err(ToolError::Failed(
+            "refused — command exceeds shell parser resource limits".into(),
+        ));
+    }
     if !is_unconfined(ctx) {
         return Ok(());
     }
@@ -86,7 +93,13 @@ pub fn prepare<C: WorkspaceCtx + SandboxCtx>(
     command: &str,
     timeout: Duration,
 ) -> Result<(agent_sandbox::AuditResult, agent_sandbox::SandboxConfig), ToolError> {
-    prepare_tree(ctx, &agent_sandbox::shell_ast::parse(command), timeout)
+    let parsed = agent_sandbox::shell_ast::parse_result(command);
+    if parsed.status.is_limit_exceeded() {
+        return Err(ToolError::Failed(
+            "refused — command exceeds shell parser resource limits".into(),
+        ));
+    }
+    prepare_parsed(ctx, &parsed, timeout)
 }
 
 pub fn prepare_argv<C: WorkspaceCtx + SandboxCtx>(
@@ -95,21 +108,21 @@ pub fn prepare_argv<C: WorkspaceCtx + SandboxCtx>(
     args: &[String],
     timeout: Duration,
 ) -> Result<(agent_sandbox::AuditResult, agent_sandbox::SandboxConfig), ToolError> {
-    prepare_tree(
+    prepare_parsed(
         ctx,
-        &agent_sandbox::shell_ast::from_argv(program, args),
+        &agent_sandbox::shell_ast::parse_argv(program, args),
         timeout,
     )
 }
 
-fn prepare_tree<C: WorkspaceCtx + SandboxCtx>(
+fn prepare_parsed<C: WorkspaceCtx + SandboxCtx>(
     ctx: &C,
-    tree: &agent_sandbox::shell_ast::Node,
+    parsed: &agent_sandbox::shell_ast::ParseResult,
     timeout: Duration,
 ) -> Result<(agent_sandbox::AuditResult, agent_sandbox::SandboxConfig), ToolError> {
     let root = ctx.root()?;
     let (read, write) = linked_mounts(ctx);
-    let verdict = agent_sandbox::audit::audit_tree(tree, Some(root), &read, &write);
+    let verdict = agent_sandbox::audit::audit_parse_result(parsed, Some(root), &read, &write);
     let mut limits = ctx.sandbox_limits();
     for p in read {
         if !limits.extra_ro_mounts.contains(&p) {

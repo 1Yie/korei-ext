@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use crate::capability::{extract, risk_of, Capability, RiskLevel};
-use crate::shell_ast::{parse, Node};
+use crate::shell_ast::{parse_result, Node, ParseResult};
 use crate::traits::SnapshotMode;
 
 /// Risk tier surfaced to the approval card + sandbox config — kept for
@@ -73,7 +73,28 @@ pub fn audit_command_rooted(
     readable: &[std::path::PathBuf],
     writable: &[std::path::PathBuf],
 ) -> AuditResult {
-    audit_tree(&parse(cmd), workspace, readable, writable)
+    audit_parse_result(&parse_result(cmd), workspace, readable, writable)
+}
+
+/// Audit a [`ParseResult`], propagating fail-closed signals when parsing hit
+/// resource limits instead of silently treating a partial AST as normal.
+pub fn audit_parse_result(
+    parsed: &ParseResult,
+    workspace: Option<&std::path::Path>,
+    readable: &[PathBuf],
+    writable: &[PathBuf],
+) -> AuditResult {
+    let mut result = audit_tree(&parsed.ast, workspace, readable, writable);
+    if parsed.status.is_limit_exceeded() {
+        result.risk = result.risk.max(RiskLevel::High);
+        if result.level < AuditLevel::Elevated {
+            result.level = AuditLevel::Elevated;
+        }
+        result
+            .reasons
+            .push("command exceeded shell parser resource limits".into());
+    }
+    result
 }
 
 pub fn audit_tree(
@@ -166,7 +187,7 @@ pub fn writes_out_of_scope(
     writable: &[std::path::PathBuf],
 ) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
-    let node = parse(cmd);
+    let node = parse_result(cmd).ast;
     for p in walk_writes(&node, workspace, writable) {
         if is_out_of_scope(&p, workspace, writable.iter()) {
             out.push(p);
@@ -198,21 +219,59 @@ fn step(
     out: &mut Vec<PathBuf>,
 ) -> PathBuf {
     match node {
-        Node::And(a, b) | Node::Or(a, b) | Node::Seq(a, b) => {
-            let cwd = step(a, workspace, writable, out);
-            step(b, &cwd, writable, out)
+        Node::List { first, rest } => {
+            let mut cwd = step(first, workspace, writable, out);
+            for item in rest {
+                cwd = step(&item.node, &cwd, writable, out);
+            }
+            cwd
+        }
+        Node::Background(inner) => {
+            step(inner, workspace, writable, out);
+            workspace.to_path_buf()
         }
         // A pipeline's segments see the same directory; only the last one's
         // `cd` could matter and it does not escape the pipeline anyway.
-        Node::Pipe(cmds) => {
-            for c in cmds {
-                step(c, workspace, writable, out);
+        Node::Pipe(pipeline) => {
+            step(&pipeline.first, workspace, writable, out);
+            for stage in &pipeline.stages {
+                step(&stage.node, workspace, writable, out);
             }
             workspace.to_path_buf()
         }
         Node::Subshell(inner) => {
             step(inner, workspace, writable, out);
             workspace.to_path_buf()
+        }
+        Node::Redirect {
+            node,
+            redirects,
+            heredocs,
+            substitutions,
+        } => {
+            for r in redirects {
+                if r.writes_file() {
+                    if let Some(target) = r.path() {
+                        out.push(resolve_against(target, workspace));
+                    }
+                }
+            }
+            for hd in heredocs {
+                for sub in &hd.substitutions {
+                    step(sub, workspace, writable, out);
+                }
+            }
+            for sub in substitutions {
+                step(sub, workspace, writable, out);
+            }
+            step(node, workspace, writable, out)
+        }
+        Node::Unsupported { inner, .. } => {
+            if let Some(n) = inner {
+                step(n, workspace, writable, out)
+            } else {
+                workspace.to_path_buf()
+            }
         }
         Node::Simple(cmd) => simple_writes(cmd, workspace, writable, out),
     }
@@ -244,6 +303,11 @@ fn simple_writes(
     }
     for sub in &cmd.substitutions {
         step(sub, workspace, writable, out);
+    }
+    for hd in &cmd.heredocs {
+        for sub in &hd.substitutions {
+            step(sub, workspace, writable, out);
+        }
     }
     if cmd.program == "cd" {
         if let Some(target) = cmd.args.first() {
@@ -295,7 +359,7 @@ fn resolve_against(word: &str, cwd: &std::path::Path) -> PathBuf {
 pub fn paths_named(cmd: &str, workspace: Option<&std::path::Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut cwd = workspace.map(|w| w.to_path_buf());
-    collect_named(&parse(cmd), &mut cwd, &mut out, false);
+    collect_named(&parse_result(cmd).ast, &mut cwd, &mut out, false);
     out
 }
 
@@ -307,7 +371,7 @@ pub fn shell_targets(
     root: &std::path::Path,
     writable: &[PathBuf],
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let node = parse(cmd);
+    let node = parse_result(cmd).ast;
     let mut paths = Vec::new();
     collect_named(&node, &mut Some(root.to_owned()), &mut paths, true);
     paths.sort();
@@ -317,16 +381,61 @@ pub fn shell_targets(
 
 fn collect_named(node: &Node, cwd: &mut Option<PathBuf>, out: &mut Vec<PathBuf>, operands: bool) {
     match node {
-        Node::And(a, b) | Node::Or(a, b) | Node::Seq(a, b) => {
-            collect_named(a, cwd, out, operands);
-            collect_named(b, cwd, out, operands);
+        Node::List { first, rest } => {
+            collect_named(first, cwd, out, operands);
+            for item in rest {
+                collect_named(&item.node, cwd, out, operands);
+            }
         }
-        Node::Pipe(cmds) => {
-            for c in cmds {
-                collect_named(c, &mut cwd.clone(), out, operands);
+        Node::Background(inner) => collect_named(inner, &mut cwd.clone(), out, operands),
+        Node::Pipe(pipeline) => {
+            collect_named(&pipeline.first, &mut cwd.clone(), out, operands);
+            for stage in &pipeline.stages {
+                collect_named(&stage.node, &mut cwd.clone(), out, operands);
             }
         }
         Node::Subshell(inner) => collect_named(inner, &mut cwd.clone(), out, operands),
+        Node::Redirect {
+            node,
+            redirects,
+            heredocs,
+            substitutions,
+        } => {
+            let here = cwd.clone().unwrap_or_default();
+            let base = cwd.as_deref();
+            if operands {
+                for target in redirects.iter().filter_map(|r| r.path()) {
+                    let word = target.split_once('=').map_or(target, |(_, v)| v);
+                    if word.is_empty() || word.contains("://") || word.starts_with('~') {
+                        continue;
+                    }
+                    let path = here.join(word);
+                    if word.contains('/')
+                        || word == ".."
+                        || path.symlink_metadata().is_ok_and(|m| m.is_symlink())
+                    {
+                        out.push(path);
+                    }
+                }
+            }
+            for target in redirects.iter().filter_map(|r| r.path()) {
+                push_path_word(target, &here, base, out);
+            }
+            for hd in heredocs {
+                for sub in &hd.substitutions {
+                    collect_named(sub, &mut cwd.clone(), out, operands);
+                }
+            }
+            for sub in substitutions {
+                collect_named(sub, &mut cwd.clone(), out, operands);
+            }
+            collect_named(node, cwd, out, operands);
+        }
+        Node::Unsupported { inner, .. } => {
+            if let Some(n) = inner {
+                collect_named(n, cwd, out, operands);
+            }
+        }
         Node::Simple(cmd) => {
             // `cd` names the directory the rest of the line is relative to; it
             // is not itself a place the command reaches into.
@@ -350,9 +459,10 @@ fn collect_named(node: &Node, cwd: &mut Option<PathBuf>, out: &mut Vec<PathBuf>,
                     .args
                     .iter()
                     .filter(|_| cmd.program != "cd")
-                    .chain(cmd.redirects.iter().map(|r| &r.target))
+                    .map(String::as_str)
+                    .chain(cmd.redirects.iter().filter_map(|r| r.path()))
                 {
-                    let word = arg.split_once('=').map_or(arg.as_str(), |(_, v)| v);
+                    let word = arg.split_once('=').map_or(arg, |(_, v)| v);
                     if word.is_empty() || word.contains("://") || word.starts_with('~') {
                         continue;
                     }
@@ -380,11 +490,16 @@ fn collect_named(node: &Node, cwd: &mut Option<PathBuf>, out: &mut Vec<PathBuf>,
                     push_path_word(word, &here, base, out);
                 }
             }
-            for r in &cmd.redirects {
-                push_path_word(&r.target, &here, base, out);
+            for target in cmd.redirects.iter().filter_map(|r| r.path()) {
+                push_path_word(target, &here, base, out);
             }
             for sub in &cmd.substitutions {
                 collect_named(sub, &mut cwd.clone(), out, operands);
+            }
+            for hd in &cmd.heredocs {
+                for sub in &hd.substitutions {
+                    collect_named(sub, &mut cwd.clone(), out, operands);
+                }
             }
         }
     }
@@ -596,7 +711,12 @@ mod tests {
     #[test]
     fn scoped_critical_deletes_stay_critical_with_required_snapshot() {
         let ws = PathBuf::from("/home/u/proj");
-        for cmd in ["rm -rf /", "rm -rf /etc/passwd", "rm -rf ../../../../../", "rm -rf ../../../etc/passwd"] {
+        for cmd in [
+            "rm -rf /",
+            "rm -rf /etc/passwd",
+            "rm -rf ../../../../../",
+            "rm -rf ../../../etc/passwd",
+        ] {
             let v = audit_command_scoped(cmd, Some(&ws));
             assert_eq!(v.level, AuditLevel::Critical, "{cmd}");
             assert_eq!(v.risk, RiskLevel::Critical, "{cmd}");

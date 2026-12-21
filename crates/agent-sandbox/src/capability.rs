@@ -5,7 +5,7 @@
 //! unknown programs map to `Execute` + a conservative sandbox rather than a
 //! guess.
 
-use crate::shell_ast::{Command, Node};
+use crate::shell_ast::{Command, Node, Redirect};
 use std::path::PathBuf;
 
 /// One capability a command requires. Carries the resource it touches.
@@ -120,53 +120,110 @@ pub enum RiskLevel {
 pub fn extract(node: &Node) -> Vec<Capability> {
     let mut caps = Vec::new();
     walk(node, &mut caps);
-    // A pipeline ending in a shell interpreter running piped stdin is a
-    // script execution — mark it (the `| sh` / `| bash` / `| python` idiom).
-    if let Node::Pipe(cmds) = node {
-        if let Some(Node::Simple(last)) = cmds.last() {
-            if matches!(
-                last.program.as_str(),
-                "sh" | "bash"
-                    | "zsh"
-                    | "python"
-                    | "python3"
-                    | "node"
-                    | "bun"
-                    | "deno"
-                    | "perl"
-                    | "ruby"
-            ) && cmds.len() > 1
-            {
-                caps.push(Capability::ExecuteScript);
-            }
-        }
-    }
     caps
+}
+
+fn pipe_target_program(node: &Node) -> Option<&str> {
+    match node {
+        Node::Simple(cmd) => Some(cmd.program.rsplit('/').next().unwrap_or_default()),
+        Node::Redirect { node, .. } => pipe_target_program(node),
+        Node::Unsupported { inner: Some(n), .. } => pipe_target_program(n),
+        _ => None,
+    }
+}
+
+fn push_redirects(redirects: &[Redirect], caps: &mut Vec<Capability>) {
+    for r in redirects {
+        let Some(target) = r.path() else {
+            continue;
+        };
+        let p = PathBuf::from(target);
+        caps.push(if r.writes_file() {
+            if r.is_append() {
+                Capability::AppendFile { path: p }
+            } else {
+                Capability::WriteFile { path: p }
+            }
+        } else {
+            Capability::ReadFile { path: p }
+        });
+    }
 }
 
 fn walk(node: &Node, caps: &mut Vec<Capability>) {
     match node {
-        Node::And(a, b) | Node::Or(a, b) | Node::Seq(a, b) => {
-            walk(a, caps);
-            walk(b, caps);
+        Node::List { first, rest } => {
+            walk(first, caps);
+            for step in rest {
+                walk(&step.node, caps);
+            }
         }
-        Node::Pipe(cmds) => {
-            for c in cmds {
-                walk(c, caps);
+        Node::Background(inner) => walk(inner, caps),
+        Node::Pipe(pipeline) => {
+            walk(&pipeline.first, caps);
+            for stage in &pipeline.stages {
+                walk(&stage.node, caps);
+            }
+            // A pipeline ending in a shell interpreter running piped stdin is a
+            // script execution — mark it (the `| sh` / `| bash` / `|& sh` idiom).
+            if let Some(last) = pipeline.stages.last() {
+                if pipe_target_program(&last.node).is_some_and(|p| {
+                    matches!(
+                        p,
+                        "sh" | "bash"
+                            | "zsh"
+                            | "python"
+                            | "python3"
+                            | "node"
+                            | "bun"
+                            | "deno"
+                            | "perl"
+                            | "ruby"
+                    )
+                }) {
+                    caps.push(Capability::ExecuteScript);
+                }
             }
         }
         Node::Subshell(inner) => walk(inner, caps),
+        Node::Redirect {
+            node,
+            redirects,
+            heredocs,
+            substitutions,
+        } => {
+            walk(node, caps);
+            push_redirects(redirects, caps);
+            for hd in heredocs {
+                for sub in &hd.substitutions {
+                    walk(sub, caps);
+                }
+            }
+            for sub in substitutions {
+                walk(sub, caps);
+            }
+        }
+        Node::Unsupported { inner, .. } => {
+            if let Some(n) = inner {
+                walk(n, caps);
+            }
+        }
         Node::Simple(cmd) => extract_command(cmd, caps),
     }
 }
 
-/// Map one `Command` (program + args + redirects) to its capabilities.
+/// Map one `Command` (program + args + redirects + heredocs) to its capabilities.
 /// Readonly verbs contribute `Execute` only — the resource verbs below add
 /// the file/network/process capabilities policy actually gates on.
 fn extract_command(cmd: &Command, caps: &mut Vec<Capability>) {
     extract_local(cmd, caps);
     for sub in &cmd.substitutions {
         walk(sub, caps);
+    }
+    for hd in &cmd.heredocs {
+        for sub in &hd.substitutions {
+            walk(sub, caps);
+        }
     }
 }
 
@@ -182,18 +239,7 @@ pub(crate) fn extract_local(cmd: &Command, caps: &mut Vec<Capability>) {
         caps.push(Capability::Runtime { toolchain });
     }
 
-    for r in &cmd.redirects {
-        let p = PathBuf::from(&r.target);
-        caps.push(if r.write {
-            if r.append {
-                Capability::AppendFile { path: p }
-            } else {
-                Capability::WriteFile { path: p }
-            }
-        } else {
-            Capability::ReadFile { path: p }
-        });
-    }
+    push_redirects(&cmd.redirects, caps);
 
     // Keep the write targets used for audit and unconfined path checks identical.
     let operands = || {
@@ -520,7 +566,11 @@ pub fn risk_of(caps: &[Capability]) -> RiskLevel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell_ast::parse;
+    use crate::shell_ast::parse_result;
+
+    fn parse(s: &str) -> Node {
+        parse_result(s).ast
+    }
 
     #[test]
     fn rm_rf_root_is_critical_delete() {

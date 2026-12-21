@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use agent_capabilities::{SandboxCtx, WorkspaceCtx};
 use agent_sandbox::command_policy::{analyze, analyze_argv, Analysis, Effect};
+use agent_sandbox::shell_ast::Completeness;
 use agent_tool::{Args, CallRisk, Review};
 
 pub fn review<C: WorkspaceCtx + SandboxCtx>(args: &Args, ctx: &Arc<C>) -> Review {
@@ -13,6 +14,8 @@ pub fn review<C: WorkspaceCtx + SandboxCtx>(args: &Args, ctx: &Arc<C>) -> Review
     let analysis = analyze(command);
     let risk = contextual_risk(command, &**ctx, &analysis);
     let persistent = args.get("persistent").and_then(|v| v.as_bool()) == Some(true);
+    let limit_deny = (analysis.completeness == Completeness::ResourceLimitExceeded)
+        .then(|| "refused — command exceeds shell parser resource limits".to_string());
     Review {
         risk: if persistent && risk != CallRisk::Critical {
             CallRisk::RequiresApproval
@@ -22,9 +25,11 @@ pub fn review<C: WorkspaceCtx + SandboxCtx>(args: &Args, ctx: &Arc<C>) -> Review
         action: analysis.action,
         // A command the run would refuse anyway must not raise a card first:
         // clicking 允许 on it changes nothing, and the refusal is the answer.
-        deny: crate::sandbox_cfg::check_shell_scope(&**ctx, command)
-            .err()
-            .map(|e| e.to_string()),
+        deny: limit_deny.or_else(|| {
+            crate::sandbox_cfg::check_shell_scope(&**ctx, command)
+                .err()
+                .map(|e| e.to_string())
+        }),
         ..Default::default()
     }
 }
@@ -289,6 +294,11 @@ mod tests {
         ] {
             assert_eq!(classify_in(cmd, &confined), CallRisk::RequiresApproval);
         }
+        // Resource limit exhaustion is explicitly denied up front.
+        let deep = format!("{}{}{}", "$(".repeat(40), "pwd", ")".repeat(40));
+        let denied = assess(&deep);
+        assert!(denied.deny.is_some(), "deep nesting must be denied");
+        assert_eq!(denied.risk, CallRisk::RequiresApproval);
     }
 
     struct Confining;
