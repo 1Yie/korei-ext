@@ -3,7 +3,7 @@
 //! Registered only into the `office` agent-mode registry (see `Engine::new`),
 //! not the shared `with_builtins` set — they would just be noise in the
 //! programming modes. Each spec runs `officecli <cmd> --json` through the same
-//! `ctx.sandbox()` pipeline as `bash` (audit → `sandbox_config` → `run_command`),
+//! `ctx.sandbox()` pipeline as `bash`,
 //! so the permission gate, audit tier and sandbox policy all apply unchanged.
 //!
 //! `officecli` speaks OpenXML directly: `get`/`query` read, `set`/`add`/
@@ -25,10 +25,34 @@ use serde::Deserialize;
 
 use agent_capabilities::{PathScope, RootAccess, SandboxCtx, WorkspaceCtx};
 use agent_tool::{schema_for, ToolError, ToolResult, ToolSpec};
-use agent_tools_shell::sandbox_cfg::prepare;
+use agent_tools_shell::sandbox_cfg::{prepare, prepare_argv};
 
 const MAX_OUTPUT_CHARS: usize = 20 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A host-supplied executable, shared with child tool contexts. The host
+/// chooses the installation directory. Never accept this path from tool args.
+pub struct OfficeCli(String);
+
+impl OfficeCli {
+    pub fn from_path(path: &std::path::Path) -> Option<Self> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let metadata = path.symlink_metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        Some(Self(path.to_str()?.to_owned()))
+    }
+}
 
 /// Whether the external `officecli` binary is discoverable on `PATH` or in the
 /// standard user/Homebrew bin directories that GUI launches omit from `PATH`
@@ -90,16 +114,28 @@ async fn run<C: WorkspaceCtx + SandboxCtx>(
     argv: Vec<String>,
     timeout: Duration,
 ) -> Result<ToolResult, ToolError> {
-    // Build one shell line so the audit + sandbox pipeline matches `bash`'s.
-    // `OFFICECLI_NO_AUTO_RESIDENT=1` is load-bearing: every sandbox backend
-    // kills the command's process group when the call returns, so officecli's
-    // auto-resident dies holding mutations that were never flushed to disk —
-    // `add` reports "Added paragraph …" and the file on disk stays unchanged.
-    // Without a resident, each call does a synchronous read-modify-write on
-    // the file itself, so a reported success always means on-disk truth.
-    let cmd = format!("OFFICECLI_NO_AUTO_RESIDENT=1 {}", shell_join(&argv));
-    let (_verdict, cfg) = prepare(&*ctx, &cmd, timeout)?;
-    let output = ctx.run_command(&cmd, &[], &cfg).await?;
+    // Keep writes synchronous: sandbox teardown kills background residents.
+    // Disable background update checks for the host-managed copy.
+    let output = if let Some(cli) = ctx.service::<OfficeCli>() {
+        let args = &argv[1..];
+        let (_, mut cfg) = prepare_argv(&*ctx, &cli.0, args, timeout)?;
+        cfg.env_vars.extend([
+            ("OFFICECLI_NO_AUTO_RESIDENT".into(), "1".into()),
+            ("OFFICECLI_SKIP_UPDATE".into(), "1".into()),
+        ]);
+        // Use the same sandbox and private workspace view, without shell
+        // parsing, PATH lookup or platform-specific quoting.
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        ctx.spawn_process(&cfg, &cli.0, &args)?
+            .output(Duration::from_secs(cfg.timeout_secs))
+            .await
+            .map_err(ToolError::from)?
+    } else {
+        // Hosts without a bundled executable retain sandbox PATH resolution.
+        let cmd = format!("OFFICECLI_NO_AUTO_RESIDENT=1 {}", shell_join(&argv));
+        let (_, cfg) = prepare(&*ctx, &cmd, timeout)?;
+        ctx.run_command(&cmd, &[], &cfg).await?
+    };
 
     if output.is_timeout {
         return Err(ToolError::Failed(format!(
@@ -1618,6 +1654,64 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bundled_executable_must_be_an_absolute_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(OfficeCli::from_path(std::path::Path::new("officecli")).is_none());
+        assert!(OfficeCli::from_path(tmp.path()).is_none());
+        assert!(OfficeCli::from_path(&tmp.path().join("missing")).is_none());
+        assert!(OfficeCli::from_path(&std::env::current_exe().unwrap()).is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bundled_cli_uses_literal_arguments_and_synchronous_writes() {
+        use agent_tool::ToolContext;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        #[derive(Default)]
+        struct Ctx(agent_tool::Extensions);
+        impl ToolContext for Ctx {
+            fn extensions(&self) -> &agent_tool::Extensions {
+                &self.0
+            }
+            fn extensions_mut(&mut self) -> &mut agent_tool::Extensions {
+                &mut self.0
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cli = tmp.path().join("host's bundled cli");
+        let root = tmp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+test "$OFFICECLI_NO_AUTO_RESIDENT:$OFFICECLI_SKIP_UPDATE" = 1:1 || exit 1
+printf %s "$2" > received
+"#,
+        )
+        .unwrap();
+        assert!(OfficeCli::from_path(&cli).is_none());
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&cli, root.join("officecli")).unwrap();
+        assert!(OfficeCli::from_path(&root.join("officecli")).is_none());
+        let mut ctx = Ctx::default()
+            .with_workspace(&root)
+            .with_sandbox(Arc::new(agent_sandbox::NoneBackend));
+        ctx.0
+            .insert_shared(Arc::new(OfficeCli::from_path(&cli).unwrap()));
+        let file = "a ' $(echo expanded) & b.docx";
+        run(
+            Arc::new(ctx),
+            argv(&["officecli", "create", file]),
+            DEFAULT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("received")).unwrap(), file);
     }
 
     /// Plain tokens pass through unquoted — the common case stays readable.
