@@ -15,11 +15,17 @@
 //! Coordinates at this API surface are **screenshot-space** — see
 //! [`traits::Capture`].
 
+#[cfg(target_os = "macos")]
+mod appkit;
+#[cfg(target_os = "macos")]
+pub use appkit::install_main_thread;
 pub mod detect;
+mod input;
 mod keys;
 mod launch;
 pub mod none;
 pub mod traits;
+pub mod ui;
 pub mod x11;
 
 // Wayland input over libei (portal-granted). Linux only.

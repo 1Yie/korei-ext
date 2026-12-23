@@ -22,9 +22,19 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use image::GenericImageView;
 
+use crate::input::Input;
 use crate::traits::{
     fit_dimensions, Capture, DesktopBackend, MouseButton, ScreenshotMeta, ScrollDir, MAX_EDGE,
 };
+
+// Held chords and pointer movement bypass Input::send.
+#[cfg(target_os = "macos")]
+async fn require_external_target() -> Result<()> {
+    tokio::task::spawn_blocking(|| {
+        crate::appkit::global_target(crate::ui::native::computer()?.list_apps()?).map(|_| ())
+    })
+    .await?
+}
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -59,6 +69,10 @@ impl MacBackend {
 impl DesktopBackend for MacBackend {
     fn id(&self) -> &'static str {
         "macos"
+    }
+
+    fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
+        self.last_capture()?.normalize(point)
     }
 
     async fn prepare(&self) -> Result<()> {
@@ -97,53 +111,34 @@ impl DesktopBackend for MacBackend {
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        let [x, y] = self.map(at);
-        cg_click(x, y, button, false)
+        Input::Click(self.map(at), button, 1).send().await
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
-        let [x, y] = self.map(at);
-        cg_click(x, y, MouseButton::Left, true)
+        Input::Click(self.map(at), MouseButton::Left, 2)
+            .send()
+            .await
     }
 
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        require_external_target().await?;
         let [x, y] = self.map(at);
         cg_move(x, y)
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        let [x1, y1] = self.map(from);
-        let [x2, y2] = self.map(to);
-        cg_move(x1, y1)?;
-        cg_down(x1, y1, MouseButton::Left)?;
-        let release = crate::keys::Release::new(|| {
-            let [x, y] = cg_cursor().unwrap_or([x1, y1]);
-            cg_up(x, y, MouseButton::Left)
-        });
-        for i in 1..=8 {
-            let x = x1 + (x2 - x1) * i / 8;
-            let y = y1 + (y2 - y1) * i / 8;
-            cg_drag(x, y)?;
-            tokio::time::sleep(Duration::from_millis(8)).await;
-        }
-        release.finish()
+        Input::Drag(self.map(from), self.map(to)).send().await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        // CGEventKeyboardSetUnicodeString takes the whole UTF-16 buffer in
-        // one event — surrogate pairs stay together so supplementary-plane
-        // chars actually compose (a per-unit event stream can't rebuild
-        // them). Same path as SendInput's KEYEVENTF_UNICODE on Windows.
-        let ev = CGEvent::new_keyboard_event(event_source()?, 0, true)
-            .map_err(|_| anyhow!("CGEvent type-text"))?;
-        ev.set_string(text);
-        post(ev)
+        Input::Type(text.to_owned()).send().await
     }
 
     async fn key(&self, combo: &str, hold_ms: Option<u64>) -> Result<()> {
+        let Some(ms) = hold_ms else {
+            return Input::Key(combo.to_owned()).send().await;
+        };
         let parts: Vec<&str> = combo
             .split('+')
             .map(str::trim)
@@ -152,9 +147,11 @@ impl DesktopBackend for MacBackend {
         if parts.is_empty() {
             bail!("empty key combo");
         }
+        #[cfg(target_os = "macos")]
+        require_external_target().await?;
         crate::keys::hold_chord(
             &parts,
-            Duration::from_millis(hold_ms.unwrap_or_default()),
+            Duration::from_millis(ms),
             |k| cg_key(k, true),
             |k| {
                 let _ = cg_key(k, false);
@@ -164,17 +161,11 @@ impl DesktopBackend for MacBackend {
     }
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
-        if let Some(at) = at {
-            self.move_to(at).await?;
-        }
-        let steps = amount.clamp(1, 500);
-        let delta = match dir {
-            ScrollDir::Up => steps,
-            ScrollDir::Down => -steps,
-            ScrollDir::Left => steps, // wheel1 is vertical; left/right map to wheel2
-            ScrollDir::Right => -steps, // via the second axis below.
+        let point = match at {
+            Some(point) => self.map(point),
+            None => cg_cursor()?,
         };
-        cg_scroll(dir, delta)
+        Input::Scroll(point, dir, amount).send().await
     }
 
     async fn cursor_position(&self) -> Result<[i32; 2]> {
@@ -202,7 +193,7 @@ impl DesktopBackend for MacBackend {
 
 /* ============================ capture ============================ */
 
-fn input_access() -> Result<()> {
+pub(crate) fn input_access() -> Result<()> {
     if !unsafe { CGPreflightPostEventAccess() } {
         bail!("Enable Accessibility for this app in System Settings → Privacy & Security");
     }
@@ -289,9 +280,7 @@ async fn run(cmd: &str, args: &[&str], timeout: Duration) -> Result<String> {
 #[cfg(not(target_os = "macos"))]
 use crate::core_graphics_stub as core_graphics;
 
-use core_graphics::event::{
-    CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, ScrollEventUnit,
-};
+use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 
@@ -310,14 +299,6 @@ fn point(x: i32, y: i32) -> CGPoint {
     CGPoint::new(x as f64, y as f64)
 }
 
-fn cg_button(b: MouseButton) -> CGMouseButton {
-    match b {
-        MouseButton::Left => CGMouseButton::Left,
-        MouseButton::Middle => CGMouseButton::Center,
-        MouseButton::Right => CGMouseButton::Right,
-    }
-}
-
 fn cg_move(x: i32, y: i32) -> Result<()> {
     let ev = CGEvent::new_mouse_event(
         event_source()?,
@@ -329,73 +310,10 @@ fn cg_move(x: i32, y: i32) -> Result<()> {
     post(ev)
 }
 
-fn cg_down(x: i32, y: i32, b: MouseButton) -> Result<()> {
-    let ty = match b {
-        MouseButton::Left => CGEventType::LeftMouseDown,
-        MouseButton::Right => CGEventType::RightMouseDown,
-        MouseButton::Middle => CGEventType::OtherMouseDown,
-    };
-    let ev = CGEvent::new_mouse_event(event_source()?, ty, point(x, y), cg_button(b))
-        .map_err(|_| anyhow!("CGEvent mousedown"))?;
-    post(ev)
-}
-
-fn cg_up(x: i32, y: i32, b: MouseButton) -> Result<()> {
-    let ty = match b {
-        MouseButton::Left => CGEventType::LeftMouseUp,
-        MouseButton::Right => CGEventType::RightMouseUp,
-        MouseButton::Middle => CGEventType::OtherMouseUp,
-    };
-    let ev = CGEvent::new_mouse_event(event_source()?, ty, point(x, y), cg_button(b))
-        .map_err(|_| anyhow!("CGEvent mouseup"))?;
-    post(ev)
-}
-
-fn cg_drag(x: i32, y: i32) -> Result<()> {
-    let ev = CGEvent::new_mouse_event(
-        event_source()?,
-        CGEventType::LeftMouseDragged,
-        point(x, y),
-        CGMouseButton::Left,
-    )
-    .map_err(|_| anyhow!("CGEvent drag"))?;
-    post(ev)
-}
-
-fn cg_click(x: i32, y: i32, b: MouseButton, double: bool) -> Result<()> {
-    cg_move(x, y)?;
-    cg_down(x, y, b)?;
-    cg_up(x, y, b)?;
-    if double {
-        cg_down(x, y, b)?;
-        cg_up(x, y, b)?;
-    }
-    Ok(())
-}
-
-/// Map a name to a macOS keycode and press/release it.
 fn cg_key(name: &str, down: bool) -> Result<()> {
     let code = keycode_from_name(name).ok_or_else(|| anyhow!("unknown key `{name}`"))?;
     let ev = CGEvent::new_keyboard_event(event_source()?, code, down)
         .map_err(|_| anyhow!("CGEvent key `{name}`"))?;
-    post(ev)
-}
-
-fn cg_scroll(dir: ScrollDir, delta: i32) -> Result<()> {
-    // CGEvent scroll takes wheel1 (vertical) / wheel2 (horizontal).
-    let (w1, w2) = match dir {
-        ScrollDir::Up | ScrollDir::Down => (delta, 0),
-        ScrollDir::Left | ScrollDir::Right => (0, delta),
-    };
-    let ev = CGEvent::new_scroll_event(
-        event_source()?,
-        ScrollEventUnit::LINE,
-        if w2 == 0 { 1 } else { 2 },
-        w1,
-        w2,
-        0,
-    )
-    .map_err(|_| anyhow!("CGEvent scroll"))?;
     post(ev)
 }
 
@@ -520,6 +438,10 @@ mod tests {
         let raw = dir.path().join("raw.png");
         image::RgbImage::new(800, 600).save(&raw).unwrap();
         let shot = downscale_png(&raw, &dir.path().join("out.png"), [400, 300]).unwrap();
+        let backend = MacBackend::probe().unwrap();
+        assert_eq!(backend.normalize([400, 300]), None);
+        *backend.last.lock().unwrap() = Some(shot.capture());
+        assert_eq!(backend.normalize([400, 300]), Some([0.5, 0.5]));
         assert_eq!(shot.capture().map_to_display([400, 300]), [200, 150]);
         assert_eq!(shot.capture().map_to_image([200, 150]), [400, 300]);
     }

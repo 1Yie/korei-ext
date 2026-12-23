@@ -1,4 +1,4 @@
-//! X11 backend — `xdotool` for input, `scrot` (or ImageMagick `import`) for
+//! X11 — computer-use-rs input, xdotool for cursor and held chords, `scrot` (or ImageMagick `import`) for
 //! capture; scaling happens in-process via the pure-Rust `image` decoder.
 //!
 //! **Why this does not go through `ctx.sandbox`:** bwrap builds the namespace
@@ -18,6 +18,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use image::GenericImageView;
 
+use crate::input::Input;
 use crate::traits::{
     fit_dimensions, Capture, DesktopBackend, MouseButton, ScreenshotMeta, ScrollDir, MAX_EDGE,
 };
@@ -47,7 +48,7 @@ pub enum CaptureTool {
 
 #[derive(Debug)]
 pub struct X11Backend {
-    capture_tool: CaptureTool,
+    capture_tool: Option<CaptureTool>,
     /// Scale installed by the last capture — the bridge from the model's grid
     /// to the display's. Shared across `ToolCtx` clones, so a screenshot in
     /// one tool call steers the click in the next. Deliberately NOT
@@ -59,13 +60,10 @@ pub struct X11Backend {
 }
 
 impl X11Backend {
-    /// Probe the host: `$DISPLAY`, `xdotool`, and a capture tool must all be
-    /// present. The `Err` string is model-facing — it becomes the refusal
-    /// text of the `none` backend.
+    /// Optional helpers are checked only for actions that need them.
     pub fn probe() -> Result<Self> {
         probe_inner(
             std::env::var_os("DISPLAY").is_some(),
-            on_path("xdotool"),
             capture_tool_on_path(),
             std::env::var_os("WAYLAND_DISPLAY").is_some(),
         )
@@ -98,35 +96,25 @@ impl DesktopBackend for X11Backend {
         "x11"
     }
 
+    fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
+        self.last_capture()?.normalize(point)
+    }
+
     async fn screenshot(&self, dest: &Path) -> Result<ScreenshotMeta> {
-        capture(self.capture_tool, &self.last, dest).await
+        let tool = self.capture_tool.ok_or_else(|| {
+            anyhow!("install scrot or ImageMagick import for full desktop screenshots")
+        })?;
+        capture(tool, &self.last, dest).await
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        let [x, y] = self.map(at);
-        let (xs, ys, bs) = (x.to_string(), y.to_string(), x_button(button).to_string());
-        self.x(&["mousemove", "--sync", &xs, &ys, "click", &bs])
-            .await?;
-        Ok(())
+        Input::Click(self.map(at), button, 1).send().await
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
-        let [x, y] = self.map(at);
-        let (xs, ys) = (x.to_string(), y.to_string());
-        self.x(&[
-            "mousemove",
-            "--sync",
-            &xs,
-            &ys,
-            "click",
-            "--repeat",
-            "2",
-            "--delay",
-            "120",
-            "1",
-        ])
-        .await?;
-        Ok(())
+        Input::Click(self.map(at), MouseButton::Left, 2)
+            .send()
+            .await
     }
 
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
@@ -137,34 +125,17 @@ impl DesktopBackend for X11Backend {
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        let [x1, y1] = self.map(from);
-        let [x2, y2] = self.map(to);
-        let (x1s, y1s, x2s, y2s) = (
-            x1.to_string(),
-            y1.to_string(),
-            x2.to_string(),
-            y2.to_string(),
-        );
-        self.x(&["mousemove", "--sync", &x1s, &y1s]).await?;
-        let release = crate::keys::Release::new(|| run_blocking("xdotool", &["mouseup", "1"]));
-        run_blocking("xdotool", &["mousedown", "1"])?;
-        self.x(&["mousemove", "--sync", &x2s, &y2s]).await?;
-        release.finish()?;
-        Ok(())
+        Input::Drag(self.map(from), self.map(to)).send().await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        // `--` so text that begins with `-` is typed, not parsed as flags.
-        // XTEST types by keysym: non-ASCII that is not on the current layout
-        // cannot be produced (the tool description says so).
-        self.x(&["type", "--delay", "12", "--", text]).await?;
-        Ok(())
+        Input::Type(text.to_owned()).send().await
     }
 
     async fn key(&self, combo: &str, hold_ms: Option<u64>) -> Result<()> {
+        let Some(ms) = hold_ms else {
+            return Input::Key(combo.to_owned()).send().await;
+        };
         let parts: Vec<&str> = combo
             .split('+')
             .map(str::trim)
@@ -173,41 +144,23 @@ impl DesktopBackend for X11Backend {
         if parts.is_empty() {
             bail!("empty key combo");
         }
-        match hold_ms {
-            // A chord held down. `xdotool keydown`/`keyup` take one key each,
-            // so each runs as its own process; `hold_chord` guarantees every
-            // pressed key is released, on failure and on cancellation too.
-            Some(ms) => {
-                crate::keys::hold_chord(
-                    &parts,
-                    Duration::from_millis(ms),
-                    |k| {
-                        // Blocking is fine here: `xdotool keydown` returns at once.
-                        run_blocking("xdotool", &["keydown", "--", k])
-                    },
-                    |k| {
-                        let _ = run_blocking("xdotool", &["keyup", "--", k]);
-                    },
-                )
-                .await?;
-            }
-            None => {
-                self.x(&["key", "--", combo]).await?;
-            }
-        }
-        Ok(())
+        crate::keys::hold_chord(
+            &parts,
+            Duration::from_millis(ms),
+            |k| run_blocking("xdotool", &["keydown", "--", k]),
+            |k| {
+                let _ = run_blocking("xdotool", &["keyup", "--", k]);
+            },
+        )
+        .await
     }
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
-        if let Some(at) = at {
-            self.move_to(at).await?;
-        }
-        let steps = amount.clamp(1, 500).to_string();
-        let button = x_scroll_button(dir);
-        // One process for N clicks — a wheel burst must not spawn 50 children.
-        self.x(&["click", "--repeat", &steps, "--delay", "12", button])
-            .await?;
-        Ok(())
+        let point = match at {
+            Some(point) => self.map(point),
+            None => self.map(self.cursor_position().await?),
+        };
+        Input::Scroll(point, dir, amount).send().await
     }
 
     async fn cursor_position(&self) -> Result<[i32; 2]> {
@@ -237,25 +190,16 @@ impl DesktopBackend for X11Backend {
 /// without an X server (and without racing on the process environment).
 fn probe_inner(
     has_display: bool,
-    has_xdotool: bool,
     capture: Option<CaptureTool>,
     on_wayland: bool,
 ) -> Result<X11Backend> {
     if !has_display {
         bail!("$DISPLAY is not set — no X11 session to control (headless host?)");
     }
-    if !has_xdotool {
-        bail!("`xdotool` not found on PATH — install it to enable desktop control");
-    }
-    let capture_tool = capture.ok_or_else(|| {
-        anyhow!(
-            "neither `scrot` nor ImageMagick `import` found on PATH — install one to enable screenshots"
-        )
-    })?;
     // On Wayland only a compositor-aware grabber sees real pixels. `scrot`/
     // `import` read the XWayland root and return a black frame with no error,
     // so a model would "look" at nothing and click blind. Refuse up front.
-    if on_wayland && capture_tool != CaptureTool::Spectacle {
+    if on_wayland && capture != Some(CaptureTool::Spectacle) {
         bail!(
             "this is a Wayland session and only X11 screen grabbers (`scrot`/`import`) are \
              installed — they capture a black frame. Install `spectacle` (KDE) to enable \
@@ -263,7 +207,7 @@ fn probe_inner(
         );
     }
     Ok(X11Backend {
-        capture_tool,
+        capture_tool: capture,
         last: Mutex::new(None),
     })
 }
@@ -280,10 +224,8 @@ fn probe_inner(
 /// desktop (spectacle falls back to `xcb_image` then and works fine).
 pub(crate) fn capture_tool_on_path() -> Option<CaptureTool> {
     let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if on_wayland {
-        if on_path("spectacle") {
-            return Some(CaptureTool::Spectacle);
-        }
+    if on_wayland && on_path("spectacle") {
+        return Some(CaptureTool::Spectacle);
     }
     if on_path("scrot") {
         Some(CaptureTool::Scrot)
@@ -316,25 +258,6 @@ fn on_path(bin: &str) -> bool {
             candidate.is_file()
         }
     })
-}
-
-/// X11 button numbers for the mouse buttons.
-fn x_button(b: MouseButton) -> u8 {
-    match b {
-        MouseButton::Left => 1,
-        MouseButton::Middle => 2,
-        MouseButton::Right => 3,
-    }
-}
-
-/// X11 wheel buttons: 4/5 vertical, 6/7 horizontal.
-fn x_scroll_button(dir: ScrollDir) -> &'static str {
-    match dir {
-        ScrollDir::Up => "4",
-        ScrollDir::Down => "5",
-        ScrollDir::Left => "6",
-        ScrollDir::Right => "7",
-    }
 }
 
 /// Grab the screen with `tool`, downscale it to the model's grid, and record
@@ -531,17 +454,11 @@ mod tests {
     /// the model reads when it tries to click on a headless host.
     #[test]
     fn probe_refusals_name_the_missing_piece() {
-        let no_display = probe_inner(false, true, Some(CaptureTool::Scrot), false).unwrap_err();
+        let no_display = probe_inner(false, Some(CaptureTool::Scrot), false).unwrap_err();
         assert!(no_display.to_string().contains("$DISPLAY"), "{no_display}");
 
-        let no_xdotool = probe_inner(true, false, Some(CaptureTool::Scrot), false).unwrap_err();
-        assert!(no_xdotool.to_string().contains("xdotool"), "{no_xdotool}");
-
-        let no_capture = probe_inner(true, true, None, false).unwrap_err();
-        assert!(no_capture.to_string().contains("scrot"), "{no_capture}");
-
-        // All three present → a live backend.
-        let ok = probe_inner(true, true, Some(CaptureTool::Scrot), false).unwrap();
+        assert!(probe_inner(true, None, false).is_ok());
+        let ok = probe_inner(true, Some(CaptureTool::Scrot), false).unwrap();
         assert_eq!(ok.id(), "x11");
     }
 
@@ -549,15 +466,18 @@ mod tests {
     /// skipped the screenshot means display coordinates.
     #[test]
     fn mapping_is_identity_until_a_capture_lands() {
-        let b = probe_inner(true, true, Some(CaptureTool::Scrot), false).unwrap();
+        let b = probe_inner(true, Some(CaptureTool::Scrot), false).unwrap();
         assert_eq!(b.map([100, 200]), [100, 200]);
         assert!(b.last_capture().is_none());
+        assert_eq!(b.normalize([100, 200]), None);
 
         *b.last.lock().unwrap() = Some(Capture {
             display: [3840, 2160],
             image: [1568, 882],
         });
         assert_eq!(b.map([784, 441]), [1920, 1080]);
+        assert_eq!(b.normalize([784, 441]), Some([0.5, 0.5]));
+        assert_eq!(b.normalize([-50, 9999]), Some([0.0, 2159.0 / 2160.0]));
     }
 
     /// The temp capture name must keep a `.png` extension (the capture tool
@@ -569,17 +489,6 @@ mod tests {
         assert_eq!(tmp.parent(), dest.parent());
         assert_eq!(tmp.extension().and_then(|e| e.to_str()), Some("png"));
         assert_ne!(tmp, dest);
-    }
-
-    #[test]
-    fn button_numbers_follow_x11() {
-        assert_eq!(x_button(MouseButton::Left), 1);
-        assert_eq!(x_button(MouseButton::Middle), 2);
-        assert_eq!(x_button(MouseButton::Right), 3);
-        assert_eq!(x_scroll_button(ScrollDir::Up), "4");
-        assert_eq!(x_scroll_button(ScrollDir::Down), "5");
-        assert_eq!(x_scroll_button(ScrollDir::Left), "6");
-        assert_eq!(x_scroll_button(ScrollDir::Right), "7");
     }
 
     /// Exercise the real decode + downscale path with a generated PNG: the
@@ -645,14 +554,12 @@ mod tests {
     #[test]
     fn wayland_with_only_x11_grabbers_is_refused() {
         for tool in [CaptureTool::Scrot, CaptureTool::Import] {
-            let e = probe_inner(true, true, Some(tool), true)
-                .unwrap_err()
-                .to_string();
+            let e = probe_inner(true, Some(tool), true).unwrap_err().to_string();
             assert!(e.contains("Wayland") && e.contains("spectacle"), "{e}");
         }
-        assert!(probe_inner(true, true, Some(CaptureTool::Spectacle), true).is_ok());
+        assert!(probe_inner(true, Some(CaptureTool::Spectacle), true).is_ok());
         // The same grabbers are fine on a real X11 session.
-        assert!(probe_inner(true, true, Some(CaptureTool::Scrot), false).is_ok());
+        assert!(probe_inner(true, Some(CaptureTool::Scrot), false).is_ok());
     }
 
     /// A frame that is black everywhere is a failed grab, reported as one.

@@ -51,6 +51,18 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Fraction of the captured desktop, using the same rounding as input.
+    pub fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
+        if self.image.contains(&0) || self.display.contains(&0) {
+            return None;
+        }
+        let [x, y] = self.map_to_display(point);
+        Some([
+            x as f64 / self.display[0] as f64,
+            y as f64 / self.display[1] as f64,
+        ])
+    }
+
     /// Display pixels per image pixel, x axis.
     fn sx(&self) -> f64 {
         self.display[0].max(1) as f64 / self.image[0].max(1) as f64
@@ -247,6 +259,11 @@ fn expand_home(arg: String) -> String {
 pub trait DesktopBackend: Send + Sync {
     /// Stable id for telemetry/UI (`"x11"`, `"wayland"`, `"none"`).
     fn id(&self) -> &'static str;
+
+    /// Position for a decorative cursor. Never probe the desktop for this.
+    fn normalize(&self, _point: [i32; 2]) -> Option<[f64; 2]> {
+        None
+    }
 
     /// Capture the screen, write a PNG (long edge ≤ [`MAX_EDGE`]) to `dest`,
     /// and remember the scale for the input methods below.

@@ -1,0 +1,145 @@
+//! Application observations and explicitly approved actions. No native handles cross threads.
+use std::sync::Arc;
+
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+
+pub const MAX_NODES: usize = 500;
+pub const MAX_DEPTH: usize = 20;
+pub const MAX_TEXT: usize = 256;
+
+#[async_trait]
+pub trait UiBackend: Send + Sync {
+    async fn apps(&self) -> Result<Vec<UiApp>>;
+    async fn snapshot(&self, app: &str) -> Result<UiSnapshot>;
+    async fn snapshot_window(&self, app: &str, window: Option<u64>) -> Result<UiSnapshot> {
+        if window.is_some() {
+            bail!("window selection unavailable")
+        }
+        self.snapshot(app).await
+    }
+    async fn launch(&self, _app: &str) -> Result<()> {
+        bail!("application launch unavailable")
+    }
+    async fn windows(&self, _app: &str) -> Result<Vec<UiWindow>> {
+        bail!("window enumeration unavailable")
+    }
+    async fn screenshot(&self, _app: &str, _window: Option<u64>) -> Result<WindowImage> {
+        bail!("window capture unavailable")
+    }
+    async fn perform(
+        &self,
+        _request: Request,
+        _cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<()> {
+        bail!("application control unavailable")
+    }
+    fn screen_point(&self, _app: &str, _id: u64, _at: Location) -> Option<ScreenPoint> {
+        None
+    }
+    fn clear(&self) {}
+}
+
+/// A preview belongs to the same native window as the captured location.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenPoint {
+    pub position: [f64; 2],
+    pub window: Option<u64>,
+    pub bounds: [f64; 4],
+    pub active: bool,
+}
+
+pub struct UiWindow {
+    pub id: Option<u64>,
+    pub title: Option<String>,
+}
+
+pub struct WindowImage {
+    pub snapshot_id: u64,
+    pub png: Vec<u8>,
+    pub size: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Location {
+    Element(usize),
+    Pixel([i32; 2]),
+}
+
+pub struct Request {
+    pub app: String,
+    pub snapshot_id: u64,
+    pub action: Action,
+}
+
+pub enum Action {
+    Click(Location, crate::MouseButton, u32),
+    Scroll(Location, crate::ScrollDir, f64),
+    Drag([i32; 2], [i32; 2]),
+    SetValue(usize, String),
+    SelectText(usize, String),
+    Invoke(usize, String),
+    Type(String),
+    Key(String),
+}
+
+pub struct UiApp {
+    pub name: String,
+    pub needs_restart: bool,
+}
+
+pub struct UiSnapshot {
+    pub snapshot_id: u64,
+    pub nodes: Vec<UiNode>,
+    pub truncated: bool,
+}
+
+#[derive(Default)]
+pub struct UiNode {
+    pub index: usize,
+    pub parent: Option<usize>,
+    pub depth: usize,
+    pub role: String,
+    pub name: Option<String>,
+    pub value: Option<String>,
+    pub states: Vec<&'static str>,
+    pub actions: Vec<String>,
+}
+
+impl UiNode {
+    pub fn redact(&mut self, platform_role: &str) {
+        // AXSecureTextField is a subrole that the native library doesn't retain.
+        if [self.role.as_str(), platform_role].iter().any(|role| {
+            let role = role.to_ascii_lowercase();
+            role.contains("password") || role.contains("secure") || role == "axtextfield"
+        }) {
+            self.name = None;
+            self.value = None;
+        }
+    }
+}
+
+pub struct NoneUiBackend(pub String);
+
+#[async_trait]
+impl UiBackend for NoneUiBackend {
+    async fn apps(&self) -> Result<Vec<UiApp>> {
+        bail!("UI inspection unavailable: {}", self.0)
+    }
+    async fn snapshot(&self, _: &str) -> Result<UiSnapshot> {
+        bail!("UI inspection unavailable: {}", self.0)
+    }
+}
+
+pub fn detect_backend() -> Arc<dyn UiBackend> {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    return Arc::new(native::Native::default());
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    Arc::new(NoneUiBackend(format!(
+        "unsupported OS {}",
+        std::env::consts::OS
+    )))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+pub(crate) mod native;

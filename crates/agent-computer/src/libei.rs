@@ -441,6 +441,22 @@ impl DesktopBackend for LibeiBackend {
         "wayland"
     }
 
+    fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
+        let cap = (*self.last.lock().ok()?)?;
+        let normalized = cap.normalize(point)?;
+        // KWin may clamp a combined screenshot into a single pointer region.
+        // Reuse the prepared input mapping without opening a portal here.
+        let Some(Ok(conn)) = CONNECTION.get() else {
+            return Some(normalized);
+        };
+        let region = conn.region_logical;
+        let [x, y] = logical_target(Some(cap), point, region, conn.scale);
+        Some([
+            (x / region[0].max(1.0)) as f64,
+            (y / region[1].max(1.0)) as f64,
+        ])
+    }
+
     async fn screenshot(&self, dest: &Path) -> Result<ScreenshotMeta> {
         x11::capture(self.capture_tool, &self.last, dest).await
     }

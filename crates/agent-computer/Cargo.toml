@@ -13,6 +13,9 @@ async-trait.workspace = true
 # Pure-Rust codecs only (png → flate2/miniz_oxide): the workspace never links C.
 image.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+computer-use-rs = "=0.3.3"
+
 # Capture + synthetic input are per-OS — gated so each backend only links
 # its own API (and so Linux/Windows never pull macOS frameworks).
 #

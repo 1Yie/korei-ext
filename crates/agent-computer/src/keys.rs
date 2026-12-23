@@ -56,8 +56,10 @@ pub(crate) async fn hold_chord<'a>(
 }
 
 /// Release a button or chord on errors and on cancellation at an await point.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) struct Release<F: FnOnce() -> Result<()>>(Option<F>);
 
+#[cfg(any(target_os = "linux", test))]
 impl<F: FnOnce() -> Result<()>> Release<F> {
     pub fn new(release: F) -> Self {
         Self(Some(release))
@@ -68,6 +70,7 @@ impl<F: FnOnce() -> Result<()>> Release<F> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl<F: FnOnce() -> Result<()>> Drop for Release<F> {
     fn drop(&mut self) {
         if let Some(release) = self.0.take() {

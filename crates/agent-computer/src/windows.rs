@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::input::Input;
 use crate::traits::{
     fit_dimensions, Capture, DesktopBackend, MouseButton, ScreenshotMeta, ScrollDir, MAX_EDGE,
 };
@@ -63,6 +64,10 @@ impl DesktopBackend for WindowsBackend {
         "windows"
     }
 
+    fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
+        self.last_capture()?.normalize(point)
+    }
+
     async fn screenshot(&self, dest: &Path) -> Result<ScreenshotMeta> {
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent)
@@ -78,16 +83,13 @@ impl DesktopBackend for WindowsBackend {
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        let [x, y] = self.map(at);
-        move_abs(x, y)?;
-        send_click(button, false)
+        Input::Click(self.map(at), button, 1).send().await
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
-        let [x, y] = self.map(at);
-        move_abs(x, y)?;
-        send_click(MouseButton::Left, false)?;
-        send_click(MouseButton::Left, false)
+        Input::Click(self.map(at), MouseButton::Left, 2)
+            .send()
+            .await
     }
 
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
@@ -96,32 +98,17 @@ impl DesktopBackend for WindowsBackend {
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        let [x1, y1] = self.map(from);
-        let [x2, y2] = self.map(to);
-        move_abs(x1, y1)?;
-        mouse_button(true, MouseButton::Left)?;
-        let release = crate::keys::Release::new(|| mouse_button(false, MouseButton::Left));
-        // A real drag needs intermediate moves so apps that poll see a path,
-        // not a teleport — a couple of steps keeps cheap hover handlers happy.
-        for i in 1..=8 {
-            let x = x1 + (x2 - x1) * i / 8;
-            let y = y1 + (y2 - y1) * i / 8;
-            move_abs(x, y)?;
-            tokio::time::sleep(Duration::from_millis(8)).await;
-        }
-        release.finish()
+        Input::Drag(self.map(from), self.map(to)).send().await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        // SendInput with KEYEVENTF_UNICODE types any UTF-16 char, not just what
-        // the layout maps — better than X11's keysym-only typing.
-        type_unicode(text)
+        Input::Type(text.to_owned()).send().await
     }
 
     async fn key(&self, combo: &str, hold_ms: Option<u64>) -> Result<()> {
+        let Some(ms) = hold_ms else {
+            return Input::Key(combo.to_owned()).send().await;
+        };
         let parts: Vec<&str> = combo
             .split('+')
             .map(str::trim)
@@ -132,7 +119,7 @@ impl DesktopBackend for WindowsBackend {
         }
         crate::keys::hold_chord(
             &parts,
-            Duration::from_millis(hold_ms.unwrap_or_default()),
+            Duration::from_millis(ms),
             |k| key_vk(k, true),
             |k| {
                 let _ = key_vk(k, false);
@@ -142,17 +129,11 @@ impl DesktopBackend for WindowsBackend {
     }
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
-        if let Some(at) = at {
-            self.move_to(at).await?;
-        }
-        let steps = amount.clamp(1, 500);
-        let delta = match dir {
-            ScrollDir::Up => steps,
-            ScrollDir::Down => -steps,
-            ScrollDir::Left => -steps,
-            ScrollDir::Right => steps,
+        let point = match at {
+            Some(point) => self.map(point),
+            None => get_cursor()?,
         };
-        wheel(delta, matches!(dir, ScrollDir::Left | ScrollDir::Right))
+        Input::Scroll(point, dir, amount).send().await
     }
 
     async fn cursor_position(&self) -> Result<[i32; 2]> {
@@ -176,7 +157,7 @@ use windows::Win32::Graphics::Gdi::{
     GetDIBits, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CYSCREEN, WHEEL_DELTA,
+    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CYSCREEN,
 };
 
 /// The primary monitor's physical pixel size — `None` on a truly headless box.
@@ -278,10 +259,7 @@ fn grab_primary(w: i32, h: i32) -> Result<Vec<u8>> {
 
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    SendInput, INPUT, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
 };
 
 /// Absolute pixel move (the whole virtual desktop, so multi-monitor works).
@@ -293,22 +271,6 @@ fn get_cursor() -> Result<[i32; 2]> {
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p) }.map_err(|e| anyhow!("GetCursorPos: {e}"))?;
     Ok([p.x, p.y])
-}
-
-fn mouse_input(dx: i32, dy: i32, flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
-    INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: windows::Win32::UI::Input::KeyboardAndMouse::INPUT_0 {
-            mi: MOUSEINPUT {
-                dx,
-                dy,
-                mouseData: data,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }
 }
 
 fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS, unicode: u16) -> INPUT {
@@ -332,51 +294,6 @@ fn send(inputs: &[INPUT]) -> Result<()> {
         bail!("SendInput injected {sent}/{} events", inputs.len());
     }
     Ok(())
-}
-
-/// Press (`down` = true) or release a mouse button at the current position.
-fn mouse_button(down: bool, b: MouseButton) -> Result<()> {
-    let flag = match (b, down) {
-        (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
-        (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
-        (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
-        (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
-        (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
-        (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
-    };
-    send(&[mouse_input(0, 0, flag, 0)])
-}
-
-fn send_click(b: MouseButton, _double: bool) -> Result<()> {
-    mouse_button(true, b)?;
-    mouse_button(false, b)
-}
-
-fn wheel(delta_notches: i32, horizontal: bool) -> Result<()> {
-    send(&[mouse_input(
-        0,
-        0,
-        if horizontal {
-            MOUSEEVENTF_HWHEEL
-        } else {
-            MOUSEEVENTF_WHEEL
-        },
-        (delta_notches * WHEEL_DELTA as i32) as u32,
-    )])
-}
-
-/// Type a UTF-16 string char-by-char via KEYEVENTF_UNICODE.
-fn type_unicode(text: &str) -> Result<()> {
-    let mut inputs = Vec::with_capacity(text.encode_utf16().count() * 2);
-    for unit in text.encode_utf16() {
-        inputs.push(key_input(VIRTUAL_KEY(0), KEYEVENTF_UNICODE, unit));
-        inputs.push(key_input(
-            VIRTUAL_KEY(0),
-            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-            unit,
-        ));
-    }
-    send(&inputs)
 }
 
 /// Map a key name to a virtual-key code and press/release it.
