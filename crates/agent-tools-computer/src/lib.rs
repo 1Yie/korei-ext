@@ -6,6 +6,7 @@
 
 pub mod computer;
 pub mod screenshot;
+pub mod ui;
 
 #[cfg(test)]
 use agent_capabilities::WorkspaceCtx;
