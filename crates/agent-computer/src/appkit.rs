@@ -7,6 +7,7 @@ use computer_use::{
 use std::sync::OnceLock;
 
 mod hit;
+mod scroll;
 pub(crate) use hit::resolve as resolve_press;
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -123,6 +124,12 @@ impl Backend for GuiBackend {
         self.0.click(t, p, button, count)
     }
     fn scroll(&self, t: InputTarget<'_>, p: Point, dx: f64, dy: f64) -> Result<()> {
+        if matches!(
+            t.delivery,
+            computer_use::Delivery::Background | computer_use::Delivery::FocusedBackground
+        ) {
+            return scroll::send(t, p, dx, dy);
+        }
         self.0.scroll(t, p, dx, dy)
     }
     fn drag(&self, t: InputTarget<'_>, from: Point, to: Point) -> Result<()> {

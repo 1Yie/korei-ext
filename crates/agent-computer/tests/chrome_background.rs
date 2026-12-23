@@ -1,9 +1,9 @@
 //! Opt-in macOS smoke test. Opens one local test tab in an already-running
-//! background Chrome, clicks its button once and checks the resulting title.
+//! background Chrome, checks a single click and a subsequent page scroll via the title.
 #![cfg(target_os = "macos")]
 
 use agent_computer::ui::{detect_backend, Action, Location, Request};
-use agent_computer::MouseButton;
+use agent_computer::{MouseButton, ScrollDir};
 use anyhow::{ensure, Result};
 use computer_use::Computer;
 use std::time::Duration;
@@ -40,9 +40,14 @@ async fn click_once_without_activating_chrome() -> Result<()> {
         &page,
         format!(
             r#"<!doctype html><title>{token}0.</title>
-        <button style="position:fixed;inset:0;background:#21cb64"
+        <body style="height:400vh"><button style="position:fixed;inset:0;background:#21cb64"
         onclick="document.title='{token}'+(++window.clicks)+'.'">Test click</button>
-        <script>window.clicks=0</script>"#
+        <script>
+        window.clicks=0;
+        window.onscroll=()=>{{
+            if (scrollY > innerHeight / 4) document.title='{token}'+window.clicks+'.down';
+        }};
+        </script>"#
         ),
     )?;
     let status = tokio::process::Command::new("/usr/bin/open")
@@ -99,5 +104,30 @@ async fn click_once_without_activating_chrome() -> Result<()> {
                 .is_some_and(|t| t.starts_with(&format!("{token}1.")))),
         "Chrome did not register exactly one click"
     );
+    let shot = ui.screenshot(CHROME, Some(id)).await?;
+    ensure!(shot.size == [w, h], "fixture window resized");
+    ui.perform(
+        Request {
+            app: CHROME.into(),
+            snapshot_id: shot.snapshot_id,
+            action: Action::Scroll(Location::Pixel(at), ScrollDir::Down, 1.0),
+        },
+        None,
+    )
+    .await?;
+    let expected = format!("{token}1.down");
+    tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if ui.windows(CHROME).await?.iter().any(|w| {
+                w.id == Some(id) && w.title.as_ref().is_some_and(|t| t.starts_with(&expected))
+            }) {
+                return Ok::<_, anyhow::Error>(());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("background page did not scroll down by a quarter viewport"))??;
+    assert_eq!(tokio::task::spawn_blocking(foreground).await??, front);
     Ok(())
 }

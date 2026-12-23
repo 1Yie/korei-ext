@@ -150,6 +150,77 @@ impl Binding {
             }
         }
     }
+
+    // A wheel aimed at a text node must scroll the surrounding viewport, not
+    // a "page" measured from the height of the text itself. Prefer an actual
+    // page action on the node or one of its own ancestors; otherwise retain
+    // the point and let the backend use the enclosing scroll area/window size.
+    fn scroll_target(
+        &self,
+        live: &AppState,
+        location: Location,
+        direction: ScrollDirection,
+        pages: f64,
+    ) -> Result<ClickTarget> {
+        let checked = self.checked(live, location)?;
+        let Location::Element(mut index) = location else {
+            return Ok(checked);
+        };
+        let point = self.visible_element_point(live, index)?;
+        if pages.fract() == 0.0 {
+            let action = format!("Scroll {} By Page", direction.as_str());
+            loop {
+                let element = live.element(index).ok_or_else(stale)?;
+                self.checked(live, Location::Element(index))?;
+                if element.action(&action).is_some()
+                    && element.frame.is_some_and(|frame| frame.contains(point))
+                {
+                    return Ok(ClickTarget::Element(index));
+                }
+                // Do not bypass a nested scroller to trigger a page action
+                // on an outer one. The wheel must be delivered at the point.
+                if is_scroll_area(element) {
+                    break;
+                }
+                let Some(parent) = element.parent.filter(|&parent| parent < index) else {
+                    break;
+                };
+                index = parent;
+            }
+        }
+        Ok(ClickTarget::Screen {
+            x: point.x,
+            y: point.y,
+        })
+    }
+
+    fn visible_element_point(&self, live: &AppState, index: usize) -> Result<Point> {
+        self.checked(live, Location::Element(index))?;
+        let element = live.element(index).ok_or_else(stale)?;
+        if element
+            .states
+            .contains(computer_use::ElementStates::OFFSCREEN)
+        {
+            return Err(stale());
+        }
+        let point = element
+            .frame
+            .filter(|frame| !frame.is_empty())
+            .map(|frame| frame.center())
+            .ok_or_else(stale)?;
+        if !self.window.frame.contains(point) {
+            return Err(stale());
+        }
+        Ok(point)
+    }
+}
+
+fn is_scroll_area(element: &Element) -> bool {
+    let role = element.role.to_ascii_lowercase();
+    let platform_role = element.platform_role.to_ascii_lowercase();
+    [role.as_str(), platform_role.as_str()]
+        .iter()
+        .any(|role| role.contains("scroll") && !role.contains("bar"))
 }
 
 fn stale() -> anyhow::Error {
@@ -373,7 +444,10 @@ impl UiBackend for Native {
         tokio::task::spawn_blocking(move || {
             let mut c = computer()?;
             let app = format!("pid:{}", b.pid);
-            let mut opts = options().include_tree(b.image.is_none());
+            // Pixel scrolling also needs the tree: the wheel distance is based
+            // on the scroll area under the point, not just the window size.
+            let mut opts = options()
+                .include_tree(b.image.is_none() || matches!(request.action, Action::Scroll(..)));
             if let Some(id) = b.window.id {
                 opts = opts.window(WindowSelector::Id(id));
             }
@@ -441,13 +515,13 @@ impl UiBackend for Native {
                         c.click(&app, target, opts)?;
                     }
                     Action::Scroll(at, dir, pages) => {
-                        let target = check(at)?;
                         let direction = match dir {
                             crate::ScrollDir::Up => ScrollDirection::Up,
                             crate::ScrollDir::Down => ScrollDirection::Down,
                             crate::ScrollDir::Right => ScrollDirection::Right,
                             crate::ScrollDir::Left => ScrollDirection::Left,
                         };
+                        let target = b.scroll_target(state, at, direction, pages)?;
                         c.scroll_at(&app, target, direction, pages)?;
                     }
                     Action::Drag(from, to) => {
@@ -551,4 +625,225 @@ fn synthetic_focus_checks_are_routed_through_appkit() {
         std::process::id(),
         &Action::SetValue(1, "text".into())
     ));
+}
+
+#[cfg(test)]
+mod targeting_tests {
+    use super::*;
+    use computer_use::{
+        keys::KeyChord, Action as AxAction, Backend, Capture, CaptureRequest, Delivery,
+        ElementData, InputTarget, MouseButton, RawNode,
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Action(usize, String),
+        Click(Point, MouseButton, u32, Delivery),
+        Scroll(Point, f64, f64),
+    }
+
+    struct Fixture {
+        nodes: Vec<RawNode<usize>>,
+        events: Arc<Mutex<Vec<Event>>>,
+        fail_action: std::sync::atomic::AtomicBool,
+    }
+
+    impl Backend for Fixture {
+        type Handle = usize;
+
+        fn list_apps(&self) -> computer_use::Result<Vec<AppInfo>> {
+            Ok(vec![AppInfo::new("Editor").with_pid(7)])
+        }
+
+        fn capture(
+            &self,
+            _: &AppInfo,
+            req: &CaptureRequest,
+        ) -> computer_use::Result<Capture<usize>> {
+            let mut capture = Capture::new(WindowInfo::new(
+                Some(4),
+                None,
+                Rect::new(100., 200., 800., 600.),
+            ));
+            if req.include_tree {
+                capture.nodes = self.nodes.clone();
+            }
+            Ok(capture)
+        }
+
+        fn perform_action(&self, element: &usize, action: &str) -> computer_use::Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Action(*element, action.to_owned()));
+            if self.fail_action.load(Ordering::Relaxed) {
+                return Err(computer_use::Error::Unsupported("fixture refusal".into()));
+            }
+            Ok(())
+        }
+
+        fn set_value(&self, _: &usize, _: &str) -> computer_use::Result<()> {
+            unreachable!()
+        }
+        fn click(
+            &self,
+            target: InputTarget<'_>,
+            point: Point,
+            button: MouseButton,
+            count: u32,
+        ) -> computer_use::Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Click(point, button, count, target.delivery));
+            Ok(())
+        }
+        fn scroll(
+            &self,
+            _: InputTarget<'_>,
+            point: Point,
+            dx: f64,
+            dy: f64,
+        ) -> computer_use::Result<()> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(Event::Scroll(point, dx, dy));
+            Ok(())
+        }
+        fn drag(&self, _: InputTarget<'_>, _: Point, _: Point) -> computer_use::Result<()> {
+            unreachable!()
+        }
+        fn type_text(&self, _: InputTarget<'_>, _: &str) -> computer_use::Result<()> {
+            unreachable!()
+        }
+        fn press_key(&self, _: InputTarget<'_>, _: &KeyChord) -> computer_use::Result<()> {
+            unreachable!()
+        }
+    }
+
+    fn fixture(page_action: bool, primary_action: bool) -> (Computer<Fixture>, Binding) {
+        let node = |handle, parent, role, frame| {
+            let mut data = ElementData::new(role, role);
+            data.frame = Some(frame);
+            RawNode {
+                handle,
+                parent,
+                data,
+            }
+        };
+        let mut nodes = vec![
+            node(0, None, "window", Rect::new(100., 200., 800., 600.)),
+            node(1, Some(0), "scroll area", Rect::new(100., 240., 600., 400.)),
+            node(2, Some(1), "text", Rect::new(120., 260., 80., 20.)),
+        ];
+        if page_action {
+            nodes[1]
+                .data
+                .actions
+                .push(AxAction::new("AXScrollDownByPage", false));
+        }
+        if primary_action {
+            nodes[2].data.actions.push(AxAction::new("AXPress", true));
+        }
+        let mut computer = Computer::with_backend(Fixture {
+            nodes,
+            events: Arc::new(Mutex::new(Vec::new())),
+            fail_action: std::sync::atomic::AtomicBool::new(false),
+        })
+        .delivery(Delivery::FocusedBackground);
+        let state = computer.get_app_state("Editor", &options()).unwrap();
+        let binding = Binding {
+            id: 1,
+            name: "Editor".into(),
+            pid: 7,
+            window: state.window.clone(),
+            active: false,
+            elements: state.elements.iter().map(Identity::from).collect(),
+            focused: None,
+            image: None,
+        };
+        (computer, binding)
+    }
+
+    #[test]
+    fn scroll_uses_containing_viewport_instead_of_text_height() {
+        let (mut computer, binding) = fixture(false, false);
+        let state = computer.state("Editor").unwrap();
+        let point = Point::new(160., 270.);
+        let target = binding
+            .scroll_target(state, Location::Element(2), ScrollDirection::Down, 1.)
+            .unwrap();
+        assert_eq!(
+            target,
+            ClickTarget::Screen {
+                x: point.x,
+                y: point.y
+            }
+        );
+        computer
+            .scroll_at("Editor", target, ScrollDirection::Down, 1.)
+            .unwrap();
+        assert_eq!(
+            *computer.backend().events.lock().unwrap(),
+            vec![Event::Scroll(point, 0., 320.)]
+        );
+    }
+
+    #[test]
+    fn scroll_prefers_the_targets_own_page_action_and_preserves_fractions() {
+        let (mut computer, binding) = fixture(true, false);
+        let state = computer.state("Editor").unwrap();
+        let target = binding
+            .scroll_target(state, Location::Element(2), ScrollDirection::Down, 1.)
+            .unwrap();
+        assert_eq!(target, ClickTarget::Element(1));
+        computer
+            .scroll_at("Editor", target, ScrollDirection::Down, 1.)
+            .unwrap();
+        assert_eq!(
+            *computer.backend().events.lock().unwrap(),
+            vec![Event::Action(1, "AXScrollDownByPage".into())]
+        );
+        let state = computer.state("Editor").unwrap();
+        let target = binding
+            .scroll_target(state, Location::Element(2), ScrollDirection::Down, 0.5)
+            .unwrap();
+        assert_eq!(target, ClickTarget::Screen { x: 160., y: 270. });
+    }
+
+    #[test]
+    fn inner_scroll_area_is_not_skipped_for_an_outer_page_action() {
+        let (computer, mut binding) = fixture(true, false);
+        let mut state = computer.state("Editor").unwrap().clone();
+        // The original scroller is now nested inside a scrollable root.
+        state.elements[0]
+            .actions
+            .push(AxAction::new("AXScrollDownByPage", false));
+        state.elements[1].actions.clear();
+        binding.elements = state.elements.iter().map(Identity::from).collect();
+        let target = binding
+            .scroll_target(&state, Location::Element(2), ScrollDirection::Down, 1.)
+            .unwrap();
+        assert_eq!(target, ClickTarget::Screen { x: 160., y: 270. });
+    }
+
+    #[test]
+    fn pixel_scroll_uses_screenshot_scale_and_area() {
+        let (mut computer, mut binding) = fixture(false, false);
+        binding.image = Some([400, 300]);
+        let state = computer.state("Editor").unwrap();
+        let target = binding
+            .scroll_target(state, Location::Pixel([200, 50]), ScrollDirection::Down, 1.)
+            .unwrap();
+        assert_eq!(target, ClickTarget::Screen { x: 500., y: 300. });
+        computer
+            .scroll_at("Editor", target, ScrollDirection::Down, 1.)
+            .unwrap();
+        assert_eq!(
+            *computer.backend().events.lock().unwrap(),
+            vec![Event::Scroll(Point::new(500., 300.), 0., 320.)]
+        );
+    }
 }
