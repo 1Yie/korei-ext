@@ -15,6 +15,10 @@ pub use sandbox::{SandboxCtx, SandboxLimitsProviderSlot, SandboxLimitsSlot, Sand
 pub mod desktop;
 #[cfg(feature = "desktop")]
 pub use desktop::{DesktopCtx, DesktopSlot};
+#[cfg(feature = "desktop")]
+pub mod ui;
+#[cfg(feature = "desktop")]
+pub use ui::{UiCtx, UiSlot};
 
 use std::sync::Arc;
 
