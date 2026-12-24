@@ -194,6 +194,20 @@ impl Binding {
         })
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    fn element_needs_pointer(&self, live: &AppState, index: usize) -> Result<bool> {
+        self.checked(live, Location::Element(index))?;
+        let needs_pointer = live
+            .element(index)
+            .ok_or_else(stale)?
+            .primary_action()
+            .is_none();
+        if needs_pointer {
+            self.visible_element_point(live, index)?;
+        }
+        Ok(needs_pointer)
+    }
+
     fn visible_element_point(&self, live: &AppState, index: usize) -> Result<Point> {
         self.checked(live, Location::Element(index))?;
         let element = live.element(index).ok_or_else(stale)?;
@@ -221,6 +235,19 @@ fn is_scroll_area(element: &Element) -> bool {
     [role.as_str(), platform_role.as_str()]
         .iter()
         .any(|role| role.contains("scroll") && !role.contains("bar"))
+}
+
+fn click_options(
+    location: Location,
+    button: crate::MouseButton,
+    count: u32,
+    element_needs_pointer: bool,
+) -> ClickOptions {
+    let mut options = ClickOptions::default().button(button.into()).count(count);
+    if matches!(location, Location::Element(_)) && !element_needs_pointer {
+        options = options.method(ClickMethod::Accessibility);
+    }
+    options
 }
 
 fn stale() -> anyhow::Error {
@@ -469,6 +496,19 @@ impl UiBackend for Native {
                     check(Location::Element(i))?;
                 }
             }
+            #[cfg(target_os = "macos")]
+            let element_needs_pointer =
+                if let Action::Click(Location::Element(index), crate::MouseButton::Left, 1) =
+                    request.action
+                {
+                    let needs_pointer = b.element_needs_pointer(state, index)?;
+                    if needs_pointer {
+                        crate::macos::input_access()?;
+                    }
+                    needs_pointer
+                } else {
+                    false
+                };
             // Resolve the click on the worker, before queuing any pointer event.
             // AXPress and a simulated click are mutually exclusive, even on error.
             #[cfg(target_os = "macos")]
@@ -496,7 +536,9 @@ impl UiBackend for Native {
                 }
             }
             #[cfg(target_os = "macos")]
-            let main = requires_appkit(b.pid, &request.action);
+            let main = requires_appkit(b.pid, &request.action) || element_needs_pointer;
+            #[cfg(not(target_os = "macos"))]
+            let element_needs_pointer = false;
             let deliver = move || -> Result<()> {
                 if lifetime.is_closed()
                     || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
@@ -508,10 +550,9 @@ impl UiBackend for Native {
                 match request.action {
                     Action::Click(at, button, count) => {
                         let target = check(at)?;
-                        let mut opts = ClickOptions::default().button(button.into()).count(count);
-                        if matches!(at, Location::Element(_)) {
-                            opts = opts.method(ClickMethod::Accessibility);
-                        }
+                        // Auto is selected only before any action is attempted.
+                        // It never retries an AX action after an error.
+                        let opts = click_options(at, button, count, element_needs_pointer);
                         c.click(&app, target, opts)?;
                     }
                     Action::Scroll(at, dir, pages) => {
@@ -632,7 +673,7 @@ mod targeting_tests {
     use super::*;
     use computer_use::{
         keys::KeyChord, Action as AxAction, Backend, Capture, CaptureRequest, Delivery,
-        ElementData, InputTarget, MouseButton, RawNode,
+        ElementData, ElementStates, InputTarget, MouseButton, RawNode,
     };
     use std::sync::Arc;
 
@@ -811,6 +852,69 @@ mod targeting_tests {
             .scroll_target(state, Location::Element(2), ScrollDirection::Down, 0.5)
             .unwrap();
         assert_eq!(target, ClickTarget::Screen { x: 160., y: 270. });
+    }
+
+    #[test]
+    fn pointer_fallback_requires_a_fresh_visible_element() {
+        let (computer, binding) = fixture(false, false);
+        let mut state = computer.state("Editor").unwrap().clone();
+        assert!(binding.element_needs_pointer(&state, 2).unwrap());
+        state.elements[2].states.insert(ElementStates::OFFSCREEN);
+        assert!(binding.element_needs_pointer(&state, 2).is_err());
+        state.elements[2].states = ElementStates::DISABLED;
+        assert!(binding.element_needs_pointer(&state, 2).is_err());
+        state.elements[2].states = ElementStates::empty();
+        state.elements[2].frame = Some(Rect::new(2000., 2000., 20., 20.));
+        assert!(binding.element_needs_pointer(&state, 2).is_err());
+
+        let (computer, binding) = fixture(false, true);
+        assert!(!binding
+            .element_needs_pointer(computer.state("Editor").unwrap(), 2)
+            .unwrap());
+    }
+
+    #[test]
+    fn click_dispatches_exactly_one_accessibility_or_background_action() {
+        for (primary, expected) in [
+            (true, Event::Action(2, "AXPress".into())),
+            (
+                false,
+                Event::Click(
+                    Point::new(160., 270.),
+                    MouseButton::Left,
+                    1,
+                    Delivery::FocusedBackground,
+                ),
+            ),
+        ] {
+            let (mut computer, binding) = fixture(false, primary);
+            let state = computer.state("Editor").unwrap();
+            let at = Location::Element(2);
+            let needs_pointer = binding.element_needs_pointer(state, 2).unwrap();
+            let target = binding.checked(state, at).unwrap();
+            let opts = click_options(at, crate::MouseButton::Left, 1, needs_pointer);
+            computer.click("Editor", target, opts).unwrap();
+            assert_eq!(*computer.backend().events.lock().unwrap(), vec![expected]);
+        }
+    }
+
+    #[test]
+    fn failed_accessibility_click_never_retries_as_pointer_input() {
+        let (mut computer, binding) = fixture(false, true);
+        computer
+            .backend()
+            .fail_action
+            .store(true, Ordering::Relaxed);
+        let state = computer.state("Editor").unwrap();
+        let at = Location::Element(2);
+        let target = binding.checked(state, at).unwrap();
+        let needs_pointer = binding.element_needs_pointer(state, 2).unwrap();
+        let opts = click_options(at, crate::MouseButton::Left, 1, needs_pointer);
+        assert!(computer.click("Editor", target, opts).is_err());
+        assert_eq!(
+            *computer.backend().events.lock().unwrap(),
+            vec![Event::Action(2, "AXPress".into())]
+        );
     }
 
     #[test]
