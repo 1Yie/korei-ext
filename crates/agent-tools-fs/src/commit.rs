@@ -62,43 +62,68 @@ pub trait WriteObserver: Send + Sync {
 ///
 /// All-or-nothing on the pre-image: the preview was computed against each file
 /// as it was *then*, so `verify` re-reads every path and abandons the whole
-/// commit if any moved while the approval card was open — a multi-file patch
-/// is never left half-applied.
+/// commit if any moved while the approval card was open. Later I/O failures
+/// trigger best-effort recovery; this is not a crash-atomic transaction.
 pub fn commit_writes<C: WorkspaceCtx>(
-    writes: Vec<FileWrite<C>>,
+    mut writes: Vec<FileWrite<C>>,
     observer: Option<Arc<dyn WriteObserver>>,
 ) -> Option<Commit> {
     if writes.is_empty() {
         return None;
     }
+    // A move is staged as delete + create. Never delete before writing the copy.
+    writes.sort_by_key(|w| w.op == WriteOp::Delete);
     let writes = Arc::new(writes);
     let checking = writes.clone();
     let verify = move || verify_writes(&checking);
     let apply = async move {
         tokio::task::spawn_blocking(move || {
             verify_writes(&writes)?;
-            for w in writes.iter() {
-                let content = match w.op {
-                    WriteOp::Write => Some(w.content.as_slice()),
-                    WriteOp::Delete => None,
-                };
-                w.target
-                    .apply(content, w.auto_mkdir)
-                    .map_err(|e| format!("write failed for {}: {e}", w.target.path().display()))?;
-                if let Some(observer) = &observer {
-                    observer.on_write(
-                        w.target.path().to_path_buf(),
-                        w.target.before().map(<[u8]>::to_vec),
-                        content.map_or_else(Vec::new, <[u8]>::to_vec),
-                    );
+            for (index,w) in writes.iter().enumerate() {
+                if let Err(e) = w.target.apply(w.after(), w.auto_mkdir) {
+                    let mut error = format!("write failed for {}: {e}; check failing path for partial changes; {} unattempted", w.target.path().display(), writes.len()-index-1);
+                    let mut keep_copies = false;
+                    for done in writes[..index].iter().rev() {
+                        let path = done.target.path().display();
+                        if keep_copies && done.target.before().is_none() {
+                            error.push_str(&format!("; retained copy {path}"));
+                            done.report(observer.as_deref());
+                            continue;
+                        }
+                        match done.target.restore_if_unchanged(done.after()) {
+                            Ok(()) => error.push_str(&format!("; restored {path}")),
+                            Err(reason) => {
+                                keep_copies = true;
+                                error.push_str(&format!("; rollback failed for {path}: {reason}"));
+                            }
+                        }
+                    }
+                    return Err(error);
                 }
             }
+            for w in writes.iter() { w.report(observer.as_deref()); }
             Ok(())
         })
         .await
         .map_err(|e| format!("file commit task: {e}"))?
     };
     Some(Commit::new(apply).verified(verify))
+}
+
+impl<C: WorkspaceCtx> FileWrite<C> {
+    fn after(&self) -> Option<&[u8]> {
+        (self.op == WriteOp::Write).then_some(self.content.as_slice())
+    }
+
+    fn report(&self, observer: Option<&dyn WriteObserver>) {
+        if let Some(observer) = observer {
+            observer.on_write(
+                self.target.path().to_path_buf(),
+                self.target.before().map(<[u8]>::to_vec),
+                self.after().unwrap_or_default().to_vec(),
+            );
+        }
+    }
 }
 
 fn verify_writes<C: WorkspaceCtx>(writes: &[FileWrite<C>]) -> Result<(), String> {
@@ -177,6 +202,54 @@ mod tests {
         let got = seen.0.lock().unwrap();
         assert_eq!(got[0], (a, Some(b"old".to_vec()), b"new".to_vec()));
         assert_eq!(got[1], (b, None, b"fresh".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn failed_destination_restores_edits_and_keeps_move_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let edit = root.join("edit");
+        let copy = root.join("copy");
+        std::fs::write(&src, "src").unwrap();
+        std::fs::write(&edit, "old").unwrap();
+        let seen = Arc::new(Seen::default());
+        let commit = commit_writes(
+            vec![
+                FileWrite {
+                    target: target(&src),
+                    content: vec![],
+                    op: WriteOp::Delete,
+                    auto_mkdir: false,
+                },
+                FileWrite::write(target(&edit), b"changed".to_vec()),
+                FileWrite::write(target(&copy), b"new".to_vec()),
+                FileWrite::write(target(&root.join("missing/dest")), b"src".to_vec()),
+            ],
+            Some(seen.clone()),
+        )
+        .unwrap();
+        (commit.verify)().unwrap();
+        let err = commit.apply.await.unwrap_err();
+        assert!(
+            err.contains("1 unattempted") && err.contains("restored"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&src).unwrap(), b"src");
+        assert_eq!(std::fs::read(&edit).unwrap(), b"old");
+        assert!(!copy.exists());
+        assert!(seen.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rollback_preserves_intervening_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().canonicalize().unwrap().join("edit");
+        let staged = target(&path);
+        staged.apply(Some(b"ours"), false).unwrap();
+        std::fs::write(&path, b"user").unwrap();
+        assert!(staged.restore_if_unchanged(Some(b"ours")).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"user");
     }
 
     /// K1: the preview was computed against the files as they were. If one moved

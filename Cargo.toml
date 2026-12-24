@@ -28,10 +28,10 @@ grep-matcher = "0.1"
 libc = "0.2.189"
 
 # The kernel's contracts, from the korei repository.
-agent-llm-core = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
-agent-tool = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
-agent-ipc = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
-agent-kernel = { git = "https://github.com/1Yie/korei.git", rev = "25c899992f08abd4926b5c69261cea394d0203a3" }
+agent-llm-core = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
+agent-tool = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
+agent-ipc = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
+agent-kernel = { git = "https://github.com/1Yie/korei.git", rev = "beb64f70307689b322cc698730b924896ad03b27" }
 
 [profile.dev]
 panic = "unwind"       # tests need unwinding; debug UX needs backtraces

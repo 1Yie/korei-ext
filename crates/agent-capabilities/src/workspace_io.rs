@@ -350,6 +350,16 @@ pub struct WorkspaceWrite<C> {
 }
 
 impl<C: WorkspaceCtx> WorkspaceWrite<C> {
+    /// Reverse a completed write through the same view and lease. Never overwrite
+    /// an intervening edit or follow a redirected destination during recovery.
+    pub fn restore_if_unchanged(&self, written: Option<&[u8]>) -> Result<(), ToolError> {
+        let current = self.view.stage_write(&self.path)?;
+        if current.path != self.path || current.before() != written {
+            return Err(failed("destination changed after write; refusing rollback"));
+        }
+        current.apply(self.before(), false)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

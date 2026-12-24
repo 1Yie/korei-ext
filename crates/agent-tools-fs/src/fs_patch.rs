@@ -1,7 +1,7 @@
 //! `fuzzy_patch` — search/replace blocks, never diffs, never rewrites.
 //!
 //! Match pipeline, ordered, first success wins:
-//! 1. Normalize `\r\n`→`\n` on source and both blocks.
+//! 1. Normalize `\r\n`→`\n` for matching only; splice into the original bytes.
 //! 2. Exact match: 1 hit applies; >1 errors with guidance; 0 falls through.
 //! 3. Per-line whitespace-tolerant match.
 //! 4. Last resort: sliding-window similarity ≥0.9, flagged in the result so the
@@ -20,6 +20,8 @@ use agent_capabilities::WorkspaceCtx;
 use agent_tool::{schema_for, Args, ToolError, ToolResult, ToolSpec};
 
 const FUZZY_THRESHOLD: f64 = 0.9;
+const MIN_SCORE_GAP: f64 = 0.02;
+const MAX_WINDOW_WORK: usize = 16_000_000;
 
 #[derive(Debug, serde::Serialize, Deserialize, schemars::JsonSchema)]
 struct FuzzyPatchArgs {
@@ -86,16 +88,40 @@ async fn exec<C: WorkspaceCtx>(args: Args, ctx: Arc<C>) -> Result<ToolResult, To
     let parsed: FuzzyPatchArgs = serde_json::from_value(args)
         .map_err(|e| ToolError::Args(format!("fuzzy_patch args: {e}")))?;
     let io = ctx.workspace_io()?;
-    let path = parsed.path.clone();
-    let target = tokio::task::spawn_blocking(move || io.stage_write(std::path::Path::new(&path)))
-        .await
-        .map_err(|e| ToolError::Failed(format!("patch read task: {e}")))??;
-    let source = std::str::from_utf8(
-        target
-            .before()
-            .ok_or_else(|| ToolError::Failed("file does not exist".into()))?,
-    )
-    .map_err(|e| ToolError::Failed(format!("file is not UTF-8: {e}")))?;
+    tokio::task::spawn_blocking(move || {
+        let target = io.stage_write(std::path::Path::new(&parsed.path))?;
+        let res = prepare(target.before(), &parsed)?;
+        let mut content = format!("patched {} (line {})", parsed.path, res.match_line);
+        if res.matched_fuzzily {
+            content.push_str(" — matched approximately, review carefully");
+        }
+        content.push_str("\n\n");
+        content.push_str(&res.unified_diff);
+
+        // Only stage the change; the engine commits after approval.
+        Ok(ToolResult {
+            content,
+            ui_type: Some("diff"),
+            fuzzy: res.matched_fuzzily,
+            commit: crate::commit::commit_writes(
+                vec![crate::commit::FileWrite::write(
+                    target,
+                    res.patched_content.into_bytes(),
+                )],
+                ctx.service::<crate::commit::WriteObserverSlot>()
+                    .map(|s| s.0.clone()),
+            ),
+            images: Vec::new(),
+        })
+    })
+    .await
+    .map_err(|e| ToolError::Failed(format!("patch task: {e}")))?
+}
+
+fn prepare(before: Option<&[u8]>, parsed: &FuzzyPatchArgs) -> Result<PatchResult, ToolError> {
+    let source =
+        std::str::from_utf8(before.ok_or_else(|| ToolError::Failed("file does not exist".into()))?)
+            .map_err(|e| ToolError::Failed(format!("file is not UTF-8: {e}")))?;
 
     // Tier 5 first: drift check precedes any matching work.
     if let Some(expected) = &parsed.expected_hash {
@@ -107,38 +133,7 @@ async fn exec<C: WorkspaceCtx>(args: Args, ctx: Arc<C>) -> Result<ToolResult, To
         }
     }
 
-    let res = apply(&source, &parsed.search, &parsed.replace)?;
-
-    // The tool does not write — it returns the change as a staged `Commit`
-    // and the ENGINE applies it after the permission decision. This makes the
-    // side effect explicit, keeps the fuzzy flag honest on the approval card,
-    // and lets the host record the hunk in one step (no read-after-write to
-    // reconstruct what changed).
-    let mut content = String::new();
-    content.push_str(&format!(
-        "patched {} (line {})",
-        parsed.path, res.match_line
-    ));
-    if res.matched_fuzzily {
-        content.push_str(" — matched approximately, review carefully");
-    }
-    content.push_str("\n\n");
-    content.push_str(&res.unified_diff);
-
-    Ok(ToolResult {
-        content,
-        ui_type: Some("diff"),
-        fuzzy: res.matched_fuzzily,
-        commit: crate::commit::commit_writes(
-            vec![crate::commit::FileWrite::write(
-                target,
-                res.patched_content.into_bytes(),
-            )],
-            ctx.service::<crate::commit::WriteObserverSlot>()
-                .map(|s| s.0.clone()),
-        ),
-        images: Vec::new(),
-    })
+    apply(source, &parsed.search, &parsed.replace)
 }
 
 /// Pure match+apply — testable without IO. Returns `Err` with a
@@ -154,56 +149,75 @@ pub fn apply(source: &str, search: &str, replace: &str) -> Result<PatchResult, T
         ));
     }
 
-    // Tier 2: exact.
-    let hits: Vec<usize> = norm_src
-        .match_indices(&norm_search)
-        .map(|(i, _)| i)
-        .collect();
-    let (patched, match_byte, fuzzy) = match hits.len() {
-        1 => (
-            norm_src.replacen(&norm_search, &norm_replace, 1),
-            hits[0],
-            false,
-        ),
-        n if n > 1 => {
-            return Err(ToolError::Failed(format!(
-            "search block matched {n} locations — add surrounding context lines to make it unique"
-        )))
+    let (range, fuzzy) = if let Some(start) = norm_src.find(&norm_search) {
+        // rfind also catches overlapping hits ("aa" in "aaa").
+        if norm_src.rfind(&norm_search) != Some(start) {
+            return Err(ambiguous("exact"));
         }
-        _ => {
-            // Tier 3: whitespace-tolerant line match.
-            match whitespace_match(&norm_src, &norm_search) {
-                WsMatch::Unique(byte_off, len) => {
-                    let mut s = norm_src.clone();
-                    s.replace_range(byte_off..byte_off + len, &norm_replace);
-                    (s, byte_off, false)
-                }
-                WsMatch::Ambiguous(n) => {
-                    return Err(ToolError::Failed(format!(
-                        "search block matched {n} locations (whitespace-normalized) — add surrounding context lines"
-                    )))
-                }
-                WsMatch::None => {
-                    // Tier 4: fuzzy sliding window ≥0.9.
-                    match fuzzy_match(&norm_src, &norm_search) {
-                        Some((byte_off, len, _score)) => {
-                            let mut s = norm_src.clone();
-                            s.replace_range(byte_off..byte_off + len, &norm_replace);
-                            (s, byte_off, true)
-                        }
-                        None => {
-                            return Err(ToolError::Failed(
-                                "search block not found — check indentation/content against smart_read output".into(),
-                            ))
-                        }
-                    }
-                }
-            }
+        let line = norm_src[..start].rfind('\n').map_or(0, |i| i + 1);
+        let prefix = &norm_src[line..start];
+        let end = start + norm_search.len();
+        // Don't duplicate indentation when the exact substring begins inside it.
+        if prefix.trim().is_empty()
+            && !norm_search.trim().is_empty()
+            && (end == norm_src.len()
+                || norm_src[end..].starts_with('\n')
+                || norm_search.contains('\n'))
+        {
+            (line..end, false)
+        } else {
+            (start..end, false)
         }
+    } else {
+        fallback(&norm_src, &norm_search)?
     };
-
-    let match_line = norm_src[..match_byte].matches('\n').count() + 1;
-    let unified_diff = unified_diff(&norm_src, &patched);
+    let actual = &norm_src[range.clone()];
+    let replacement = if actual == norm_search {
+        norm_replace
+    } else {
+        reindent(actual, &norm_search, &norm_replace)?
+    };
+    // A line-based fallback may match an unterminated last line. Don't
+    // synthesize the delimiter that was absent from the original match.
+    let replacement = if norm_search.ends_with('\n') && !actual.ends_with('\n') {
+        replacement.strip_suffix('\n').unwrap_or(&replacement)
+    } else {
+        &replacement
+    };
+    let match_line = norm_src[..range.start].matches('\n').count() + 1;
+    // Translate normalized offsets only; preserve all bytes outside the edit.
+    let raw_offset = |offset: usize| {
+        let mut raw = offset;
+        for (i, _) in source.match_indices("\r\n") {
+            if i >= raw {
+                break;
+            }
+            raw += 1;
+        }
+        raw
+    };
+    let start = raw_offset(range.start);
+    let end = raw_offset(range.end);
+    let mut endings = source[start..]
+        .split_inclusive('\n')
+        .filter(|s| s.ends_with('\n'));
+    let mut crlf = source[..start]
+        .rfind('\n')
+        .is_some_and(|i| source[..i].ends_with('\r'));
+    let mut patched = source[..start].to_owned();
+    for part in replacement.split_inclusive('\n') {
+        if let Some(body) = part.strip_suffix('\n') {
+            if let Some(old) = endings.next() {
+                crlf = old.ends_with("\r\n");
+            }
+            patched.push_str(body);
+            patched.push_str(if crlf { "\r\n" } else { "\n" });
+        } else {
+            patched.push_str(part);
+        }
+    }
+    patched.push_str(&source[end..]);
+    let unified_diff = unified_diff(source, &patched);
     Ok(PatchResult {
         patched_content: patched,
         unified_diff,
@@ -212,74 +226,135 @@ pub fn apply(source: &str, search: &str, replace: &str) -> Result<PatchResult, T
     })
 }
 
-enum WsMatch {
-    Unique(usize, usize),
-    Ambiguous(usize),
-    None,
+fn ambiguous(tier: &str) -> ToolError {
+    ToolError::Failed(format!(
+        "ambiguous search: matched 2 locations or more ({tier}) — add surrounding context lines"
+    ))
 }
 
-/// Tier 3: find a run of source lines whose per-line trimmed text equals the
-/// search block's trimmed lines.
-fn whitespace_match(src: &str, search: &str) -> WsMatch {
-    let src_lines: Vec<&str> = src.lines().collect();
-    let needle: Vec<&str> = search.lines().map(|l| l.trim()).collect();
-    if needle.is_empty() || needle.len() > src_lines.len() {
-        return WsMatch::None;
+fn indent(s: &str) -> &str {
+    &s[..s.len() - s.trim_start_matches([' ', '\t']).len()]
+}
+
+fn reindent(actual: &str, search: &str, replace: &str) -> Result<String, ToolError> {
+    let unsafe_indent =
+        || ToolError::Failed("ambiguous indentation — use exact source indentation".into());
+    let mut pairs = actual
+        .lines()
+        .zip(search.lines())
+        .filter(|(a, b)| !a.trim().is_empty() || !b.trim().is_empty());
+    let Some((first, wanted)) = pairs.next() else {
+        return Ok(replace.to_owned());
+    };
+    let (to, from) = (indent(first), indent(wanted));
+    // Only shift a whole block when all lines agree on the relative indent.
+    for (a, b) in pairs {
+        if to == from && indent(a) == indent(b) {
+            continue;
+        }
+        let relative = indent(a).strip_prefix(to);
+        if relative.is_none() || relative != indent(b).strip_prefix(from) {
+            return Err(unsafe_indent());
+        }
     }
-    let mut matches = Vec::new();
-    'outer: for start in 0..=src_lines.len() - needle.len() {
-        for (k, want) in needle.iter().enumerate() {
-            if src_lines[start + k].trim() != *want {
-                continue 'outer;
+    if to == from
+        || replace
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .is_some_and(|l| indent(l) == to)
+    {
+        return Ok(replace.to_owned());
+    }
+    let mut result = String::new();
+    for line in replace.split_inclusive('\n') {
+        if !line.trim().is_empty() {
+            let rest = line.strip_prefix(from).ok_or_else(unsafe_indent)?;
+            if result.len().saturating_add(to.len()) > MAX_WINDOW_WORK {
+                return Err(unsafe_indent());
             }
+            result.push_str(to);
+            result.push_str(rest);
+        } else {
+            result.push_str(line);
         }
-        matches.push(start);
     }
-    match matches.len() {
-        0 => WsMatch::None,
-        1 => {
-            let start = matches[0];
-            let byte_off = src_lines[..start].iter().map(|l| l.len() + 1).sum();
-            let byte_len: usize = src_lines[start..start + needle.len()]
-                .iter()
-                .map(|l| l.len() + 1)
-                .sum::<usize>()
-                .saturating_sub(1);
-            WsMatch::Unique(byte_off, byte_len)
-        }
-        n => WsMatch::Ambiguous(n),
-    }
+    Ok(result)
 }
 
-/// Tier 4: sliding-window similarity on line granularity.
-fn fuzzy_match(src: &str, search: &str) -> Option<(usize, usize, f64)> {
-    let src_lines: Vec<&str> = src.lines().collect();
-    let needle_lines: Vec<&str> = search.lines().collect();
-    if needle_lines.is_empty() || src_lines.is_empty() {
-        return None;
+fn fallback(src: &str, search: &str) -> Result<(std::ops::Range<usize>, bool), ToolError> {
+    let missing = || {
+        ToolError::Failed("search block not found — check content against smart_read output".into())
+    };
+    let budget =
+        || ToolError::Failed("matching budget exceeded — use a smaller exact search block".into());
+    let needle = search.strip_suffix('\n').unwrap_or(search);
+    let w = search.split_inclusive('\n').count();
+    let count = src.split_inclusive('\n').count();
+    if w > count || needle.trim().is_empty() {
+        return Err(missing());
     }
-    let w = needle_lines.len();
-    let mut best: Option<(usize, f64)> = None;
-    for start in 0..=src_lines.len().saturating_sub(w) {
-        let window = src_lines[start..start + w].join("\n");
-        // Char-level normalized Levenshtein — line-ratio undercounts partial
-        // line drift, which is exactly what fuzzy matching exists to absorb.
-        let score = strsim::normalized_levenshtein(search, &window);
-        if best.map(|(_, s)| score > s).unwrap_or(true) {
-            best = Some((start, score));
+    if count > 500_000 || search.len() > 1_000_000 {
+        return Err(budget());
+    }
+    let mut offsets = vec![0];
+    offsets.extend(src.match_indices('\n').map(|(i, _)| i + 1));
+    if !src.ends_with('\n') {
+        offsets.push(src.len());
+    }
+    let windows = (0..=count - w).map(|i| {
+        let end = offsets[i + w];
+        offsets[i]..end - usize::from(src.as_bytes()[end - 1] == b'\n')
+    });
+    let mut remaining = MAX_WINDOW_WORK;
+    let mut unique = None;
+    for range in windows.clone() {
+        remaining = remaining
+            .checked_sub(range.len() + needle.len())
+            .ok_or_else(budget)?;
+        let block = &src[range.clone()];
+        if block
+            .split('\n')
+            .map(str::trim)
+            .eq(needle.split('\n').map(str::trim))
+            && unique.replace(range).is_some()
+        {
+            return Err(ambiguous("whitespace-normalized"));
         }
     }
-    let (start, score) = best?;
-    if score < FUZZY_THRESHOLD {
-        return None;
+    // Consume a final delimiter only when requested and actually present.
+    let finish = |mut range: std::ops::Range<usize>, fuzzy| {
+        if search.ends_with('\n') && range.end < src.len() {
+            range.end += 1;
+        }
+        Ok((range, fuzzy))
+    };
+    if let Some(range) = unique {
+        return finish(range, false);
     }
-    let byte_off = src_lines[..start].iter().map(|l| l.len() + 1).sum();
-    let byte_len: usize = src_lines[start..start + w]
-        .iter()
-        .map(|l| l.len() + 1)
-        .sum::<usize>()
-        .saturating_sub(1);
-    Some((byte_off, byte_len, score))
+
+    // Byte products conservatively bound character edit-distance cells.
+    // Never accept an early winner if later windows cannot be checked.
+    let mut best = None;
+    let (mut top, mut second) = (0.0_f64, 0.0_f64);
+    for range in windows {
+        let work = range.len().saturating_mul(needle.len());
+        remaining = remaining.checked_sub(work).ok_or_else(budget)?;
+        let score = strsim::normalized_levenshtein(needle, &src[range.clone()]);
+        if score > top {
+            second = top;
+            top = score;
+            best = Some(range);
+        } else {
+            second = second.max(score);
+        }
+    }
+    if top < FUZZY_THRESHOLD {
+        return Err(missing());
+    }
+    if top - second <= MIN_SCORE_GAP + f64::EPSILON {
+        return Err(ambiguous("similar scores"));
+    }
+    finish(best.ok_or_else(missing)?, true)
 }
 
 /// `similar`-generated unified diff for the approval card.
@@ -330,7 +405,66 @@ mod tests {
         let src = "fn a() {\n        old();\n}\n";
         // search has different indentation than source
         let r = apply(src, "  old();", "        new();").unwrap();
-        assert!(r.patched_content.contains("new();"));
+        assert_eq!(r.patched_content, "fn a() {\n        new();\n}\n");
+    }
+
+    #[test]
+    fn oversized_window_is_not_found() {
+        for src in ["", "a", "a\nb\n"] {
+            assert!(apply(src, "a\nb\nc", "x")
+                .unwrap_err()
+                .to_string()
+                .contains("not found"));
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_and_whitespace_duplicates() {
+        assert!(apply("aaa", "aa", "x").is_err());
+        assert!(apply(" a\n\ta\n", "   a", "x").is_err());
+    }
+
+    #[test]
+    fn rejects_ties_and_close_runners_up_in_either_order() {
+        let base = "a".repeat(60);
+        for (a, b) in [("ab", "ac"), ("ab", "cd"), ("cd", "ab")] {
+            let src = format!("{base}{a}\n{base}{b}");
+            let err = apply(&src, &format!("{base}aa"), "x").unwrap_err();
+            assert!(err.to_string().contains("ambiguous"));
+        }
+    }
+
+    #[test]
+    fn preserves_local_endings_and_relative_indent() {
+        let src = "头\n\told  \r\n\t  body\r\n尾";
+        let r = apply(src, "old\n  body\n", "new\n  extra\n  body\n").unwrap();
+        assert_eq!(
+            r.patched_content,
+            "头\n\tnew\r\n\t  extra\r\n\t  body\r\n尾"
+        );
+        assert_eq!(r.match_line, 2);
+        assert_eq!(
+            apply(src, "尾", "end").unwrap().patched_content,
+            "头\n\told  \r\n\t  body\r\nend"
+        );
+    }
+
+    #[test]
+    fn fuzzy_consumes_only_one_terminator() {
+        let r = apply("abcdefghijklX\r\nnext", "abcdefghijkly\n", "done\n").unwrap();
+        assert!(r.matched_fuzzily);
+        assert_eq!(r.patched_content, "done\r\nnext");
+        let r = apply("abcdefghijklX", "abcdefghijkly\n", "done\n").unwrap();
+        assert_eq!(r.patched_content, "done");
+    }
+
+    #[test]
+    fn exhausted_budget_refuses_partial_winner_but_not_exact() {
+        let first = "a".repeat(100);
+        let src = format!("{first}x\n{}", "b".repeat(200_000));
+        let err = apply(&src, &format!("{first}y"), "x").unwrap_err();
+        assert!(err.to_string().contains("budget"));
+        assert!(apply(&src, &first, "x").is_ok());
     }
 
     #[test]

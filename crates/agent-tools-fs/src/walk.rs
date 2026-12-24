@@ -209,10 +209,36 @@ fn load_rules<C: WorkspaceCtx>(
     rules: &mut Rules,
 ) -> Result<(), ToolError> {
     let marker = dir.join(".git");
-    // require_git(false) does not follow gitdir files to an external exclude file.
-    if io.read_ignore_config(&marker)?.is_none() {
-        load_rule(io, dir, &marker.join("info/exclude"), &mut rules.exclude)?;
+    // Worktrees store a gitdir pointer and share info/exclude via commondir.
+    // Check each indirection against the trusted origin before reading Host files.
+    let mut git = marker.clone();
+    if let Some(bytes) = io.read_ignore_config(&marker)? {
+        let gitdir = |data: &[u8]| -> Result<Option<PathBuf>, ToolError> {
+            Ok(std::str::from_utf8(data)
+                .ok()
+                .and_then(|s| s.lines().next())
+                .and_then(|s| s.strip_prefix("gitdir: "))
+                .filter(|p| !p.is_empty())
+                .map(|p| dir.join(p)))
+        };
+        if let Some(path) = gitdir(&bytes)? {
+            git = check_reference(io, &marker, path, gitdir)?;
+            let common = git.join("commondir");
+            if let Some(data) = io.read_ignore_config(&common)? {
+                let select = |b: &[u8]| -> Result<Option<PathBuf>, ToolError> {
+                    Ok(std::str::from_utf8(b)
+                        .ok()
+                        .and_then(|s| s.lines().next())
+                        .filter(|p| !p.is_empty())
+                        .map(|p| git.join(p)))
+                };
+                if let Some(path) = select(&data)? {
+                    git = check_reference(io, &common, path, select)?;
+                }
+            }
+        }
     }
+    load_rule(io, dir, &git.join("info/exclude"), &mut rules.exclude)?;
     load_rule(io, dir, &dir.join(".gitignore"), &mut rules.git)?;
     load_rule(io, dir, &dir.join(".ignore"), &mut rules.ignore)
 }

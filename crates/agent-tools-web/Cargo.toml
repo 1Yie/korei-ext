@@ -14,6 +14,8 @@ schemars.workspace = true
 tokio.workspace = true
 reqwest.workspace = true
 htmd.workspace = true
+encoding_rs = "0.8"
+html5ever = "0.40"
 
 [features]
 sandbox = ["agent-capabilities/sandbox"]

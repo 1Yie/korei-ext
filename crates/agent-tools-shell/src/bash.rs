@@ -124,7 +124,20 @@ async fn exec<C: WorkspaceCtx + SandboxCtx>(
         );
     }
     content.push_str(&fold_output(&raw));
-    Ok(ToolResult::text(content))
+    Ok(command_result(content, output.status, output.is_timeout))
+}
+
+// Carry the process outcome separately from transport errors and arbitrary stdout.
+pub(crate) fn command_result(content: String, status: i32, timeout: bool) -> ToolResult {
+    let mut result = ToolResult::text(content);
+    result.ui_type = if timeout {
+        Some("command_timeout")
+    } else if status != 0 {
+        Some("command_failed")
+    } else {
+        None
+    };
+    result
 }
 
 /// Head 30% + `… [truncated N bytes] …` + tail 70% fold (errors land in tail).

@@ -551,7 +551,7 @@ fn spawn_monitor(
         let mut kill_asked = false;
         let (label, signaled) = loop {
             let step = tokio::select! {
-                status = child.wait() => Step::Exited(status),
+                status = child.wait_job() => Step::Exited(status),
                 cmd = ctl.recv(), if !ctl_closed => Step::Ctl(cmd),
                 _ = until(deadline), if deadline.is_some() => Step::Deadline,
                 _ = tokio::time::sleep(LOG_CHECK) => Step::LogTick,
@@ -1278,6 +1278,28 @@ mod tests {
         ctx: Arc<crate::TestCtx>,
     ) -> Result<ToolResult, ToolError> {
         exec(args, ctx).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_exit_closes_descendant_pipes_and_preserves_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _reg) = test_ctx(dir.path());
+        let out = call(
+            serde_json::json!({"command": "sleep 15 & echo started; exit 7"}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap();
+        let id = job_id(&out.content);
+        let out = call(
+            serde_json::json!({"action": "wait", "id": id, "timeout_secs": 8}),
+            ctx,
+        )
+        .await
+        .unwrap();
+        assert!(out.content.contains("exited(7)"), "{}", out.content);
+        assert!(out.content.contains("started"), "{}", out.content);
     }
 
     #[tokio::test]

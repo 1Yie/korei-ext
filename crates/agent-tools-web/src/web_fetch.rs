@@ -164,9 +164,7 @@ async fn exec<C: WorkspaceCtx>(args: Args, ctx: Arc<C>) -> Result<ToolResult, To
         )));
     }
 
-    // Charset note: decoded as UTF-8 lossy — enough for docs/APIs, the tool's
-    // actual scope; non-UTF-8 pages degrade to replacement chars, not a crash.
-    let raw_body = String::from_utf8_lossy(&resp.body).into_owned();
+    let (raw_body, lossy) = decode_body(&resp.body, &resp.content_type, kind == Kind::Html);
 
     let mut result_text = match format {
         WebFetchFormat::Html => raw_body,
@@ -177,7 +175,7 @@ async fn exec<C: WorkspaceCtx>(args: Args, ctx: Arc<C>) -> Result<ToolResult, To
         },
         WebFetchFormat::Text => match kind {
             Kind::Json => pretty_json(&raw_body),
-            Kind::Html => markdown_to_text(&html_to_markdown(&raw_body)),
+            Kind::Html => html_text(&raw_body).text,
             _ => raw_body,
         },
     };
@@ -196,6 +194,11 @@ async fn exec<C: WorkspaceCtx>(args: Args, ctx: Arc<C>) -> Result<ToolResult, To
         "[BEGIN UNTRUSTED WEB CONTENT — {}]\n{result_text}\n[END UNTRUSTED WEB CONTENT]",
         resp.url
     );
+    if lossy {
+        out.push_str(
+            "\n[Note: unsupported charset or invalid bytes; decoded text may be incomplete.]",
+        );
+    }
     if resp.body_truncated {
         out.push_str(&format!(
             "\n[Note: response body exceeded {} bytes and was cut off.]",
@@ -222,43 +225,110 @@ fn html_to_markdown(html: &str) -> String {
     clean_whitespace(&md)
 }
 
-/// Flatten markdown into plain text for `format: "text"` — links lose their
-/// targets, emphasis/fences/headings lose their markers.
-fn markdown_to_text(md: &str) -> String {
-    let mut out = String::with_capacity(md.len());
-    let mut rest = md;
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        match after.find("](") {
-            Some(mid) => {
-                let text_end = open + 1 + mid;
-                let close = after[mid..].find(')').map(|p| mid + p);
-                match close {
-                    Some(c) => {
-                        out.push_str(&rest[open + 1..text_end]);
-                        rest = &rest[open + 1 + c + 1..];
+fn charset(header: &str) -> Option<&str> {
+    header.split(';').find_map(|field| {
+        let (name, value) = field.split_once('=')?;
+        name.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| value.trim().trim_matches(['\'', '"']))
+    })
+}
+
+fn decode_body(bytes: &[u8], header: &str, html: bool) -> (String, bool) {
+    use encoding_rs::{Encoding, UTF_8};
+    let label = charset(header).map(str::to_owned).or_else(|| {
+        if !html {
+            return None;
+        }
+        html_text(&String::from_utf8_lossy(&bytes[..bytes.len().min(1024)])).encoding
+    });
+    let declared = label
+        .as_deref()
+        .and_then(|s| Encoding::for_label(s.as_bytes()));
+    let (encoding, skip) = Encoding::for_bom(bytes).unwrap_or((declared.unwrap_or(UTF_8), 0));
+    let (text, errors) = encoding.decode_without_bom_handling(&bytes[skip..]);
+    (
+        text.into_owned(),
+        errors || (skip == 0 && label.is_some() && declared.is_none()),
+    )
+}
+
+use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
+#[derive(Default)]
+struct Plain {
+    text: String,
+    encoding: Option<String>,
+    skip: Option<String>,
+}
+
+// Read text nodes directly: Markdown punctuation inside source code is data.
+struct TextSink(std::cell::RefCell<Plain>);
+impl TokenSink for TextSink {
+    type Handle = ();
+    fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+        let mut page = self.0.borrow_mut();
+        match token {
+            Token::CharacterTokens(t) if page.skip.is_none() => page.text.push_str(&t),
+            Token::TagToken(tag) => {
+                let name = tag.name.as_ref();
+                let start = tag.kind == TagKind::StartTag;
+                if !start && page.skip.as_deref() == Some(name) {
+                    page.skip = None;
+                }
+                if name == "meta"
+                    && start
+                    && page.encoding.is_none()
+                    && matches!(page.skip.as_deref(), None | Some("head"))
+                {
+                    page.encoding = tag.attrs.iter().find_map(|a| match a.name.local.as_ref() {
+                        "charset" => Some(a.value.to_string()),
+                        "content" => charset(&a.value).map(str::to_owned),
+                        _ => None,
+                    });
+                }
+                if page.skip.is_none() {
+                    if start
+                        && matches!(
+                            name,
+                            "head" | "script" | "style" | "noscript" | "svg" | "title" | "template"
+                        )
+                        && !tag.self_closing
+                    {
+                        page.skip = Some(name.into());
                     }
-                    None => {
-                        out.push('[');
-                        rest = after;
+                    if matches!(
+                        name,
+                        "br" | "p"
+                            | "pre"
+                            | "div"
+                            | "li"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                            | "tr"
+                            | "td"
+                    ) && !page.text.ends_with('\n')
+                    {
+                        page.text.push('\n');
                     }
                 }
             }
-            None => {
-                out.push('[');
-                rest = after;
-            }
+            _ => {}
         }
+        TokenSinkResult::Continue
     }
-    out.push_str(rest);
-    out.lines()
-        .map(|l| {
-            let t = l.trim_start_matches('#').trim_start();
-            t.replace('`', "").replace("**", "").replace("__", "")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+}
+
+fn html_text(source: &str) -> Plain {
+    let input = BufferQueue::default();
+    input.push_back(source.into());
+    let tokenizer = Tokenizer::new(TextSink(Default::default()), Default::default());
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    tokenizer.sink.0.into_inner()
 }
 
 fn clean_whitespace(input: &str) -> String {
@@ -322,9 +392,27 @@ mod tests {
     }
 
     #[test]
-    fn text_format_flattens_markdown() {
-        let md = "# Title\nA [link](https://x.test) and `code` plus **bold**.";
-        let txt = markdown_to_text(md);
+    fn charset_priority() {
+        let (bytes, _, _) = encoding_rs::GBK.encode("<meta charset='gbk'>中文");
+        assert!(decode_body(&bytes, "text/html", true).0.ends_with("中文"));
+        assert_eq!(
+            decode_body(b"\xef\xbb\xbfabc", "text/plain;charset=gbk", false),
+            ("abc".into(), false)
+        );
+        assert_eq!(
+            decode_body(b"\x80", "text/plain;charset=windows-1252", false).0,
+            "€"
+        );
+    }
+
+    #[test]
+    fn text_format_preserves_source_code() {
+        let txt = html_text("<script>hidden()</script><a href='https://x.test'>link</a><pre>code __init__ ** #include &lt;x&gt;</pre>").text;
+        assert!(
+            txt.contains("__init__ ** #include <x>")
+                && !txt.contains("hidden()")
+                && !txt.contains("https://")
+        );
         assert!(!txt.contains("]("), "link target survived: {txt}");
         assert!(!txt.contains('`'), "backticks survived: {txt}");
         assert!(txt.contains("link") && txt.contains("code"));

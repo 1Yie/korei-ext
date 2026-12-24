@@ -75,7 +75,11 @@ async fn exec<C: WorkspaceCtx + SandboxCtx>(
     }
 
     let distilled = distill(&raw, parsed.focus.as_deref());
-    let status = if out.status == 0 { "PASS" } else { "FAIL" };
+    let status = if out.status == 0 && !out.is_timeout {
+        "PASS"
+    } else {
+        "FAIL"
+    };
     let mut content = format!("── {status} `{}` ──\n", parsed.command);
     if verdict.level > agent_sandbox::AuditLevel::Normal {
         content.push_str(&format!(
@@ -91,7 +95,11 @@ async fn exec<C: WorkspaceCtx + SandboxCtx>(
     if distilled.len() >= MAX_DIAGNOSTIC_CHARS {
         content.push_str("\n… [diagnostic truncated — rerun with a narrower test filter] …\n");
     }
-    Ok(ToolResult::text(content))
+    Ok(crate::bash::command_result(
+        content,
+        out.status,
+        out.is_timeout,
+    ))
 }
 
 /// Failure-only distillation. Framework-agnostic: keep lines that look like
@@ -145,6 +153,7 @@ fn distill(raw: &str, focus: Option<&str>) -> String {
 
     let mut kept: Vec<&str> = Vec::new();
     let mut last_kept_idx = 0i64;
+    let mut focused = false;
     let lines: Vec<&str> = raw.lines().collect();
 
     for (i, line) in lines.iter().enumerate() {
@@ -161,15 +170,17 @@ fn distill(raw: &str, focus: Option<&str>) -> String {
                     l.starts_with("at ") || l.starts_with('|') || l.starts_with("File ")
                 }));
         if let Some(f) = focus {
-            if keep
-                && !f.is_empty()
-                && !l.contains(f)
-                && KEEP_PATTERNS.iter().any(|p| l.contains(p))
+            if [
+                "test ", "thread '", "FAIL ", "FAILED ", "---- ", "___ ", "× ", "✗ ",
+            ]
+            .iter()
+            .any(|p| l.starts_with(*p))
             {
-                // focus filter: non-focused failures drop unless they're the summary
-                if !l.contains("test result") && !l.contains("failures:") {
-                    continue;
-                }
+                focused = false;
+            }
+            focused |= l.contains(f);
+            if !focused && !l.contains("test result") && !l.contains("failures:") {
+                continue;
             }
         }
         if keep {
@@ -186,7 +197,7 @@ fn distill(raw: &str, focus: Option<&str>) -> String {
         if t.is_empty() {
             return "(no output)\n".into();
         }
-        return t.join("\n") + "\n";
+        kept = t;
     }
 
     let mut out = kept.join("\n");
@@ -201,6 +212,15 @@ fn distill(raw: &str, focus: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focus_includes_assertion_and_fallback_is_bounded() {
+        let out = distill(
+            "thread 'login' panicked\nleft: 401\nright: 200\nthread 'other' panicked\nleft: 404",
+            Some("login"),
+        );
+        assert!(out.contains("401") && out.contains("200") && !out.contains("404"));
+        assert!(distill(&"界".repeat(MAX_DIAGNOSTIC_CHARS), None).len() <= MAX_DIAGNOSTIC_CHARS);
+    }
     use agent_sandbox::{CommandOutput, SandboxBackend, SandboxConfig, SandboxTier};
     use std::sync::Mutex;
 
@@ -275,6 +295,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(out.ui_type, Some("command_failed"));
         assert_eq!(
             backend.calls.lock().unwrap().as_slice(),
             ["cargo test -p demo"]
@@ -312,6 +333,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(out.ui_type, Some("command_timeout"));
         assert!(out.content.contains("── FAIL"), "{}", out.content);
         assert!(
             out.content.contains("[timeout 600s — tree killed]"),

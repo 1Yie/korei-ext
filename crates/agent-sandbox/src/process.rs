@@ -2,7 +2,7 @@
 
 use std::io;
 use std::process::ExitStatus;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,25 @@ impl From<SandboxedChild> for ManagedChild {
     }
 }
 
+#[cfg(unix)]
+fn leader_exited(pid: u32) -> io::Result<bool> {
+    // SAFETY: waitid writes into a valid siginfo, zeroed for WNOHANG.
+    // WNOWAIT keeps the leader's PID reserved until our subsequent wait.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.si_signo != 0)
+}
+
 impl ManagedChild {
     pub fn effective_grants(&self) -> Option<std::sync::Arc<crate::EffectiveOsGrants>> {
         match &self.owner {
@@ -142,6 +161,31 @@ impl ManagedChild {
         }
     }
 
+    /// A finite job owns its group even when the shell exits first. Unlike
+    /// wait(), terminate remaining members before releasing the leader's PID.
+    pub async fn wait_job(&mut self) -> io::Result<ExitStatus> {
+        #[cfg(unix)]
+        if let (Some(pid), Some(group)) = (self.id(), &mut self.group) {
+            loop {
+                match leader_exited(pid) {
+                    Ok(false) => tokio::time::sleep(Duration::from_millis(20)).await,
+                    Ok(true) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        self.control.close();
+                        if error.raw_os_error() == Some(libc::ECHILD) {
+                            group.disarm();
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            self.control.close();
+            drop(self.group.take());
+        }
+        self.wait().await
+    }
+
     /// Wait for the retained owner rather than a PID-based liveness estimate.
     pub async fn wait(&mut self) -> io::Result<ExitStatus> {
         match &mut self.owner {
@@ -172,16 +216,15 @@ impl ManagedChild {
         self.stdin.take();
         let stdout = self.stdout.take();
         let stderr = self.stderr.take();
-        let captured = AtomicUsize::new(0);
+
         let wait = async {
             match tokio::time::timeout(timeout, self.wait()).await {
                 Ok(status) => status.map(|status| (status, false)),
                 Err(_) => self.kill().await.map(|status| (status, true)),
             }
         };
-        let result =
-            tokio::try_join!(wait, capture(stdout, &captured), capture(stderr, &captured),);
-        let ((status, is_timeout), stdout, stderr) = match result {
+        let result = tokio::try_join!(wait, capture_pair(stdout, stderr));
+        let ((status, is_timeout), (stdout, stderr)) = match result {
             Ok(output) => output,
             Err(error) => {
                 self.kill().await?;
@@ -216,32 +259,6 @@ impl Drop for ManagedChild {
 pub(crate) async fn bounded_output(
     mut child: tokio::process::Child,
 ) -> io::Result<std::process::Output> {
-    async fn drain(
-        mut pipe: impl AsyncRead + Unpin,
-        remaining: &AtomicUsize,
-    ) -> io::Result<Vec<u8>> {
-        let mut buf = [0; 8192];
-        let mut out = Vec::new();
-        let mut truncated = false;
-        loop {
-            let n = pipe.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            let available = remaining
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                    Some(left.saturating_sub(n))
-                })
-                .unwrap();
-            out.extend_from_slice(&buf[..n.min(available)]);
-            truncated |= n > available;
-        }
-        if truncated {
-            out.extend_from_slice(b"\n[output truncated at capture limit]\n");
-        }
-        Ok(out)
-    }
-    let remaining = AtomicUsize::new(MAX_CAPTURE_BYTES);
     let stdout = child
         .stdout
         .take()
@@ -251,7 +268,7 @@ pub(crate) async fn bounded_output(
         .take()
         .ok_or_else(|| io::Error::other("missing stderr pipe"))?;
     drop(child.stdin.take());
-    let (stdout, stderr) = tokio::try_join!(drain(stdout, &remaining), drain(stderr, &remaining))?;
+    let (stdout, stderr) = capture_pair(Some(stdout), Some(stderr)).await?;
     let status = child.wait().await?;
     Ok(std::process::Output {
         status,
@@ -260,8 +277,45 @@ pub(crate) async fn bounded_output(
     })
 }
 
-async fn capture(pipe: Option<ProcessOutput>, captured: &AtomicUsize) -> io::Result<Vec<u8>> {
-    let mut output = Vec::new();
+const HALF: usize = MAX_CAPTURE_BYTES / 2;
+const GAP: &[u8] = b"\n[output truncated at capture limit]\n";
+
+// Each pipe can borrow the other's unused share. Keep at most one budget per
+// pipe until EOF, then split the final budget independently of read order.
+#[derive(Default)]
+struct Capture {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    truncated: bool,
+}
+
+impl Capture {
+    fn finish(mut self, budget: usize) -> Vec<u8> {
+        self.head.extend(self.tail);
+        if self.truncated || self.head.len() > budget {
+            let prefix = (budget - GAP.len()) / 2;
+            let suffix = budget - GAP.len() - prefix;
+            let start = self.head.len() - suffix;
+            self.head.copy_within(start.., prefix + GAP.len());
+            self.head[prefix..prefix + GAP.len()].copy_from_slice(GAP);
+            self.head.truncate(budget);
+        }
+        self.head
+    }
+}
+
+async fn capture_pair(
+    stdout: Option<impl AsyncRead + Unpin>,
+    stderr: Option<impl AsyncRead + Unpin>,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let (out, err) = tokio::try_join!(capture(stdout), capture(stderr))?;
+    let out_budget = MAX_CAPTURE_BYTES - err.head.len();
+    let err_budget = MAX_CAPTURE_BYTES - out.head.len();
+    Ok((out.finish(out_budget), err.finish(err_budget)))
+}
+
+async fn capture(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Capture> {
+    let mut output = Capture::default();
     let Some(mut pipe) = pipe else {
         return Ok(output);
     };
@@ -271,12 +325,12 @@ async fn capture(pipe: Option<ProcessOutput>, captured: &AtomicUsize) -> io::Res
         if read == 0 {
             return Ok(output);
         }
-        if captured.fetch_add(read, Ordering::Relaxed) > MAX_CAPTURE_BYTES.saturating_sub(read) {
-            return Err(io::Error::other(format!(
-                "process output exceeds capture budget ({MAX_CAPTURE_BYTES} bytes)"
-            )));
-        }
-        output.extend_from_slice(&buffer[..read]);
+        let split = read.min(HALF - output.head.len());
+        output.head.extend_from_slice(&buffer[..split]);
+        let extra = (output.tail.len() + read - split).saturating_sub(HALF);
+        output.truncated |= extra != 0;
+        output.tail.drain(..extra);
+        output.tail.extend(&buffer[split..read]);
     }
 }
 
@@ -292,7 +346,8 @@ mod tests {
         let child = tokio::process::Command::new("/bin/sh")
             .args([
                 "-c",
-                "head -c 1100000 /dev/zero; head -c 1100000 /dev/zero >&2; exit 7",
+                "printf out; head -c 1100000 /dev/zero; printf end-out; \
+                 { printf err; head -c 1100000 /dev/zero; printf end-err; } >&2; exit 7",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -300,8 +355,20 @@ mod tests {
             .unwrap();
         let out = bounded_output(child).await.unwrap();
         assert_eq!(out.status.code(), Some(7));
-        assert!(out.stdout.len() + out.stderr.len() <= MAX_CAPTURE_BYTES + 100);
-        assert!(out.stderr.ends_with(b"limit]\n"));
+        assert_eq!(out.stdout.len(), HALF);
+        assert_eq!(out.stderr.len(), HALF);
+        assert!(out.stdout.starts_with(b"out") && out.stdout.ends_with(b"end-out"));
+        assert!(out.stderr.starts_with(b"err") && out.stderr.ends_with(b"end-err"));
+    }
+
+    #[tokio::test]
+    async fn capture_shares_unused_budget_without_truncating_exact_fit() {
+        let large = vec![b'x'; MAX_CAPTURE_BYTES - 3];
+        let (out, err) = capture_pair(Some(&b"abc"[..]), Some(large.as_slice()))
+            .await
+            .unwrap();
+        assert_eq!(out, b"abc");
+        assert_eq!(err, large);
     }
 
     #[tokio::test]
@@ -375,12 +442,15 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn capture_budget_counts_both_streams_and_stops_the_process() {
-        let child = shell("printf '%0600000d' 0; printf '%0600000d' 0 >&2; while :; do :; done");
-        let pid = child.id().unwrap();
-        let error = child.output(Duration::from_secs(5)).await.unwrap_err();
-        assert!(error.to_string().contains("exceeds capture budget"));
-        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+    async fn capture_keeps_late_diagnostics_and_exit_status() {
+        let child =
+            shell("printf start; head -c 1100000 /dev/zero; printf end; printf late >&2; exit 9");
+        let out = child.output(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(out.status, 9);
+        assert_eq!(out.stderr, "late");
+        assert_eq!(out.stdout.len() + out.stderr.len(), MAX_CAPTURE_BYTES);
+        assert!(out.stdout.starts_with("start") && out.stdout.ends_with("end"));
+        assert!(out.stdout.contains("[output truncated at capture limit]"));
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

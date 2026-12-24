@@ -105,7 +105,8 @@ pub fn outline_treesitter(path: &str, content: &str) -> Option<String> {
         // heuristic emits.
         let text = node.utf8_text(content.as_bytes()).ok()?;
         let mut sig = String::new();
-        let mut iter = text.lines();
+        let bounded = crate::fs_read::bounded_line(text);
+        let mut iter = bounded.lines();
         let first = iter.next().unwrap_or("").trim();
         // One-line node → the whole line (`fn bar() {}`, `interface X { … }`
         // keeps its body); multi-line signature → absorb until the body
@@ -143,7 +144,11 @@ pub fn outline_treesitter(path: &str, content: &str) -> Option<String> {
                     || prev.starts_with("/**")
                     || (prev.starts_with("//") && !prev.starts_with("////"))
                 {
-                    items.push(format!("{:>4} │ {}", line - 1, prev));
+                    items.push(format!(
+                        "{:>4} │ {}",
+                        line - 1,
+                        crate::fs_read::bounded_line(prev)
+                    ));
                 }
             }
         }

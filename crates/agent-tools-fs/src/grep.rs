@@ -206,6 +206,23 @@ async fn exec<C: WorkspaceCtx>(args: Args, ctx: Arc<C>) -> Result<ToolResult, To
     }
 }
 
+// Check cancellation even when the matcher produces no sink callbacks.
+struct CancelReader<'a, R> {
+    inner: R,
+    stop: &'a AtomicBool,
+    ctx_cancel: &'a Option<Arc<AtomicBool>>,
+}
+
+impl<R: std::io::Read> std::io::Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if cancelled(self.stop, self.ctx_cancel) {
+            return Err(std::io::Error::other("search cancelled"));
+        }
+        let limit = buf.len().min(64 * 1024);
+        self.inner.read(&mut buf[..limit])
+    }
+}
+
 fn cancelled(stop: &AtomicBool, ctx_cancel: &Option<Arc<AtomicBool>>) -> bool {
     stop.load(Ordering::Relaxed)
         || ctx_cancel
@@ -398,7 +415,7 @@ fn search_sync<C: WorkspaceCtx>(
         let mut lines: Vec<Line> = Vec::new();
         let collected = Collector {
             total: &mut file_total,
-            max_hits,
+            max_hits: max_hits - total,
             context,
             budget: MAX_OUTPUT,
             lines: &mut lines,
@@ -415,11 +432,17 @@ fn search_sync<C: WorkspaceCtx>(
                 continue;
             }
         };
-        match searcher.search_reader(matcher, file, collected) {
+        let reader = CancelReader {
+            inner: file,
+            stop,
+            ctx_cancel,
+        };
+        match searcher.search_reader(matcher, reader, collected) {
             Ok(()) => {}
             Err(_) if cancelled(stop, ctx_cancel) => was_cancelled = true,
             Err(_) => errors += 1,
         }
+        was_cancelled |= cancelled(stop, ctx_cancel);
         total += file_total;
 
         for line in lines {
@@ -516,6 +539,46 @@ mod tests {
         )
         .expect("search")
         .content
+    }
+
+    #[test]
+    fn hits_are_bounded_across_files() {
+        let dir = tree(2);
+        std::fs::write(dir.path().join("b.txt"), "line3\nline4\n").unwrap();
+        let matcher = grep_regex::RegexMatcherBuilder::new()
+            .build("line")
+            .unwrap();
+        let result = search_sync(
+            io(dir.path()),
+            dir.path(),
+            dir.path(),
+            false,
+            &matcher,
+            None,
+            false,
+            0,
+            3,
+            &AtomicBool::new(false),
+            &None,
+        )
+        .unwrap();
+        assert_eq!(result.content.matches(" │ ").count(), 3);
+        assert!(result.content.contains("3+ matches"));
+    }
+
+    #[test]
+    fn cancel_between_reads_without_any_hits() {
+        use std::io::Read;
+        let stop = AtomicBool::new(false);
+        let mut reader = CancelReader {
+            inner: &b"abc"[..],
+            stop: &stop,
+            ctx_cancel: &None,
+        };
+        let mut buf = [0; 1];
+        assert_eq!(reader.read(&mut buf).unwrap(), 1);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.read(&mut buf).is_err());
     }
 
     fn tree(lines: usize) -> tempfile::TempDir {

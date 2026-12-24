@@ -26,6 +26,27 @@ const MAX_SEARCH_HITS: usize = 200;
 const MAX_OUTLINE_ITEMS: usize = 400;
 /// Max extra lines a multi-line signature may absorb (`fn (\n args…\n) ->`).
 const MAX_SIG_SPAN: usize = 4;
+const MAX_LINE_BYTES: usize = 16 * 1024;
+const MAX_OUTPUT_BYTES: usize = 256 * 1024;
+
+pub(crate) fn bounded_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= MAX_LINE_BYTES {
+        return text.into();
+    }
+    format!(
+        "{}… [line truncated]",
+        &text[..text.floor_char_boundary(MAX_LINE_BYTES)]
+    )
+    .into()
+}
+
+#[derive(Debug, serde::Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum ReadMode {
+    Range,
+    Search,
+    Outline,
+}
 
 #[derive(Debug, serde::Serialize, Deserialize, schemars::JsonSchema)]
 struct SmartReadArgs {
@@ -33,7 +54,7 @@ struct SmartReadArgs {
     /// linked workspace.
     path: String,
     /// `outline` | `range` | `search` (default `range` when start/end given).
-    mode: Option<String>,
+    mode: Option<ReadMode>,
     /// 1-based first line for `range` mode.
     start: Option<usize>,
     /// 1-based last line for `range` mode (inclusive).
@@ -79,11 +100,11 @@ async fn exec<C: WorkspaceCtx>(args: Args, ctx: Arc<C>) -> Result<ToolResult, To
             .map_err(|e| ToolError::Failed(format!("file read task: {e}")))??;
     let hash = format!("{:016x}", xxh3_64(content.as_bytes()));
 
-    let mode = parsed.mode.as_deref().unwrap_or_else(|| {
+    let mode = parsed.mode.unwrap_or_else(|| {
         if parsed.pattern.is_some() {
-            "search"
+            ReadMode::Search
         } else {
-            "range"
+            ReadMode::Range
         }
     });
 
@@ -92,20 +113,20 @@ async fn exec<C: WorkspaceCtx>(args: Args, ctx: Arc<C>) -> Result<ToolResult, To
     let lines: Vec<&str> = content.lines().collect();
 
     match mode {
-        "outline" => Ok(ToolResult::text(outline(
+        ReadMode::Outline => Ok(ToolResult::text(outline(
             &parsed.path,
             &content,
             &lines,
             &hash,
         ))),
-        "search" => {
+        ReadMode::Search => {
             let pat = parsed
                 .pattern
                 .as_deref()
                 .ok_or_else(|| ToolError::Args("search mode requires 'pattern'".into()))?;
             Ok(ToolResult::text(search(&parsed.path, &lines, pat, &hash)))
         }
-        _ => Ok(ToolResult::text(range(
+        ReadMode::Range => Ok(ToolResult::text(range(
             &parsed.path,
             &lines,
             parsed.start,
@@ -135,7 +156,7 @@ fn range(
         out.push_str("(empty file)\n");
         return out;
     }
-    let s = start.unwrap_or(1).max(1).min(total + 1); // 1..=total, allow past-EOF msg
+    let s = start.unwrap_or(1).max(1);
     if s > total {
         let _ = writeln!(
             out,
@@ -150,7 +171,15 @@ fn range(
     }
     let e = req_end.min(s + MAX_RANGE_LINES - 1);
     for (i, line) in lines[s - 1..e].iter().enumerate() {
-        let _ = writeln!(out, "{:>4} │ {}", s + i, line);
+        if out.len() + line.len().min(MAX_LINE_BYTES) + 128 > MAX_OUTPUT_BYTES {
+            let _ = writeln!(
+                out,
+                "… [truncated — byte budget, continue with start={}] …",
+                s + i
+            );
+            return out;
+        }
+        let _ = writeln!(out, "{:>4} │ {}", s + i, bounded_line(line));
     }
     if e < total {
         let _ = writeln!(
@@ -175,7 +204,15 @@ fn search(path: &str, lines: &[&str], pattern: &str, hash: &str) -> String {
         if matched {
             hits += 1;
             if hits <= MAX_SEARCH_HITS {
-                let _ = writeln!(out, "{:>4} │ {}", i + 1, line);
+                if out.len() + line.len().min(MAX_LINE_BYTES) + 128 > MAX_OUTPUT_BYTES {
+                    let _ = writeln!(
+                        out,
+                        "… [search truncated — byte budget at line {}] …",
+                        i + 1
+                    );
+                    return out;
+                }
+                let _ = writeln!(out, "{:>4} │ {}", i + 1, bounded_line(line));
             }
         }
     }
@@ -203,7 +240,13 @@ fn outline(path: &str, content: &str, lines: &[&str], hash: &str) -> String {
     let _ = content;
     #[cfg(feature = "tree-sitter")]
     if let Some(ts) = crate::outline_ts::outline_treesitter(path, content) {
-        out.push_str(&ts);
+        for line in ts.lines() {
+            if out.len() + line.len() + 64 > MAX_OUTPUT_BYTES {
+                out.push_str("… [outline truncated] …\n");
+                break;
+            }
+            let _ = writeln!(out, "{line}");
+        }
         return out;
     }
     let mut emitted = 0usize;
@@ -212,6 +255,10 @@ fn outline(path: &str, content: &str, lines: &[&str], hash: &str) -> String {
     while i < total {
         let t = lines[i].trim_end();
         if looks_like_signature(t) {
+            if out.len() + 2 * MAX_LINE_BYTES + 128 > MAX_OUTPUT_BYTES {
+                out.push_str("… [outline truncated] …\n");
+                break;
+            }
             // Attach a doc comment directly above (O(1) index — not nth()).
             if i > 0 {
                 let prev = lines[i - 1].trim();
@@ -220,14 +267,15 @@ fn outline(path: &str, content: &str, lines: &[&str], hash: &str) -> String {
                     || prev.starts_with('*')
                     || (prev.starts_with("//") && !prev.starts_with("////"))
                 {
-                    let _ = writeln!(out, "{:>4} │ {}", i, prev);
+                    let _ = writeln!(out, "{:>4} │ {}", i, bounded_line(prev));
                 }
             }
             // Absorb continuation lines for a signature that doesn't close on
             // line 1 — `pub async fn f(\n    &self,\n    x: T,\n) -> R {`.
             let mut end = i;
-            let mut sig = t.to_string();
+            let mut sig = bounded_line(t).into_owned();
             while end + 1 < total
+                && sig.len() < MAX_LINE_BYTES
                 && end - i < MAX_SIG_SPAN
                 && !sig.trim_end().ends_with('{')
                 && !sig.trim_end().ends_with(';')
@@ -235,9 +283,9 @@ fn outline(path: &str, content: &str, lines: &[&str], hash: &str) -> String {
             {
                 end += 1;
                 sig.push(' ');
-                sig.push_str(lines[end].trim());
+                sig.push_str(&bounded_line(lines[end].trim()));
             }
-            let _ = writeln!(out, "{:>4} │ {}", i + 1, sig);
+            let _ = writeln!(out, "{:>4} │ {}", i + 1, bounded_line(&sig));
             emitted += 1;
             i = end; // skip the absorbed continuation lines
             if emitted >= MAX_OUTLINE_ITEMS {
@@ -344,6 +392,28 @@ mod tests {
 
     fn lines(s: &str) -> Vec<&str> {
         s.lines().collect()
+    }
+
+    #[test]
+    fn mode_and_range_diagnostics() {
+        assert!(
+            serde_json::from_str::<SmartReadArgs>(r#"{"path":"a","mode":"outlines"}"#).is_err()
+        );
+        assert!(range("f", &["a"], Some(900), None, "hash").contains("start 900"));
+    }
+
+    #[test]
+    fn bounded_utf8_output() {
+        let long = format!("fn {}needle", "界".repeat(MAX_LINE_BYTES));
+        let rows = vec![long.as_str(); 50];
+        for out in [
+            range("f", &rows, None, None, "hash"),
+            search("f", &rows, "needle", "hash"),
+            outline("f", "", &rows, "hash"),
+        ] {
+            assert!(out.len() <= MAX_OUTPUT_BYTES);
+            assert!(out.contains("line truncated"));
+        }
     }
 
     #[test]

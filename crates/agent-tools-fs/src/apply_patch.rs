@@ -4,9 +4,9 @@
 //! `*** Delete File` / `*** Update File` (with `*** Move to`) compose into
 //! one transaction — the model expresses a whole workspace change in a
 //! single call, and the engine shows the full diff on the approval card
-//! before committing via `PendingWrite`. Exact matching only: a hunk that
-//! can't anchor is a teaching error (approximate matching is
-//! `fuzzy_patch`'s job). Grammar (tolerant subset of the codex format):
+//! before committing via `PendingWrite`. Deleted lines must match exactly;
+//! unchanged context may differ only in trailing spaces or tabs.
+//! Grammar (tolerant subset of the codex format):
 //!
 //! ```text
 //! *** Begin Patch
@@ -432,8 +432,13 @@ fn parse_patch(patch: &str) -> Result<Vec<FileOp>, ToolError> {
         };
     }
 
-    for raw in lines {
-        let l = raw.trim_end();
+    while let Some(raw) = lines.next() {
+        // A single space is a blank context line, not disposable whitespace.
+        let l = if raw.starts_with("*** ") {
+            raw.trim_end()
+        } else {
+            raw
+        };
         if l == "*** End Patch" {
             saw_end = true;
             break;
@@ -490,15 +495,23 @@ fn parse_patch(patch: &str) -> Result<Vec<FileOp>, ToolError> {
                 add_lines.push(l.strip_prefix('+').unwrap_or(l).to_string());
             }
             Some("update") => {
-                if l.starts_with("@@") {
+                if let Some(marker) = l.strip_prefix("@@") {
                     if let Some(h) = cur_hunk.take() {
                         hunks.push(h);
                     }
-                    // `@@ optional context marker` — keep the locator text;
-                    // apply_hunks uses it to disambiguate a `before` that
-                    // matches more than one spot.
-                    let marker = l[2..].trim();
+                    // A marker scopes matching to a unique line and its following text.
+                    let marker = marker.trim();
                     cur_hunk = Some(Hunk::new((!marker.is_empty()).then(|| marker.to_string())));
+                } else if l.is_empty() {
+                    // Accept a stripped context prefix inside a hunk, not separators.
+                    if let Some(h) = cur_hunk.as_mut() {
+                        if lines
+                            .peek()
+                            .is_some_and(|s| !s.starts_with("@@") && !s.starts_with("*** "))
+                        {
+                            h.lines.push(" ".into());
+                        }
+                    }
                 } else if l.starts_with(' ') || l.starts_with('-') || l.starts_with('+') {
                     if let Some(h) = cur_hunk.as_mut() {
                         h.lines.push(l.to_string());
@@ -523,145 +536,143 @@ fn parse_patch(patch: &str) -> Result<Vec<FileOp>, ToolError> {
     Ok(ops)
 }
 
-/// Apply `*** Update File` hunks to `old`. Each hunk's `-`/` ` lines are
-/// the "before" pattern, `+`/` ` the "after". Exact match only — a miss
-/// is a teaching error (fuzzy matching is fuzzy_patch's job).
-///
-/// Errors name the file, the hunk index, and a preview of the `before`
-/// pattern so a failed patch is diagnosable without re-reading the tool
-/// call (native-tools.md: errors must teach the fix).
+/// Match complete lines. Only unchanged context may differ in trailing spaces;
+/// never substitute a guessed deletion or rewrite the original context.
 fn apply_hunks(path: &str, old: &str, hunks: &[Hunk]) -> Result<String, ToolError> {
-    let mut src = old.replace("\r\n", "\n");
+    let mut src = old.to_owned();
+    let eol = if old
+        .split_inclusive('\n')
+        .next()
+        .is_some_and(|s| s.ends_with("\r\n"))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
     for (idx, h) in hunks.iter().enumerate() {
-        let hunk_desc = || format!("{path} hunk {}/{}", idx + 1, hunks.len());
-        let mut before = String::new();
-        let mut after = String::new();
-        for l in &h.lines {
-            match l.chars().next() {
-                // `-` removes → before only. `+` adds → after only.
-                // ` `/bare context → both. Each branch appends its own
-                // `\n` so a `-` line can't leak a blank into `after`.
-                Some('-') => {
-                    before.push_str(&l[1..]);
-                    before.push('\n');
-                }
-                Some('+') => {
-                    after.push_str(&l[1..]);
-                    after.push('\n');
-                }
-                _ => {
-                    let ctx_line = l.strip_prefix(' ').unwrap_or(l);
-                    before.push_str(ctx_line);
-                    before.push('\n');
-                    after.push_str(ctx_line);
-                    after.push('\n');
-                }
-            }
+        let fail = |msg: String| {
+            ToolError::Failed(format!("{path} hunk {}/{}: {msg}", idx + 1, hunks.len()))
+        };
+        if h.lines.is_empty() {
+            return Err(fail("empty hunk".into()));
         }
-        let before = before.trim_end_matches('\n');
-        let after = after.trim_end_matches('\n');
-
-        // `*** End of File` — append `after` to the tail (no `before`
-        // locator needed; codex uses it for trailing appends).
-        if h.eof {
-            if !src.is_empty() && !src.ends_with('\n') {
-                src.push('\n');
-            }
-            src.push_str(after);
-            if !after.is_empty() && !after.ends_with('\n') {
-                src.push('\n');
-            }
-            continue;
-        }
-
-        if before.is_empty() {
-            if after.is_empty() {
-                return Err(ToolError::Args(format!(
-                    "{} is empty — each hunk needs ` `, `-`, or `+` lines",
-                    hunk_desc()
+        let lines: Vec<_> = src.split_inclusive('\n').collect();
+        let before: Vec<_> = h.lines.iter().filter(|s| !s.starts_with('+')).collect();
+        let mut start = 0;
+        if let Some(marker) = &h.context {
+            let mut hits = lines.iter().enumerate().filter(|(_, s)| s.trim() == marker);
+            let hit = hits
+                .next()
+                .ok_or_else(|| fail(format!("marker {marker:?} not found; use a complete line")))?;
+            if hits.next().is_some() {
+                return Err(fail(format!(
+                    "marker {marker:?} is ambiguous; use a unique line"
                 )));
             }
-            // Insert-only hunk (`@@ marker` + `+` lines): codex inserts the
-            // `after` block right AFTER the marker line. Without a marker
-            // there is no anchor — keep refusing.
-            let marker = h.context.as_deref().ok_or_else(|| {
-                ToolError::Args(format!(
-                    "{} has only `+` lines and no `@@ marker` — \
-                     an insert needs a context line to anchor to",
-                    hunk_desc()
+            start = hit.0;
+        }
+        if before.is_empty() {
+            if h.eof {
+                start = lines.len();
+            } else if h.context.is_some() {
+                start += 1;
+            } else {
+                return Err(fail("only additions; include context or a marker".into()));
+            }
+        } else {
+            let mut best = (0, start);
+            let mut found = None;
+            for relaxed in [false, true] {
+                let mut count = 0;
+                for (i, window) in lines[start..].windows(before.len()).enumerate() {
+                    let pos = start + i;
+                    if h.eof && pos + before.len() != lines.len() {
+                        continue;
+                    }
+                    let matched = window
+                        .iter()
+                        .zip(&before)
+                        .take_while(|(raw, spec)| {
+                            let actual = raw
+                                .strip_suffix("\r\n")
+                                .or_else(|| raw.strip_suffix('\n'))
+                                .unwrap_or(raw);
+                            let expected = &spec[1..];
+                            actual == expected
+                                || (relaxed
+                                    && spec.starts_with(' ')
+                                    && actual.trim_end_matches([' ', '\t'])
+                                        == expected.trim_end_matches([' ', '\t']))
+                        })
+                        .count();
+                    if matched > best.0 {
+                        best = (matched, pos);
+                    }
+                    if matched == before.len() {
+                        count += 1;
+                        found = Some(pos);
+                    }
+                }
+                if count > 1 {
+                    return Err(fail(format!(
+                        "matched {count} locations — include a unique context line or marker"
+                    )));
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            start = found.ok_or_else(|| {
+                let line = best.1 + best.0 + 1;
+                let hint = if best.0 > 0 {
+                    format!("first mismatch near line {line}")
+                } else {
+                    "check indentation and blank lines".into()
+                };
+                fail(format!(
+                    "context not found — {hint}; expected {:?}; re-read the target",
+                    preview(&before[best.0][1..])
                 ))
             })?;
-            let mut off = 0usize;
-            let mut hits: Vec<usize> = Vec::new();
-            for l in src.split_inclusive('\n') {
-                if l.trim_end() == marker {
-                    hits.push(off + l.len());
-                }
-                off += l.len();
-            }
-            match hits.len() {
-                1 => {
-                    src.insert_str(hits[0], &format!("{after}\n"));
-                }
-                n if n > 1 => {
-                    return Err(ToolError::Failed(format!(
-                        "{}: `@@ {marker}` matched {n} lines — \
-                         use a more specific marker",
-                        hunk_desc()
-                    )));
-                }
-                _ => {
-                    return Err(ToolError::Failed(format!(
-                        "{}: `@@ {marker}` not found in file",
-                        hunk_desc()
-                    )));
-                }
-            }
-            continue;
         }
-        let hits: Vec<usize> = src.match_indices(before).map(|(i, _)| i).collect();
-        match hits.len() {
-            1 => {
-                // match_indices gave the byte offset — splice in place,
-                // skipping replacen's second scan of the whole file.
-                src.replace_range(hits[0]..hits[0] + before.len(), after);
-            }
-            n if n > 1 => {
-                // Ambiguous `before` — the `@@ context` locator picks the
-                // occurrence AT/AFTER the marker (codex semantics), else
-                // report the ambiguity so the model adds context.
-                let pick = h.context.as_deref().and_then(|marker| {
-                    src.find(marker)
-                        .and_then(|mpos| hits.iter().copied().find(|&i| i >= mpos))
-                });
-                match pick {
-                    Some(i) => {
-                        src.replace_range(i..i + before.len(), after);
-                    }
-                    None => {
-                        return Err(ToolError::Failed(format!(
-                            "{} matched {n} locations — add more context \
-                             lines or an `@@ marker`. Pattern starts: {:?}",
-                            hunk_desc(),
-                            preview(before)
-                        )));
-                    }
+        let offset: usize = lines[..start].iter().map(|s| s.len()).sum();
+        let mut end = offset;
+        let mut replacement = String::new();
+        let mut input = lines[start..].iter();
+        let mut unterminated = false;
+        for op in &h.lines {
+            if let Some(text) = op.strip_prefix('+') {
+                if unterminated
+                    || (end == offset
+                        && replacement.is_empty()
+                        && offset == src.len()
+                        && !src.is_empty()
+                        && !src.ends_with('\n'))
+                {
+                    replacement.push_str(eol);
                 }
-            }
-            _ => {
-                // No fuzzy fallback — apply_patch is the structured tool;
-                // approximate matching belongs to fuzzy_patch. A miss is a
-                // teaching error: the model adds context lines or an `@@`
-                // marker instead of us guessing where the hunk lands.
-                return Err(ToolError::Failed(format!(
-                    "{}: context not found — add more ` ` context lines or \
-                     an `@@ marker` so the hunk anchors uniquely. \
-                     Pattern starts: {:?}",
-                    hunk_desc(),
-                    preview(before)
-                )));
+                replacement.push_str(text);
+                replacement.push_str(eol);
+                unterminated = false;
+            } else {
+                let original = input.next().expect("matched input line");
+                end += original.len();
+                if op.starts_with(' ') {
+                    replacement.push_str(original);
+                    unterminated = !original.ends_with('\n');
+                }
             }
         }
+        // Preserve a missing final terminator, except for an explicit blank line.
+        let last_output = h.lines.iter().rev().find(|s| !s.starts_with('-'));
+        if end == src.len()
+            && !src.is_empty()
+            && !src.ends_with('\n')
+            && last_output.is_some_and(|s| s.starts_with('+') && s.len() > 1)
+        {
+            replacement.truncate(replacement.len() - eol.len());
+        }
+        src.replace_range(offset..end, &replacement);
     }
     Ok(src)
 }
@@ -718,6 +729,69 @@ mod tests {
 *** End Patch";
         let ops = parse_patch(patch).unwrap();
         assert_eq!(ops.len(), 3);
+    }
+
+    fn update(old: &str, body: &str) -> Result<String, ToolError> {
+        let ops = parse_patch(&format!("*** Update File: f\n{body}\n*** End Patch"))?;
+        let FileOp::Update { hunks, .. } = &ops[0] else {
+            unreachable!()
+        };
+        apply_hunks("f", old, hunks)
+    }
+
+    #[test]
+    fn release_blank_context_and_trailing_spaces() {
+        let old = "  codesign\n\n# tauri-action\n  codesign\n";
+        for blank in [" ", ""] {
+            let patch = format!("@@\n-  codesign\n+  verify  \n{blank}\n # tauri-action");
+            assert_eq!(
+                update(old, &patch).unwrap(),
+                "  verify  \n\n# tauri-action\n  codesign\n"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_lines_and_original_endings() {
+        assert_eq!(
+            update("x\r\n\r\ny\r\n", "@@\n x\n-\n+z\n+").unwrap(),
+            "x\r\nz\r\n\r\ny\r\n"
+        );
+        assert_eq!(update("x\ny\n", "@@\n-x").unwrap(), "y\n");
+        assert_eq!(update("x", "@@ x\n+y").unwrap(), "x\ny");
+        assert_eq!(update("a  \nx\n", "@@\n a\n-x\n+y").unwrap(), "a  \ny\n");
+        for old in ["xx\n", " x\n", "x  \n", "\tx\n"] {
+            assert!(update(old, "@@\n-x\n+y").is_err());
+        }
+    }
+
+    #[test]
+    fn fallback_preserves_context_and_reports_first_mismatch() {
+        assert_eq!(
+            update("a  \nx\na\nx\n", "@@\n a\n-x\n+y").unwrap(),
+            "a  \nx\na\ny\n"
+        );
+        assert!(update("a  \nx\na\t\nx\n", "@@\n a\n-x\n+y").is_err());
+        let err = update("a\n\nx\n", "@@\n a\n-x\n+y")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert_eq!(
+            update("a\r\nb\nc", "@@\n-b\n+B\n@@\n-c\n+C").unwrap(),
+            "a\r\nB\r\nC"
+        );
+        assert_eq!(
+            update("x\nx", "@@\n-x\n+y\n*** End of File").unwrap(),
+            "x\ny"
+        );
+    }
+
+    #[test]
+    fn ambiguous_markers_never_guess() {
+        for old in ["m\nx\nm\nx\n", "m\nx\nx\n", "x\nm\n"] {
+            assert!(update(old, "@@ m\n-x\n+y").is_err());
+        }
+        assert!(update("x\nx\nx\n", "@@\n-x\n-x\n+y").is_err());
     }
 
     #[test]
