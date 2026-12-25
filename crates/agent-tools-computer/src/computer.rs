@@ -333,16 +333,18 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
             .iter()
             .filter(|&&end_idx| report.completed >= end_idx)
             .count();
+        let steps = steps_from_args(&parsed)?;
         if let Some(err) = report.error {
             if !is_batch || (observe == ObserveMode::None && done_steps == 0) {
                 return Err(ToolError::Failed(err));
             }
-            let mut summary = format!(
-                "Stopped at step {}/{total_steps} in {app_name:?} (completed {done_steps}): {err}",
-                done_steps + 1
+            let summary = format!(
+                "Stopped at step {}/{total_steps} in {app_name:?} (completed {done_steps}): {err}\n{}",
+                done_steps + 1,
+                format_batch_lines(&steps, true, done_steps, Some(&err))
             );
             return attach_observation(
-                ToolResult::text(std::mem::take(&mut summary)),
+                ToolResult::text(summary),
                 observe,
                 Some(&app_name),
                 report.window_id,
@@ -353,12 +355,13 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
         }
         let message = if is_batch {
             format!(
-                "Completed {total_steps} action(s) in {app_name:?}.{}",
+                "Completed {total_steps} action(s) in {app_name:?}.{}\n{}",
                 if observe == ObserveMode::None {
                     " The effect is unverified. Check a fresh ui_snapshot or screenshot of the same app before proceeding."
                 } else {
                     ""
-                }
+                },
+                format_batch_lines(&steps, true, total_steps, None)
             )
         } else {
             let action = normalized_action(parsed.action.as_deref().unwrap_or(""));
@@ -420,17 +423,37 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
         }
     }
 
-    let text = match failure {
-        Some(err) => {
-            let done = logs.len();
-            let prefix = if logs.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", logs.join("\n"))
-            };
-            format!("{prefix}Stopped at step {}/{total} (completed {done}): {err}", done + 1)
+    let text = if is_batch {
+        match failure {
+            Some(err) => {
+                let done = logs.len();
+                format!(
+                    "Stopped at step {}/{total} (completed {done}): {err}\n{}",
+                    done + 1,
+                    format_batch_lines(&steps, false, done, Some(&err))
+                )
+            }
+            None => format!(
+                "Completed {total} action(s).\n{}",
+                format_batch_lines(&steps, false, total, None)
+            ),
         }
-        None => logs.join("\n"),
+    } else {
+        match failure {
+            Some(err) => {
+                let done = logs.len();
+                let prefix = if logs.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", logs.join("\n"))
+                };
+                format!(
+                    "{prefix}Stopped at step {}/{total} (completed {done}): {err}",
+                    done + 1
+                )
+            }
+            None => logs.join("\n"),
+        }
     };
 
     attach_observation(
@@ -1041,6 +1064,67 @@ pub fn pointer_action(args: &Args) -> Option<PointerAction> {
     }
 }
 
+fn format_batch_step_summary(step: &ActionStep, scoped_mode: bool) -> String {
+    let action = normalized_action(&step.action);
+    match action.as_str() {
+        // Never leak typed or assigned text into tool result summaries.
+        "type" => {
+            let count = step.text.as_deref().map_or(0, |t| t.chars().count());
+            return format!("type ({count} chars)");
+        }
+        "set_value" | "select_text" => {
+            let count = step.text.as_deref().map_or(0, |t| t.chars().count());
+            let elem = step
+                .element
+                .map(|i| format!(" element={i}"))
+                .unwrap_or_default();
+            return format!("{action}{elem} ({count} chars)");
+        }
+        _ => {}
+    }
+    let val = serde_json::json!({
+        "action": step.action,
+        "element": step.element,
+        "secondary_action": step.secondary_action,
+        "pages": step.pages,
+        "coordinate": step.coordinate,
+        "start_coordinate": step.start_coordinate,
+        "text": step.text,
+        "scroll_direction": step.scroll_direction,
+        "scroll_amount": step.scroll_amount,
+        "duration_ms": step.duration_ms,
+    });
+    describe_step(&val, scoped_mode)
+}
+
+fn format_batch_lines(
+    steps: &[ActionStep],
+    scoped_mode: bool,
+    completed: usize,
+    failure: Option<&str>,
+) -> String {
+    steps
+        .iter()
+        .enumerate()
+        .map(|(idx, step)| {
+            let summary = format_batch_step_summary(step, scoped_mode);
+            let n = idx + 1;
+            if idx < completed {
+                format!("- [{n}] ok: {summary}")
+            } else if idx == completed {
+                if let Some(err) = failure {
+                    format!("- [{n}] failed: {summary} — {err}")
+                } else {
+                    format!("- [{n}] skipped: {summary}")
+                }
+            } else {
+                format!("- [{n}] skipped: {summary}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn normalized_action(action: &str) -> String {
     action.trim().to_ascii_lowercase()
 }
@@ -1455,6 +1539,11 @@ mod tests {
         assert_eq!(res.images.len(), 1);
         assert_eq!(res.ui_type, Some("screenshot"));
         assert!(res.content.contains("100x100"), "{}", res.content);
+        assert!(res.content.contains("Completed 3 action(s)."), "{}", res.content);
+        assert!(res.content.contains("- [1] ok: left_click (10, 20)"), "{}", res.content);
+        assert!(res.content.contains("- [2] ok: type (2 chars)"), "{}", res.content);
+        assert!(!res.content.contains("hi"), "{}", res.content);
+        assert!(res.content.contains("- [3] ok: key \"Return\""), "{}", res.content);
 
         // Fail-fast stops before step 3 and still returns the screenshot.
         let log2 = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1480,6 +1569,10 @@ mod tests {
         .unwrap();
         assert_eq!(*log2.lock().unwrap(), vec!["click:1,2", "screenshot"]);
         assert!(res2.content.contains("Stopped at step 2/3"), "{}", res2.content);
+        assert!(res2.content.contains("- [1] ok: left_click (1, 2)"), "{}", res2.content);
+        assert!(res2.content.contains("- [2] failed: type (4 chars) — type boom"), "{}", res2.content);
+        assert!(res2.content.contains("- [3] skipped: key \"Return\""), "{}", res2.content);
+        assert!(!res2.content.contains("boom\""), "{}", res2.content);
         assert_eq!(res2.images.len(), 1);
     }
 
@@ -1572,6 +1665,10 @@ mod tests {
         .unwrap();
         assert_eq!(*observed_window.lock().unwrap(), Some(77));
         assert!(res.content.contains("Completed 3 action(s)"), "{}", res.content);
+        assert!(res.content.contains("- [1] ok: left_click element=4"), "{}", res.content);
+        assert!(res.content.contains("- [2] ok: type (5 chars)"), "{}", res.content);
+        assert!(!res.content.contains("hello"), "{}", res.content);
+        assert!(res.content.contains("- [3] ok: key text=\"Return\""), "{}", res.content);
         assert!(res.content.contains("snapshot_id: 99"), "{}", res.content);
     }
 
