@@ -387,8 +387,38 @@ impl UiBackend for Native {
         let name = app.to_owned();
         let (binding, tree) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut c = computer()?;
-            let b = capture(&mut c, &name, window, false)?;
+            #[cfg(target_os = "macos")]
+            let browser = crate::appkit::is_chromium_browser(&name);
+            #[cfg(target_os = "macos")]
+            let flipped = if browser {
+                let pid = target(&c.list_apps()?, &name)?;
+                let changed = crate::appkit::ensure_chromium_accessibility(pid);
+                if changed {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                changed
+            } else {
+                false
+            };
+            let mut b = capture(&mut c, &name, window, false)?;
+            #[cfg(target_os = "macos")]
+            if browser
+                && flipped
+                && !c
+                    .state(&format!("pid:{}", b.pid))
+                    .is_some_and(|s| s.elements.iter().any(|e| e.platform_role == "AXWebArea"))
+            {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                b = capture(&mut c, &name, window, false)?;
+            }
             let state = c.state(&format!("pid:{}", b.pid)).ok_or_else(stale)?;
+            let mut notes = Vec::new();
+            #[cfg(target_os = "macos")]
+            if browser && !state.elements.iter().any(|e| e.platform_role == "AXWebArea") {
+                notes.push(
+                    "no web page content (AXWebArea) exposed by this snapshot; use screenshot(app=...) or computer(..., observe=\"screenshot\") to read the page".to_owned(),
+                );
+            }
             let nodes = state
                 .elements
                 .iter()
@@ -412,6 +442,7 @@ impl UiBackend for Native {
                 snapshot_id: b.id,
                 nodes,
                 truncated: state.truncated,
+                notes,
             };
             Ok((b, tree))
         })
@@ -590,6 +621,16 @@ fn sleep_blocking(
     Ok(())
 }
 
+fn same_window(live: &WindowInfo, captured: &WindowInfo, after_mutation: bool) -> bool {
+    if after_mutation && live.id.is_some() && captured.id.is_some() {
+        // Opening a tab or navigating inside a batch updates the window title
+        // while keeping the same native window ID and geometry.
+        live.id == captured.id && live.frame == captured.frame
+    } else {
+        live == captured
+    }
+}
+
 fn run_app_action(
     mut c: Computer<Platform>,
     b: Arc<Binding>,
@@ -612,7 +653,7 @@ fn run_app_action(
     };
     if state.app.name != b.name
         || state.app.pid != Some(b.pid)
-        || state.window != b.window
+        || !same_window(&state.window, &b.window, after_mutation)
         || caller_closed
         || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
     {
@@ -852,6 +893,22 @@ fn synthetic_focus_checks_are_routed_through_appkit() {
         std::process::id(),
         &Action::SetValue(1, "text".into())
     ));
+}
+
+#[test]
+fn same_window_allows_title_change_after_mutation_only() {
+    let before = WindowInfo::new(Some(42), Some("Tab A".into()), Rect::new(0., 0., 800., 600.));
+    let renamed = WindowInfo::new(Some(42), Some("New Tab".into()), Rect::new(0., 0., 800., 600.));
+    let moved = WindowInfo::new(Some(42), Some("New Tab".into()), Rect::new(10., 0., 800., 600.));
+    let swapped = WindowInfo::new(Some(43), Some("New Tab".into()), Rect::new(0., 0., 800., 600.));
+    let no_id_before = WindowInfo::new(None, Some("Tab A".into()), Rect::new(0., 0., 800., 600.));
+    let no_id_after = WindowInfo::new(None, Some("New Tab".into()), Rect::new(0., 0., 800., 600.));
+
+    assert!(!same_window(&renamed, &before, false));
+    assert!(same_window(&renamed, &before, true));
+    assert!(!same_window(&moved, &before, true));
+    assert!(!same_window(&swapped, &before, true));
+    assert!(!same_window(&no_id_after, &no_id_before, true));
 }
 
 #[cfg(test)]

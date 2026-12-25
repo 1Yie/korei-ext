@@ -170,6 +170,16 @@ impl ScreenshotFiles {
         let files = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
         drop(files);
     }
+
+    /// Keep only the newest `max` staged screenshots so follow-up turns in
+    /// the same session can still replay recent frames without leaking files.
+    pub fn retain(&self, max: usize) {
+        let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if files.len() > max {
+            let drop_count = files.len() - max;
+            files.drain(..drop_count);
+        }
+    }
 }
 
 // Backends that downscale via a sibling may exit during capture or decoding.
@@ -253,6 +263,27 @@ mod tests {
         assert!(!path.exists());
         assert!(b.exists());
         assert!(user.exists());
+    }
+
+    #[test]
+    fn retain_keeps_newest_screenshots_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join(".agent");
+        let a = stage(dir.path(), &state).unwrap();
+        let b = stage(dir.path(), &state).unwrap();
+        let c = stage(dir.path(), &state).unwrap();
+        let pa = a.to_path_buf();
+        let pb = b.to_path_buf();
+        let pc = c.to_path_buf();
+        let files = ScreenshotFiles::default();
+        files.0.lock().unwrap().extend([a, b, c]);
+        files.retain(2);
+        assert!(!pa.exists());
+        assert!(pb.exists());
+        assert!(pc.exists());
+        files.clear();
+        assert!(!pb.exists());
+        assert!(!pc.exists());
     }
 
     #[cfg(unix)]

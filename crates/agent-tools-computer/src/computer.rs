@@ -30,6 +30,9 @@ const DEFAULT_SCROLL_STEPS: i32 = 3;
 const MAX_SCROLL_STEPS: i32 = 500;
 /// Maximum number of deterministic steps allowed in one `actions` batch.
 const MAX_BATCH_ACTIONS: usize = 10;
+/// Maximum characters echoed verbatim for `type` / `set_value` / `select_text`
+/// in tool result summaries before clipping.
+const MAX_SUMMARY_TEXT: usize = 200;
 /// Brief pause after a mutating action before capturing `observe`.
 const OBSERVE_SETTLE_MS: u64 = 120;
 /// Brief pause between consecutive global actions inside `actions`.
@@ -150,7 +153,9 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
              use app and snapshot_id to target the app's own focused control. \
              For window pixels use screenshot(app) and send its app, snapshot_id and coordinate. \
              Prefer passing observe=\"screenshot\" or observe=\"snapshot\" on computer to inspect the \
-             result and receive the next snapshot_id in the same turn instead of a separate refresh call. \
+             result and receive the next snapshot_id in the same turn instead of a separate refresh call \
+             (use observe=\"screenshot\" when reading web page content, images, or visual layout; use \
+             observe=\"snapshot\" when you need structured control indexes). \
              For short deterministic sequences (1..=10 steps, e.g. click input -> type -> key Return, \
              or scroll -> wait), pass `actions` instead of `action`; execution stops immediately on \
              any error, window change, or cancel, and `observe` captures the resulting state. \
@@ -601,7 +606,7 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             let text = need_text(step, &action)?;
             desktop.type_text(text).await.map_err(fail)?;
             (
-                format!("typed {} characters", text.chars().count()),
+                format!("typed {}", format_step_text(text)),
                 true,
                 Some(GLOBAL_MINOR_SETTLE_MS),
             )
@@ -1064,21 +1069,32 @@ pub fn pointer_action(args: &Args) -> Option<PointerAction> {
     }
 }
 
+fn format_step_text(text: &str) -> String {
+    let total = text.chars().count();
+    if total > MAX_SUMMARY_TEXT {
+        let clipped: String = text.chars().take(MAX_SUMMARY_TEXT).collect();
+        format!("{clipped:?} ({total} chars)")
+    } else {
+        format!("{text:?}")
+    }
+}
+
 fn format_batch_step_summary(step: &ActionStep, scoped_mode: bool) -> String {
     let action = normalized_action(&step.action);
     match action.as_str() {
-        // Never leak typed or assigned text into tool result summaries.
-        "type" => {
-            let count = step.text.as_deref().map_or(0, |t| t.chars().count());
-            return format!("type ({count} chars)");
-        }
+        "type" => match step.text.as_deref() {
+            Some(text) => return format!("type {}", format_step_text(text)),
+            None => return "type".to_string(),
+        },
         "set_value" | "select_text" => {
-            let count = step.text.as_deref().map_or(0, |t| t.chars().count());
             let elem = step
                 .element
                 .map(|i| format!(" element={i}"))
                 .unwrap_or_default();
-            return format!("{action}{elem} ({count} chars)");
+            return match step.text.as_deref() {
+                Some(text) => format!("{action}{elem} text={}", format_step_text(text)),
+                None => format!("{action}{elem}"),
+            };
         }
         _ => {}
     }
@@ -1541,8 +1557,7 @@ mod tests {
         assert!(res.content.contains("100x100"), "{}", res.content);
         assert!(res.content.contains("Completed 3 action(s)."), "{}", res.content);
         assert!(res.content.contains("- [1] ok: left_click (10, 20)"), "{}", res.content);
-        assert!(res.content.contains("- [2] ok: type (2 chars)"), "{}", res.content);
-        assert!(!res.content.contains("hi"), "{}", res.content);
+        assert!(res.content.contains("- [2] ok: type \"hi\""), "{}", res.content);
         assert!(res.content.contains("- [3] ok: key \"Return\""), "{}", res.content);
 
         // Fail-fast stops before step 3 and still returns the screenshot.
@@ -1570,10 +1585,27 @@ mod tests {
         assert_eq!(*log2.lock().unwrap(), vec!["click:1,2", "screenshot"]);
         assert!(res2.content.contains("Stopped at step 2/3"), "{}", res2.content);
         assert!(res2.content.contains("- [1] ok: left_click (1, 2)"), "{}", res2.content);
-        assert!(res2.content.contains("- [2] failed: type (4 chars) — type boom"), "{}", res2.content);
+        assert!(res2.content.contains("- [2] failed: type \"boom\" — type boom"), "{}", res2.content);
         assert!(res2.content.contains("- [3] skipped: key \"Return\""), "{}", res2.content);
-        assert!(!res2.content.contains("boom\""), "{}", res2.content);
         assert_eq!(res2.images.len(), 1);
+
+        let long_text = "x".repeat(MAX_SUMMARY_TEXT + 12);
+        let summary = format_batch_step_summary(
+            &ActionStep {
+                action: "type".into(),
+                element: None,
+                secondary_action: None,
+                pages: None,
+                coordinate: None,
+                start_coordinate: None,
+                text: Some(long_text),
+                scroll_direction: None,
+                scroll_amount: None,
+                duration_ms: None,
+            },
+            false,
+        );
+        assert!(summary.ends_with(" (212 chars)"), "{summary}");
     }
 
     #[tokio::test]
@@ -1625,6 +1657,7 @@ mod tests {
                     snapshot_id: 99,
                     nodes: vec![],
                     truncated: false,
+                    notes: vec![],
                 })
             }
             async fn perform_batch(
@@ -1666,8 +1699,7 @@ mod tests {
         assert_eq!(*observed_window.lock().unwrap(), Some(77));
         assert!(res.content.contains("Completed 3 action(s)"), "{}", res.content);
         assert!(res.content.contains("- [1] ok: left_click element=4"), "{}", res.content);
-        assert!(res.content.contains("- [2] ok: type (5 chars)"), "{}", res.content);
-        assert!(!res.content.contains("hello"), "{}", res.content);
+        assert!(res.content.contains("- [2] ok: type \"hello\""), "{}", res.content);
         assert!(res.content.contains("- [3] ok: key text=\"Return\""), "{}", res.content);
         assert!(res.content.contains("snapshot_id: 99"), "{}", res.content);
     }

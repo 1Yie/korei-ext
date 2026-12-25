@@ -250,8 +250,13 @@ fn render(app: &str, tree: UiSnapshot, params: &UiArgs) -> String {
         body.push_str(&line);
         count += 1;
     }
+    let mut notes = String::new();
+    for mut note in tree.notes {
+        clip(&mut note, &mut truncated);
+        notes.push_str(&format!("note: {note}\n"));
+    }
     format!(
-        "snapshot_id: {}\napp: {app:?}\nnodes: {count}\ntruncated: {truncated}\n{body}",
+        "snapshot_id: {}\napp: {app:?}\nnodes: {count}\ntruncated: {truncated}\n{notes}{body}",
         tree.snapshot_id
     )
 }
@@ -357,6 +362,11 @@ mod tests {
                 snapshot_id: 42,
                 nodes,
                 truncated: app == "Partial",
+                notes: if app == "Partial" {
+                    vec!["no web page content".into()]
+                } else {
+                    vec![]
+                },
             })
         }
     }
@@ -463,6 +473,9 @@ mod tests {
             assert!(out.contains("truncated: true"));
             assert!(out.len() <= MAX_BYTES);
             assert!(out.matches('字').count() <= MAX_TEXT);
+            if app == "Partial" {
+                assert!(out.contains("note: no web page content"), "{out}");
+            }
         }
         let out = call(json!({"app":"Password"})).await.unwrap();
         assert!(!out.contains("secret"));

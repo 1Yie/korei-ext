@@ -9,7 +9,9 @@ use std::sync::OnceLock;
 mod hit;
 mod pointer;
 mod scroll;
-pub(crate) use hit::resolve as resolve_press;
+pub(crate) use hit::{
+    ensure_chromium_accessibility, is_chromium_browser, resolve as resolve_press,
+};
 pub(crate) use pointer::hover;
 
 type Job = Box<dyn FnOnce() + Send>;

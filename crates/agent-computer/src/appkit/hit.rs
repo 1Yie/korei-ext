@@ -4,12 +4,65 @@ use computer_use::{
     AppInfo, Backend, CaptureRequest, ElementStates, MacElement, Point, RawNode, WindowInfo,
 };
 use core_foundation::base::{CFEqual, CFType, CFTypeRef, TCFType};
+use core_foundation::boolean::CFBoolean;
+use core_foundation::string::CFString;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementCopyAttributeValue(
+        element: CFTypeRef,
+        attr: CFTypeRef,
+        out: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementSetAttributeValue(element: CFTypeRef, attr: CFTypeRef, value: CFTypeRef) -> i32;
     fn AXUIElementCopyElementAtPosition(app: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef)
         -> i32;
+}
+
+pub(crate) fn is_chromium_browser(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.starts_with("google chrome")
+        || matches!(
+            lower.as_str(),
+            "chromium" | "brave browser" | "microsoft edge" | "arc" | "vivaldi" | "opera"
+        )
+}
+
+/// Chrome only exposes its renderer `AXWebArea` tree once
+/// `AXEnhancedUserInterface` is enabled (`AXManualAccessibility` alone only
+/// satisfies Electron). Returns `true` when this call flipped the attribute on.
+pub(crate) fn ensure_chromium_accessibility(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    let attr = CFString::new("AXEnhancedUserInterface");
+    // SAFETY: Create returns an owned CF object; Copy returns an owned CF object
+    // on status 0. `attr` and `CFBoolean::true_value()` stay valid during calls.
+    unsafe {
+        let raw = AXUIElementCreateApplication(pid);
+        if raw.is_null() {
+            return false;
+        }
+        let app = CFType::wrap_under_create_rule(raw);
+        let mut current = std::ptr::null();
+        if AXUIElementCopyAttributeValue(app.as_CFTypeRef(), attr.as_CFTypeRef(), &mut current) == 0
+            && !current.is_null()
+        {
+            let value = CFType::wrap_under_create_rule(current);
+            if value
+                .downcast::<CFBoolean>()
+                .is_some_and(|enabled| bool::from(enabled))
+            {
+                return false;
+            }
+        }
+        AXUIElementSetAttributeValue(
+            app.as_CFTypeRef(),
+            attr.as_CFTypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        ) == 0
+    }
 }
 
 fn hit_test(pid: u32, point: Point) -> Option<CFType> {
@@ -108,6 +161,16 @@ pub(crate) fn resolve(
 mod tests {
     use super::*;
     use computer_use::{Action, ElementData, Rect};
+
+    #[test]
+    fn recognizes_chromium_browsers_only() {
+        assert!(is_chromium_browser("Google Chrome"));
+        assert!(is_chromium_browser("google chrome canary"));
+        assert!(is_chromium_browser("Arc"));
+        assert!(is_chromium_browser("Microsoft Edge"));
+        assert!(!is_chromium_browser("Safari"));
+        assert!(!is_chromium_browser("Ghostty"));
+    }
 
     #[test]
     fn only_press_the_hit_control_or_its_own_parent() {

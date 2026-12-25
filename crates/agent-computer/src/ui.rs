@@ -128,6 +128,7 @@ pub struct UiSnapshot {
     pub snapshot_id: u64,
     pub nodes: Vec<UiNode>,
     pub truncated: bool,
+    pub notes: Vec<String>,
 }
 
 #[derive(Default)]
