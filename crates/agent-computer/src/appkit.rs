@@ -7,8 +7,10 @@ use computer_use::{
 use std::sync::OnceLock;
 
 mod hit;
+mod pointer;
 mod scroll;
 pub(crate) use hit::resolve as resolve_press;
+pub(crate) use pointer::hover;
 
 type Job = Box<dyn FnOnce() + Send>;
 type Schedule = dyn Fn(Job) -> std::result::Result<(), String> + Send + Sync;
@@ -121,7 +123,10 @@ impl Backend for GuiBackend {
         self.0.insert_text(app, text)
     }
     fn click(&self, t: InputTarget<'_>, p: Point, button: MouseButton, count: u32) -> Result<()> {
-        self.0.click(t, p, button, count)
+        if t.delivery == computer_use::Delivery::Global && !t.app.is_active {
+            return self.0.click(t, p, button, count);
+        }
+        pointer::click(t, p, button, count)
     }
     fn scroll(&self, t: InputTarget<'_>, p: Point, dx: f64, dy: f64) -> Result<()> {
         if matches!(
@@ -133,7 +138,10 @@ impl Backend for GuiBackend {
         self.0.scroll(t, p, dx, dy)
     }
     fn drag(&self, t: InputTarget<'_>, from: Point, to: Point) -> Result<()> {
-        self.0.drag(t, from, to)
+        if t.delivery == computer_use::Delivery::Global && !t.app.is_active {
+            return self.0.drag(t, from, to);
+        }
+        pointer::drag(t, from, to)
     }
     fn type_text(&self, t: InputTarget<'_>, text: &str) -> Result<()> {
         self.0.type_text(t, text)

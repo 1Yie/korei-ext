@@ -23,6 +23,8 @@ use agent_tool::{schema_for, Args, ToolError, ToolResult, ToolSpec};
 /// Upper bound on `wait` — a model parking the turn for minutes is a bug, not
 /// a strategy.
 const MAX_WAIT_MS: u64 = 10_000;
+/// Default dwell for `hover` when the model omits `duration_ms`.
+const DEFAULT_HOVER_MS: u64 = 400;
 /// Default wheel steps for `scroll` when the model omits the amount.
 const DEFAULT_SCROLL_STEPS: i32 = 3;
 
@@ -60,6 +62,7 @@ struct ComputerArgs {
     scroll_amount: Option<i32>,
 
     /// `wait`: milliseconds to pause. `hold_key`: how long to hold the chord.
+    /// `hover`: optional milliseconds to keep hovering (default 400).
     duration_ms: Option<u64>,
 }
 
@@ -70,7 +73,7 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
             "For application tasks, keep the user's chat in front. Do not ask the user to focus the app, \
              switch applications, or click the desktop to activate it. Use ui_snapshot(app) even when \
              the window is covered. Supply app, snapshot_id and \
-             element for left_click, set_value or select_text (text), invoke (secondary_action), \
+             element for left_click, hover (optional duration_ms), set_value or select_text (text), invoke (secondary_action), \
              or scroll (scroll_direction, pages). Prefer set_value for editable controls. For type/key, \
              use app and snapshot_id to target the app's own focused control. \
              For window pixels use screenshot(app) and send its app, snapshot_id and coordinate. \
@@ -83,6 +86,7 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
              it prints the grid size), never the real screen resolution; \
              out-of-range values clamp. Actions: `left_click`, `right_click`, \
              `middle_click`, `double_click`, `mouse_move` (`coordinate`), \
+             `hover` (`coordinate` + optional `duration_ms`, default 400ms), \
              `left_click_drag` (`start_coordinate` → `coordinate`), `type` \
              (`text`), `key` (`text`, e.g. `ctrl+s`), `hold_key` (`text` + \
              `duration_ms`), `scroll` (`scroll_direction` + `scroll_amount`), \
@@ -158,18 +162,21 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
 
     if application {
         let backend = ctx.ui_backend()?;
-        let req = match request(&parsed)? {
+        let (req, hover_ms) = match request(&parsed)? {
             AppRequest::Launch(name) => {
                 backend.launch(&name).await.map_err(fail)?;
                 return Ok(ToolResult::text(format!("Launched {name:?}")));
             }
-            AppRequest::Act(req) => req,
+            AppRequest::Act { request, hover_ms } => (request, hover_ms),
         };
         let target = format!("{:?}", req.app);
         backend
             .perform(req, ctx.cancel_flag())
             .await
             .map_err(fail)?;
+        if let Some(ms) = hover_ms {
+            sleep_cancellable(ms, ctx.cancel_flag(), "hover").await?;
+        }
         return Ok(ToolResult::text(format!(
             "Requested {action} in {target}. The effect is unverified. Check a fresh ui_snapshot \
              or screenshot of the same app before proceeding. Do not assume success or repeat the click blindly."
@@ -201,6 +208,14 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
             let at = need_coordinate(&parsed, &action)?;
             desktop.move_to(at).await.map_err(fail)?;
             format!("moved the pointer to ({}, {})", at[0], at[1])
+        }
+        "hover" => {
+            let desktop = ctx.desktop()?;
+            let at = need_coordinate(&parsed, &action)?;
+            let ms = hover_duration(parsed.duration_ms)?;
+            desktop.move_to(at).await.map_err(fail)?;
+            sleep_cancellable(ms, ctx.cancel_flag(), "hover").await?;
+            format!("hovered at ({}, {}) for {ms}ms", at[0], at[1])
         }
         "left_click_drag" => {
             let desktop = ctx.desktop()?;
@@ -287,18 +302,7 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
             desktop.check_available().map_err(fail)?;
             // Sliced so a user "stop" (the shared cancel flag) ends the wait
             // within ~100 ms instead of after up to MAX_WAIT_MS.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
-            while std::time::Instant::now() < deadline {
-                if ctx
-                    .cancel_flag()
-                    .as_ref()
-                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
-                {
-                    return Err(ToolError::Failed("wait cancelled by user".into()));
-                }
-                let left = deadline - std::time::Instant::now();
-                tokio::time::sleep(left.min(std::time::Duration::from_millis(100))).await;
-            }
+            sleep_cancellable(ms, ctx.cancel_flag(), "wait").await?;
             format!("waited {ms}ms")
         }
         "cursor_position" => {
@@ -318,7 +322,7 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
         other => {
             return Err(ToolError::Args(format!(
                 "unknown action `{other}` — valid: left_click, right_click, middle_click, \
-                 double_click, mouse_move, left_click_drag, type, key, hold_key, scroll, \
+                 double_click, mouse_move, hover, left_click_drag, type, key, hold_key, scroll, \
                  wait, cursor_position, launch (for a fresh view of the screen use the \
                  `screenshot` tool)"
             )))
@@ -342,7 +346,39 @@ fn scoped(args: &Args) -> bool {
 
 enum AppRequest {
     Launch(String),
-    Act(Request),
+    Act {
+        request: Request,
+        hover_ms: Option<u64>,
+    },
+}
+
+fn hover_duration(raw: Option<u64>) -> Result<u64, ToolError> {
+    let ms = raw.unwrap_or(DEFAULT_HOVER_MS);
+    if ms == 0 || ms > MAX_WAIT_MS {
+        return Err(ToolError::Args(format!(
+            "`hover` duration_ms must be 1..={MAX_WAIT_MS}"
+        )));
+    }
+    Ok(ms)
+}
+
+async fn sleep_cancellable(
+    ms: u64,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    label: &str,
+) -> Result<(), ToolError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < deadline {
+        if cancel
+            .as_ref()
+            .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(ToolError::Failed(format!("{label} cancelled by user")));
+        }
+        let left = deadline - std::time::Instant::now();
+        tokio::time::sleep(left.min(std::time::Duration::from_millis(100))).await;
+    }
+    Ok(())
 }
 
 fn request(a: &ComputerArgs) -> Result<AppRequest, ToolError> {
@@ -381,7 +417,7 @@ fn request(a: &ComputerArgs) -> Result<AppRequest, ToolError> {
                 action.as_str(),
                 "type" | "key" | "set_value" | "select_text"
             )
-        || a.duration_ms.is_some()
+        || a.duration_ms.is_some() && action != "hover"
         || a.scroll_amount.is_some()
     {
         return Err(error("unexpected parameters for this application action"));
@@ -406,8 +442,13 @@ fn request(a: &ComputerArgs) -> Result<AppRequest, ToolError> {
     if a.secondary_action.is_some() && action != "invoke" {
         return Err(error("secondary_action requires invoke"));
     }
+    let mut hover_ms = None;
     let op = match action.as_str() {
         "left_click" => Action::Click(location()?, agent_computer::MouseButton::Left, 1),
+        "hover" => {
+            hover_ms = Some(hover_duration(a.duration_ms)?);
+            Action::Hover(location()?)
+        }
         "middle_click" | "right_click" | "double_click" => {
             let at = Location::Pixel(need_coordinate(a, &action)?);
             let button = match action.as_str() {
@@ -457,11 +498,14 @@ fn request(a: &ComputerArgs) -> Result<AppRequest, ToolError> {
         }
         _ => return Err(error("unsupported application action or target")),
     };
-    Ok(AppRequest::Act(Request {
-        app: app.to_string(),
-        snapshot_id,
-        action: op,
-    }))
+    Ok(AppRequest::Act {
+        request: Request {
+            app: app.to_string(),
+            snapshot_id,
+            action: op,
+        },
+        hover_ms,
+    })
 }
 
 /// Only actions that actually position the pointer have a preview.
@@ -472,23 +516,32 @@ pub enum PointerAction {
         at: Location,
         end: Option<Location>,
         click: bool,
+        hover: bool,
     },
     Move([i32; 2]),
+    Hover([i32; 2]),
     Click([i32; 2]),
     Drag([i32; 2], [i32; 2]),
 }
 
 pub fn pointer_action(args: &Args) -> Option<PointerAction> {
     if scoped(args) {
-        let AppRequest::Act(req) = request(&serde_json::from_value(args.clone()).ok()?).ok()?
+        let AppRequest::Act { request: req, .. } =
+            request(&serde_json::from_value(args.clone()).ok()?).ok()?
         else {
             return None;
         };
-        let (at, end, click) = match req.action {
-            Action::Click(at, _, _) => (at, None, true),
-            Action::Invoke(i, _) => (Location::Element(i), None, false),
-            Action::Scroll(at, _, _) => (at, None, false),
-            Action::Drag(from, to) => (Location::Pixel(from), Some(Location::Pixel(to)), false),
+        let (at, end, click, hover) = match req.action {
+            Action::Click(at, _, _) => (at, None, true, false),
+            Action::Hover(at) => (at, None, false, true),
+            Action::Invoke(i, _) => (Location::Element(i), None, false, false),
+            Action::Scroll(at, _, _) => (at, None, false, false),
+            Action::Drag(from, to) => (
+                Location::Pixel(from),
+                Some(Location::Pixel(to)),
+                false,
+                false,
+            ),
             _ => return None,
         };
         return Some(PointerAction::Application {
@@ -497,6 +550,7 @@ pub fn pointer_action(args: &Args) -> Option<PointerAction> {
             at,
             end,
             click,
+            hover,
         });
     }
     args.get("coordinate")?;
@@ -504,6 +558,7 @@ pub fn pointer_action(args: &Args) -> Option<PointerAction> {
     let at = parsed.coordinate?;
     match normalized_action(&parsed.action).as_str() {
         "mouse_move" | "scroll" => Some(PointerAction::Move(at)),
+        "hover" => Some(PointerAction::Hover(at)),
         "left_click" | "middle_click" | "right_click" | "double_click" => {
             Some(PointerAction::Click(at))
         }
@@ -536,6 +591,7 @@ pub fn describe(args: &serde_json::Value) -> String {
             "text",
             "scroll_direction",
             "pages",
+            "duration_ms",
         ] {
             if let Some(value) = args.get(key).filter(|v| !v.is_null()) {
                 summary.push_str(&format!(" {key}={value}"));
@@ -557,6 +613,10 @@ pub fn describe(args: &serde_json::Value) -> String {
         "left_click" | "right_click" | "middle_click" | "double_click" | "mouse_move" => {
             point("coordinate")
         }
+        "hover" => point("coordinate").map(|p| match ms {
+            Some(m) => format!("{p} {m}ms"),
+            None => p,
+        }),
         "left_click_drag" => match (point("start_coordinate"), point("coordinate")) {
             (Some(a), Some(b)) => Some(format!("{a} → {b}")),
             _ => None,
@@ -699,6 +759,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.contains("duration_ms must be"), "{e}");
+        let e = call(serde_json::json!({"action": "hover", "coordinate": [1, 2], "duration_ms": 0}))
+            .await
+            .unwrap_err();
+        assert!(e.contains("duration_ms must be"), "{e}");
+        let e = call(
+            serde_json::json!({"action": "hover", "coordinate": [1, 2], "duration_ms": 999_999}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.contains("duration_ms must be"), "{e}");
     }
 
     /// A well-formed call on a host with no desktop reports the probe's
@@ -727,6 +797,14 @@ mod tests {
             pointer_action(&json!({"action":" DOUBLE_CLICK ", "coordinate":[3,4]})),
             Some(PointerAction::Click([3, 4]))
         ));
+        assert!(matches!(
+            pointer_action(&json!({"action":"hover", "coordinate":[3,4]})),
+            Some(PointerAction::Hover([3, 4]))
+        ));
+        assert!(matches!(
+            pointer_action(&json!({"action":"hover", "app":"Editor", "snapshot_id":1, "element":2, "duration_ms":250})),
+            Some(PointerAction::Application { hover: true, click: false, .. })
+        ));
         assert!(pointer_action(&json!({"action":"scroll"})).is_none());
         assert!(pointer_action(&json!({"action":"key","coordinate":[3,4]})).is_none());
     }
@@ -737,6 +815,14 @@ mod tests {
         assert_eq!(
             d(serde_json::json!({"action": "left_click", "coordinate": [12, 34]})),
             "left_click (12, 34)"
+        );
+        assert_eq!(
+            d(serde_json::json!({"action": "hover", "coordinate": [12, 34]})),
+            "hover (12, 34)"
+        );
+        assert_eq!(
+            d(serde_json::json!({"action": "hover", "coordinate": [12, 34], "duration_ms": 500})),
+            "hover (12, 34) 500ms"
         );
         // A trailing newline is Enter — it must be visible on the card.
         assert_eq!(

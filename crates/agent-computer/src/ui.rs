@@ -74,6 +74,7 @@ pub struct Request {
 
 pub enum Action {
     Click(Location, crate::MouseButton, u32),
+    Hover(Location),
     Scroll(Location, crate::ScrollDir, f64),
     Drag([i32; 2], [i32; 2]),
     SetValue(usize, String),

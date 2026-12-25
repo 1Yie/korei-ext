@@ -555,6 +555,22 @@ impl UiBackend for Native {
                         let opts = click_options(at, button, count, element_needs_pointer);
                         c.click(&app, target, opts)?;
                     }
+                    Action::Hover(at) => {
+                        let point = match at {
+                            Location::Element(i) => b.visible_element_point(state, i)?,
+                            Location::Pixel(_) => b.point(at).ok_or_else(stale)?,
+                        };
+                        #[cfg(target_os = "macos")]
+                        {
+                            crate::macos::input_access()?;
+                            crate::appkit::hover(&state.app, &b.window, point)?;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let _ = point;
+                            bail!("application hover is not supported on this platform yet; use global hover");
+                        }
+                    }
                     Action::Scroll(at, dir, pages) => {
                         let direction = match dir {
                             crate::ScrollDir::Up => ScrollDirection::Up,
