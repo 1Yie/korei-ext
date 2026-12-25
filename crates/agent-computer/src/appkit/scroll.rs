@@ -64,6 +64,7 @@ fn wheel(
 ) -> Result<CGEvent> {
     let event = CGEvent::new_scroll_event(source.clone(), ScrollEventUnit::PIXEL, 2, -dy, -dx, 0)
         .map_err(|_| Error::Platform("could not create a scroll event".into()))?;
+    super::pointer::stamp_timestamp(&event);
     event.set_location(CGPoint::new(point.x, point.y));
     let id = window
         .id
@@ -92,10 +93,14 @@ fn background_wheel_targets_the_snapshot_window() {
     assert_eq!(event.get_integer_value_field(WINDOW_NUMBER), 42);
     extern "C" {
         fn CGEventGetWindowLocation(event: *const c_void) -> CGPoint;
+        fn CGEventGetTimestamp(event: *const c_void) -> u64;
     }
-    // SAFETY: the test owns the event until after the getter returns.
+    // SAFETY: the test owns the event until after the getters return.
     let local = unsafe { CGEventGetWindowLocation(event.as_ptr().cast()) };
     assert_eq!((local.x, local.y), (350., 200.));
+    let ts = unsafe { CGEventGetTimestamp(event.as_ptr().cast()) };
+    let now = super::pointer::uptime_ns();
+    assert!(ts > 0 && ts <= now && now - ts < 5_000_000_000);
     assert_eq!((event.location().x, event.location().y), (-450., 300.));
     assert_eq!(
         event.get_integer_value_field(

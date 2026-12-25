@@ -5,6 +5,12 @@
 //! `CGEventSetWindowLocation`, and the unfocused-window primer).
 //! `CGEventPostToPid` and `SLEventPostToPid` resolve to the same function on
 //! macOS, so posting through both sends every event twice to the target app.
+//! Synthetic `CGEvent`s also start with timestamp `0`, which `post_to_pid`
+//! does not fill in, and `computer-use-rs` mislabeled event field `58`
+//! (actually the event timestamp) as a click group, overwriting it with
+//! `SystemTime::subsec_nanos()` (< 1 s). That trips Chromium's
+//! SoftNavigationContext monotonic timestamp CHECK (`错误代码：5`). Stamp
+//! `CLOCK_UPTIME_RAW` nanoseconds and never overwrite field `58`.
 use computer_use::{Delivery, InputTarget, MouseButton, Point, Result, WindowInfo};
 use core_foundation::{
     base::{CFTypeRef, TCFType},
@@ -49,7 +55,7 @@ mod field {
     pub(super) const SUBTYPE: u32 = 7;
     pub(super) const TARGET_PID: u32 = 40;
     pub(super) const WINDOW_NUMBER: u32 = 51;
-    pub(super) const CLICK_GROUP: u32 = 58;
+    // Field 58 is `CGEvent`'s timestamp in nanoseconds, not a click group.
     pub(super) const WINDOW_UNDER_POINTER: u32 = 91;
     pub(super) const HANDLING_WINDOW_UNDER_POINTER: u32 = 92;
 }
@@ -149,7 +155,6 @@ impl SkyLight {
         button_number: i64,
         click_state: i64,
         phase: i64,
-        group: i64,
     ) {
         let Some(locate) = self.set_window_location else {
             return;
@@ -162,7 +167,6 @@ impl SkyLight {
             (field::SUBTYPE, 3),
             (field::TARGET_PID, i64::from(pid)),
             (field::WINDOW_NUMBER, window),
-            (field::CLICK_GROUP, group),
             (field::WINDOW_UNDER_POINTER, window),
             (field::HANDLING_WINDOW_UNDER_POINTER, window),
         ] {
@@ -237,6 +241,15 @@ fn key_window_records(window_id: u32) -> [[u8; RECORD_LEN]; 2] {
     [first, record]
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSetTimestamp(event: *mut c_void, timestamp: u64);
+}
+
+extern "C" {
+    fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateSystemWide() -> CFTypeRef;
@@ -247,6 +260,20 @@ extern "C" {
     ) -> i32;
     fn AXUIElementGetPid(element: CFTypeRef, pid: *mut i32) -> i32;
     fn CFRelease(cf: CFTypeRef);
+}
+
+pub(super) fn uptime_ns() -> u64 {
+    // SAFETY: `CLOCK_UPTIME_RAW` is a valid macOS clock ID matching
+    // `NSProcessInfo.systemUptime` / `CACurrentMediaTime` in nanoseconds.
+    unsafe { clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW) }
+}
+
+pub(super) fn stamp_timestamp(event: &CGEvent) {
+    let now = uptime_ns();
+    if now != 0 {
+        // SAFETY: `event.as_ptr()` is a live CGEventRef for the duration of the call.
+        unsafe { CGEventSetTimestamp(event.as_ptr().cast(), now) };
+    }
 }
 
 fn frontmost_pid() -> Option<i32> {
@@ -421,14 +448,6 @@ fn background_click_steps(
     steps
 }
 
-fn event_group() -> i64 {
-    i64::from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos()),
-    )
-}
-
 fn background_window(target: InputTarget<'_>) -> Option<(i32, &WindowInfo, u32)> {
     if target.delivery != Delivery::FocusedBackground {
         return None;
@@ -494,6 +513,7 @@ impl Sink {
             button,
         )
         .map_err(|_| computer_use::Error::Platform("could not create a mouse event".into()))?;
+        stamp_timestamp(&event);
         event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
         if let Some(window) = self.window {
             event.set_integer_value_field(EventField::MOUSE_EVENT_WINDOW_UNDER_MOUSE_POINTER, window);
@@ -534,7 +554,6 @@ pub(super) fn click(
             let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|_| {
                 computer_use::Error::Platform("could not create a CGEventSource".into())
             })?;
-            let group = event_group();
             let _focus = sky.focus(pid, window_id)?;
             for step in background_click_steps(point, local, button, count) {
                 let event = CGEvent::new_mouse_event(
@@ -546,6 +565,7 @@ pub(super) fn click(
                 .map_err(|_| {
                     computer_use::Error::Platform("could not create a mouse event".into())
                 })?;
+                stamp_timestamp(&event);
                 sky.stamp(
                     &event,
                     pid,
@@ -554,7 +574,6 @@ pub(super) fn click(
                     step.button_number,
                     step.clicks,
                     step.phase,
-                    group,
                 );
                 sky.post_to_pid(pid, &event);
                 if !step.wait_after.is_zero() {
@@ -583,7 +602,6 @@ pub(super) fn drag(target: InputTarget<'_>, from: Point, to: Point) -> Result<()
             let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).map_err(|_| {
                 computer_use::Error::Platform("could not create a CGEventSource".into())
             })?;
-            let group = event_group();
             let local = |p: Point| Point::new(p.x - window.frame.min_x(), p.y - window.frame.min_y());
             let emit = |kind, p: Point, clicks, phase| -> Result<()> {
                 let event = CGEvent::new_mouse_event(
@@ -595,7 +613,8 @@ pub(super) fn drag(target: InputTarget<'_>, from: Point, to: Point) -> Result<()
                 .map_err(|_| {
                     computer_use::Error::Platform("could not create a mouse event".into())
                 })?;
-                sky.stamp(&event, pid, window_id, local(p), 0, clicks, phase, group);
+                stamp_timestamp(&event);
+                sky.stamp(&event, pid, window_id, local(p), 0, clicks, phase);
                 sky.post_to_pid(pid, &event);
                 Ok(())
             };
@@ -646,8 +665,9 @@ pub(crate) fn hover(app: &computer_use::AppInfo, window: &WindowInfo, point: Poi
             CGMouseButton::Left,
         )
         .map_err(|_| computer_use::Error::Platform("could not create a mouse event".into()))?;
+        stamp_timestamp(&event);
         let local = Point::new(point.x - window.frame.min_x(), point.y - window.frame.min_y());
-        sky.stamp(&event, pid, window_id, local, 0, 0, 2, event_group());
+        sky.stamp(&event, pid, window_id, local, 0, 0, 2);
         sky.post_to_pid(pid, &event);
         return Ok(());
     }
@@ -766,17 +786,20 @@ mod tests {
             ),
             99
         );
-        skylight().stamp(&event, 42, 99, Point::new(110., 60.), 0, 1, 3, 777);
+        skylight().stamp(&event, 42, 99, Point::new(110., 60.), 0, 1, 3);
         assert_eq!(event.get_integer_value_field(field::TARGET_PID), 42);
         assert_eq!(event.get_integer_value_field(field::WINDOW_NUMBER), 99);
-        assert_eq!(event.get_integer_value_field(field::CLICK_GROUP), 777);
         assert_eq!(event.get_integer_value_field(field::GESTURE_PHASE), 3);
         assert_eq!(event.get_integer_value_field(field::SUBTYPE), 3);
         extern "C" {
             fn CGEventGetWindowLocation(event: *const c_void) -> CGPoint;
+            fn CGEventGetTimestamp(event: *const c_void) -> u64;
         }
-        // SAFETY: `event` is live until after the getter returns.
+        // SAFETY: `event` is live until after the getters return.
         let local = unsafe { CGEventGetWindowLocation(event.as_ptr().cast()) };
         assert_eq!((local.x, local.y), (110., 60.));
+        let ts = unsafe { CGEventGetTimestamp(event.as_ptr().cast()) };
+        let now = uptime_ns();
+        assert!(ts > 0 && ts <= now && now - ts < 5_000_000_000);
     }
 }
