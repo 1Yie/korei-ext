@@ -1,10 +1,10 @@
 //! macOS pointer input with a settle gap between positioning and pressing.
 //!
 //! Background window clicks must preserve `computer-use-rs`'s SkyLight
-//! synthetic focus path (`SLPSPostEventRecordTo`, `SLEventPostToPid`, window
-//! fields, `CGEventSetWindowLocation`, and the unfocused-window primer).
-//! Replacing that with bare `CGEvent::post_to_pid` drops synthetic focus and
-//! breaks clicks in Chromium, Electron, Catalyst, and AppKit background windows.
+//! synthetic focus path (`SLPSPostEventRecordTo`, window fields,
+//! `CGEventSetWindowLocation`, and the unfocused-window primer).
+//! `CGEventPostToPid` and `SLEventPostToPid` resolve to the same function on
+//! macOS, so posting through both sends every event twice to the target app.
 use computer_use::{Delivery, InputTarget, MouseButton, Point, Result, WindowInfo};
 use core_foundation::{
     base::{CFTypeRef, TCFType},
@@ -54,15 +54,11 @@ mod field {
     pub(super) const HANDLING_WINDOW_UNDER_POINTER: u32 = 92;
 }
 
-type PostToPid = unsafe extern "C" fn(i32, *const c_void);
-type SetIntegerField = unsafe extern "C" fn(*const c_void, u32, i64);
 type SetWindowLocation = unsafe extern "C" fn(*const c_void, f64, f64);
 type PostEventRecord = unsafe extern "C" fn(*const u8, *const u8) -> i32;
 type ProcessForPid = unsafe extern "C" fn(i32, *mut u8) -> i32;
 
 struct SkyLight {
-    post_to_pid: Option<PostToPid>,
-    set_integer_field: Option<SetIntegerField>,
     set_window_location: Option<SetWindowLocation>,
     post_event_record: Option<PostEventRecord>,
     process_for_pid: Option<ProcessForPid>,
@@ -100,8 +96,6 @@ impl SkyLight {
         let services = open(APP_SERVICES_PATH);
         Self {
             // SAFETY: symbol signatures match `computer-use-rs`'s SkyLight bridge.
-            post_to_pid: unsafe { resolve(sky, c"SLEventPostToPid") },
-            set_integer_field: unsafe { resolve(sky, c"SLEventSetIntegerValueField") },
             set_window_location: unsafe { resolve(sky, c"CGEventSetWindowLocation") },
             post_event_record: unsafe { resolve(sky, c"SLPSPostEventRecordTo") },
             process_for_pid: unsafe { resolve(services, c"GetProcessForPID") },
@@ -114,9 +108,7 @@ impl SkyLight {
     }
 
     fn window_event_available(&self) -> bool {
-        self.post_to_pid.is_some()
-            && self.set_integer_field.is_some()
-            && self.set_window_location.is_some()
+        self.set_window_location.is_some()
     }
 
     fn focus(&self, pid: i32, window_id: u32) -> Result<Option<FocusGuard<'_>>> {
@@ -159,10 +151,9 @@ impl SkyLight {
         phase: i64,
         group: i64,
     ) {
-        let (Some(set), Some(locate)) = (self.set_integer_field, self.set_window_location) else {
+        let Some(locate) = self.set_window_location else {
             return;
         };
-        let raw: *const c_void = event.as_ptr().cast();
         let window = i64::from(window_id);
         for (key, value) in [
             (field::GESTURE_PHASE, phase),
@@ -175,19 +166,15 @@ impl SkyLight {
             (field::WINDOW_UNDER_POINTER, window),
             (field::HANDLING_WINDOW_UNDER_POINTER, window),
         ] {
-            // SAFETY: `raw` points to a live CGEvent for the duration of the call.
-            unsafe { set(raw, key, value) };
+            event.set_integer_value_field(key, value);
         }
-        // SAFETY: `raw` points to a live CGEvent for the duration of the call.
-        unsafe { locate(raw, local.x, local.y) };
+        // SAFETY: `event.as_ptr()` points to a live CGEvent for the duration of the call.
+        unsafe { locate(event.as_ptr().cast(), local.x, local.y) };
     }
 
     fn post_to_pid(&self, pid: i32, event: &CGEvent) {
-        if let Some(post) = self.post_to_pid {
-            // SAFETY: `event.as_ptr()` points to a live CGEvent for the duration of the call.
-            unsafe { post(pid, event.as_ptr().cast()) };
-        }
-        // SkyLight reaches Chromium/Catalyst; the public path is still needed for AppKit.
+        // `CGEventPostToPid` is the same underlying symbol as `SLEventPostToPid`.
+        // Post once so Chromium/AppKit never receives duplicate down/up pairs.
         event.post_to_pid(pid);
     }
 }
