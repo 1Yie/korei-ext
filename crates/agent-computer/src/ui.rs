@@ -72,10 +72,16 @@ pub struct Request {
     pub action: Action,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScrollAmount {
+    Pages(f64),
+    Steps(i32),
+}
+
 pub enum Action {
     Click(Location, crate::MouseButton, u32),
     Hover(Location),
-    Scroll(Location, crate::ScrollDir, f64),
+    Scroll(Location, crate::ScrollDir, ScrollAmount),
     Drag([i32; 2], [i32; 2]),
     SetValue(usize, String),
     SelectText(usize, String),

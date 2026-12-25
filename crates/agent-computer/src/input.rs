@@ -11,6 +11,21 @@ pub(crate) enum Input {
     Scroll([i32; 2], ScrollDir, i32),
 }
 
+pub(crate) fn scroll_delta(dir: ScrollDir, amount: i32) -> (f64, f64) {
+    let notch = if cfg!(target_os = "linux") {
+        64.0
+    } else {
+        60.0
+    };
+    let n = f64::from(amount.clamp(1, 500)) * notch;
+    match dir {
+        ScrollDir::Up => (0., -n),
+        ScrollDir::Down => (0., n),
+        ScrollDir::Left => (-n, 0.),
+        ScrollDir::Right => (n, 0.),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl Input {
     pub async fn send(self) -> Result<()> {
@@ -53,18 +68,7 @@ impl Input {
                 Self::Type(text) => backend.type_text(target, &text)?,
                 Self::Key(key) => backend.press_key(target, &key.parse()?)?,
                 Self::Scroll(at, dir, amount) => {
-                    let notch = if cfg!(target_os = "linux") {
-                        64.0
-                    } else {
-                        60.0
-                    };
-                    let n = f64::from(amount.clamp(1, 500)) * notch;
-                    let (x, y) = match dir {
-                        ScrollDir::Up => (0., -n),
-                        ScrollDir::Down => (0., n),
-                        ScrollDir::Left => (-n, 0.),
-                        ScrollDir::Right => (n, 0.),
-                    };
+                    let (x, y) = scroll_delta(dir, amount);
                     backend.scroll(target, point(at), x, y)?;
                 }
             }

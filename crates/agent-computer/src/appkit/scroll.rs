@@ -42,8 +42,10 @@ pub(super) fn send(
         .ok_or_else(|| Error::Platform("missing scroll target window".into()))?;
     let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
         .map_err(|_| Error::Platform("could not create scroll source".into()))?;
-    // Match computer-use's pixel wheel cadence, retaining fractional page totals.
-    let steps = (dx.abs().max(dy.abs()) / 120.).ceil().max(1.) as u32;
+    // Match computer-use's pixel wheel cadence while bounding event count so
+    // large step/page scrolls stay responsive instead of stalling for seconds.
+    const MAX_WHEEL_EVENTS: f64 = 40.0;
+    let steps = wheel_event_count(dx, dy, MAX_WHEEL_EVENTS);
     let delta = |d: f64, i: u32| (d * f64::from(i) / f64::from(steps)).round() as i32;
     for i in 1..=steps {
         let step = |d| delta(d, i) - delta(d, i - 1);
@@ -51,6 +53,12 @@ pub(super) fn send(
         std::thread::sleep(Duration::from_millis(12));
     }
     Ok(())
+}
+
+fn wheel_event_count(dx: f64, dy: f64, max_events: f64) -> u32 {
+    (dx.abs().max(dy.abs()) / 120.)
+        .ceil()
+        .clamp(1.0, max_events) as u32
 }
 
 const WINDOW_NUMBER: u32 = 51;
@@ -108,4 +116,6 @@ fn background_wheel_targets_the_snapshot_window() {
         ),
         -100
     );
+    assert_eq!(wheel_event_count(0., 300., 40.), 3);
+    assert_eq!(wheel_event_count(0., 30_000., 40.), 40);
 }

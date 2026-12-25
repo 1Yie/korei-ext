@@ -571,15 +571,38 @@ impl UiBackend for Native {
                             bail!("application hover is not supported on this platform yet; use global hover");
                         }
                     }
-                    Action::Scroll(at, dir, pages) => {
+                    Action::Scroll(at, dir, amount) => {
                         let direction = match dir {
                             crate::ScrollDir::Up => ScrollDirection::Up,
                             crate::ScrollDir::Down => ScrollDirection::Down,
                             crate::ScrollDir::Right => ScrollDirection::Right,
                             crate::ScrollDir::Left => ScrollDirection::Left,
                         };
-                        let target = b.scroll_target(state, at, direction, pages)?;
-                        c.scroll_at(&app, target, direction, pages)?;
+                        match amount {
+                            ScrollAmount::Pages(pages) => {
+                                let target = b.scroll_target(state, at, direction, pages)?;
+                                c.scroll_at(&app, target, direction, pages)?;
+                            }
+                            ScrollAmount::Steps(steps) => {
+                                use computer_use::{Backend, Delivery, InputTarget};
+                                let point = match at {
+                                    Location::Element(i) => b.visible_element_point(state, i)?,
+                                    Location::Pixel(_) => b.point(at).ok_or_else(stale)?,
+                                };
+                                let (dx, dy) = crate::input::scroll_delta(dir, steps);
+                                let delivery = if cfg!(target_os = "macos") {
+                                    Delivery::FocusedBackground
+                                } else {
+                                    Delivery::Background
+                                };
+                                let target = InputTarget {
+                                    app: &state.app,
+                                    window: Some(&b.window),
+                                    delivery,
+                                };
+                                c.backend().scroll(target, point, dx, dy)?;
+                            }
+                        }
                     }
                     Action::Drag(from, to) => {
                         let start = b.point(Location::Pixel(from)).ok_or_else(stale)?;
@@ -964,6 +987,29 @@ mod targeting_tests {
         assert_eq!(
             *computer.backend().events.lock().unwrap(),
             vec![Event::Scroll(Point::new(500., 300.), 0., 320.)]
+        );
+    }
+
+    #[test]
+    fn step_scroll_delivers_exact_wheel_delta_without_page_rounding() {
+        let (computer, binding) = fixture(true, false);
+        let state = computer.state("Editor").unwrap();
+        let point = binding.visible_element_point(state, 2).unwrap();
+        let (dx, dy) = crate::input::scroll_delta(crate::ScrollDir::Down, 12);
+        let target = InputTarget {
+            app: &state.app,
+            window: Some(&binding.window),
+            delivery: Delivery::FocusedBackground,
+        };
+        computer.backend().scroll(target, point, dx, dy).unwrap();
+        let expected_y = if cfg!(target_os = "linux") {
+            768.
+        } else {
+            720.
+        };
+        assert_eq!(
+            *computer.backend().events.lock().unwrap(),
+            vec![Event::Scroll(point, 0., expected_y)]
         );
     }
 }

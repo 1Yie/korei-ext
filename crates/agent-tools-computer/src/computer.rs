@@ -17,7 +17,7 @@ use serde::Deserialize;
 
 use agent_capabilities::WorkspaceCtx;
 use agent_capabilities::{DesktopCtx, UiCtx};
-use agent_computer::ui::{Action, Location, Request};
+use agent_computer::ui::{Action, Location, Request, ScrollAmount};
 use agent_tool::{schema_for, Args, ToolError, ToolResult, ToolSpec};
 
 /// Upper bound on `wait` — a model parking the turn for minutes is a bug, not
@@ -27,6 +27,8 @@ const MAX_WAIT_MS: u64 = 10_000;
 const DEFAULT_HOVER_MS: u64 = 400;
 /// Default wheel steps for `scroll` when the model omits the amount.
 const DEFAULT_SCROLL_STEPS: i32 = 3;
+/// Upper bound on wheel steps for `scroll`.
+const MAX_SCROLL_STEPS: i32 = 500;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -41,7 +43,9 @@ struct ComputerArgs {
     element: Option<usize>,
     /// Exact action exposed by the control for invoke.
     secondary_action: Option<String>,
-    /// Application scroll distance in pages (default 1).
+    /// Application scroll distance in pages (fractions allowed, `(0, 100]`, default 1).
+    /// Relative to the target scroll area (`0.25` small nudge, `0.5` half page, `1` one page,
+    /// `3` several pages). Mutually exclusive with `scroll_amount`.
     pages: Option<f64>,
 
     /// Target `[x, y]` in screenshot coordinates (the `image` resolution the
@@ -58,7 +62,9 @@ struct ComputerArgs {
     /// `scroll` only: `up` | `down` | `left` | `right`.
     scroll_direction: Option<String>,
 
-    /// `scroll` only: wheel steps (default 3).
+    /// `scroll` only: wheel steps in `1..=500` (default 3; ~60 pt on macOS/Windows,
+    /// ~64 px on Linux per step: `1–2` fine nudge, `3–5` normal, `10–30` large jump).
+    /// Supported in both global and scoped `app` mode; mutually exclusive with `pages`.
     scroll_amount: Option<i32>,
 
     /// `wait`: milliseconds to pause. `hold_key`: how long to hold the chord.
@@ -74,7 +80,10 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
              switch applications, or click the desktop to activate it. Use ui_snapshot(app) even when \
              the window is covered. Supply app, snapshot_id and \
              element for left_click, hover (optional duration_ms), set_value or select_text (text), invoke (secondary_action), \
-             or scroll (scroll_direction, pages). Prefer set_value for editable controls. For type/key, \
+             or scroll (scroll_direction, plus either pages in (0,100] with fractions allowed \
+             or scroll_amount wheel steps in 1..=500). Choose scroll distance deliberately: \
+             small pages (0.1-0.3) or 1-2 steps for fine positioning, 0.5-1 pages or 5-10 steps \
+             for normal browsing, larger values for long lists. Prefer set_value for editable controls. For type/key, \
              use app and snapshot_id to target the app's own focused control. \
              For window pixels use screenshot(app) and send its app, snapshot_id and coordinate. \
              For explicit launch supply only action=launch and the installed app name. \
@@ -89,7 +98,8 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
              `hover` (`coordinate` + optional `duration_ms`, default 400ms), \
              `left_click_drag` (`start_coordinate` → `coordinate`), `type` \
              (`text`), `key` (`text`, e.g. `ctrl+s`), `hold_key` (`text` + \
-             `duration_ms`), `scroll` (`scroll_direction` + `scroll_amount`), \
+             `duration_ms`), `scroll` (`scroll_direction` + `scroll_amount` in 1..=500, \
+             default 3; 1-2 fine nudge, 3-5 normal, 10-30 long jump), \
               `wait` (`duration_ms`), `cursor_position`, `launch` (`text` — the \
               program name + args, e.g. `kwrite` or `code ~/project`; runs \
               detached on the real display, never through the `bash` sandbox). \
@@ -272,7 +282,7 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
                     )))
                 }
             };
-            let amount = parsed.scroll_amount.unwrap_or(DEFAULT_SCROLL_STEPS);
+            let amount = scroll_steps(parsed.scroll_amount)?;
             desktop
                 .scroll(dir, amount, parsed.coordinate)
                 .await
@@ -362,6 +372,16 @@ fn hover_duration(raw: Option<u64>) -> Result<u64, ToolError> {
     Ok(ms)
 }
 
+fn scroll_steps(raw: Option<i32>) -> Result<i32, ToolError> {
+    let steps = raw.unwrap_or(DEFAULT_SCROLL_STEPS);
+    if !(1..=MAX_SCROLL_STEPS).contains(&steps) {
+        return Err(ToolError::Args(format!(
+            "`scroll_amount` must be 1..={MAX_SCROLL_STEPS}"
+        )));
+    }
+    Ok(steps)
+}
+
 async fn sleep_cancellable(
     ms: u64,
     cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -410,7 +430,8 @@ fn request(a: &ComputerArgs) -> Result<AppRequest, ToolError> {
         }
         return Ok(AppRequest::Launch(app.to_owned()));
     }
-    if (a.pages.is_some() || a.scroll_direction.is_some()) && action != "scroll"
+    if (a.pages.is_some() || a.scroll_direction.is_some() || a.scroll_amount.is_some())
+        && action != "scroll"
         || a.start_coordinate.is_some() && action != "left_click_drag"
         || a.text.is_some()
             && !matches!(
@@ -418,7 +439,6 @@ fn request(a: &ComputerArgs) -> Result<AppRequest, ToolError> {
                 "type" | "key" | "set_value" | "select_text"
             )
         || a.duration_ms.is_some() && action != "hover"
-        || a.scroll_amount.is_some()
     {
         return Err(error("unexpected parameters for this application action"));
     }
@@ -471,13 +491,20 @@ fn request(a: &ComputerArgs) -> Result<AppRequest, ToolError> {
                 Some("right") => agent_computer::ScrollDir::Right,
                 _ => return Err(error("expected scroll_direction up, down, left or right")),
             };
-            let pages = a.pages.unwrap_or(1.);
-            if !(pages > 0. && pages <= 100.) {
-                return Err(error(
-                    "use pages in (0,100] instead of scroll_amount with app",
-                ));
-            }
-            Action::Scroll(location()?, dir, pages)
+            let amount = match (a.pages, a.scroll_amount) {
+                (Some(_), Some(_)) => {
+                    return Err(error("use either pages or scroll_amount, not both"));
+                }
+                (None, Some(steps)) => ScrollAmount::Steps(scroll_steps(Some(steps))?),
+                (raw_pages, None) => {
+                    let pages = raw_pages.unwrap_or(1.);
+                    if !(pages > 0. && pages <= 100.) {
+                        return Err(error("pages must be in (0, 100]"));
+                    }
+                    ScrollAmount::Pages(pages)
+                }
+            };
+            Action::Scroll(location()?, dir, amount)
         }
         "set_value" => Action::SetValue(index()?, text()?),
         "select_text" => Action::SelectText(index()?, need_text(a, &action)?.to_owned()),
@@ -590,6 +617,7 @@ pub fn describe(args: &serde_json::Value) -> String {
             "secondary_action",
             "text",
             "scroll_direction",
+            "scroll_amount",
             "pages",
             "duration_ms",
         ] {
@@ -725,6 +753,59 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.contains("scroll_direction"), "{e}");
+        let e = call(serde_json::json!({
+            "action": "scroll",
+            "scroll_direction": "down",
+            "scroll_amount": 0
+        }))
+        .await
+        .unwrap_err();
+        assert!(e.contains("scroll_amount") && e.contains("1..=500"), "{e}");
+        let e = call(serde_json::json!({
+            "action": "scroll",
+            "scroll_direction": "down",
+            "scroll_amount": 501
+        }))
+        .await
+        .unwrap_err();
+        assert!(e.contains("scroll_amount") && e.contains("1..=500"), "{e}");
+        let parsed: ComputerArgs = serde_json::from_value(serde_json::json!({
+            "action": "scroll",
+            "app": "Editor",
+            "snapshot_id": 1,
+            "element": 2,
+            "scroll_direction": "down",
+            "pages": 1.5,
+            "scroll_amount": 5
+        }))
+        .unwrap();
+        let e = request(&parsed).err().unwrap().to_string();
+        assert!(e.contains("either pages or scroll_amount"), "{e}");
+        let parsed: ComputerArgs = serde_json::from_value(serde_json::json!({
+            "action": "scroll",
+            "app": "Editor",
+            "snapshot_id": 1,
+            "element": 2,
+            "scroll_direction": "down",
+            "scroll_amount": 12
+        }))
+        .unwrap();
+        let AppRequest::Act { request: req, .. } = request(&parsed).unwrap() else {
+            panic!("expected scoped act");
+        };
+        assert!(matches!(
+            req.action,
+            Action::Scroll(Location::Element(2), agent_computer::ScrollDir::Down, ScrollAmount::Steps(12))
+        ));
+        assert!(describe(&serde_json::json!({
+            "action": "scroll",
+            "app": "Editor",
+            "snapshot_id": 1,
+            "element": 2,
+            "scroll_direction": "down",
+            "scroll_amount": 12
+        }))
+        .contains("scroll_amount=12"));
 
         let e = call(serde_json::json!({"action": "wait"}))
             .await

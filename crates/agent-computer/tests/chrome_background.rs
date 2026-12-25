@@ -110,7 +110,11 @@ async fn click_once_without_activating_chrome() -> Result<()> {
         Request {
             app: CHROME.into(),
             snapshot_id: shot.snapshot_id,
-            action: Action::Scroll(Location::Pixel(at), ScrollDir::Down, 1.0),
+            action: Action::Scroll(
+                Location::Pixel(at),
+                ScrollDir::Down,
+                agent_computer::ui::ScrollAmount::Pages(1.0),
+            ),
         },
         None,
     )
