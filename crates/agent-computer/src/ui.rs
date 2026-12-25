@@ -34,6 +34,28 @@ pub trait UiBackend: Send + Sync {
     ) -> Result<()> {
         bail!("application control unavailable")
     }
+    async fn perform_batch(
+        &self,
+        requests: Vec<Request>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<BatchResult> {
+        let mut completed = 0;
+        for req in requests {
+            if let Err(err) = self.perform(req, cancel.clone()).await {
+                return Ok(BatchResult {
+                    completed,
+                    window_id: None,
+                    error: Some(err.to_string()),
+                });
+            }
+            completed += 1;
+        }
+        Ok(BatchResult {
+            completed,
+            window_id: None,
+            error: None,
+        })
+    }
     fn screen_point(&self, _app: &str, _id: u64, _at: Location) -> Option<ScreenPoint> {
         None
     }
@@ -66,6 +88,12 @@ pub enum Location {
     Pixel([i32; 2]),
 }
 
+pub struct BatchResult {
+    pub completed: usize,
+    pub window_id: Option<u64>,
+    pub error: Option<String>,
+}
+
 pub struct Request {
     pub app: String,
     pub snapshot_id: u64,
@@ -88,6 +116,7 @@ pub enum Action {
     Invoke(usize, String),
     Type(String),
     Key(String),
+    Wait(u64),
 }
 
 pub struct UiApp {

@@ -91,6 +91,15 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
     ctx: Arc<C>,
 ) -> Result<ToolResult, ToolError> {
     let args = parse(&args).map_err(ToolError::Args)?;
+    let id = crate::ui::window_id(args.window_id.as_deref()).map_err(ToolError::Args)?;
+    capture(args.app.as_deref(), id, &ctx).await
+}
+
+pub(crate) async fn capture<C: WorkspaceCtx + DesktopCtx>(
+    app: Option<&str>,
+    window_id: Option<u64>,
+    ctx: &Arc<C>,
+) -> Result<ToolResult, ToolError> {
     // The workspace-local staging dir the composer already uses for pasted
     // images, so captures sit with their siblings. Its name comes from the
     // host, not from here.
@@ -101,11 +110,10 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
         ".{}.tmp.png",
         dest.file_stem().unwrap().to_string_lossy()
     )));
-    let (path, mut content) = if let Some(name) = args.app {
-        let id = crate::ui::window_id(args.window_id.as_deref()).map_err(ToolError::Args)?;
+    let (path, mut content) = if let Some(name) = app {
         let shot = ctx
             .ui_backend()?
-            .screenshot(&name, id)
+            .screenshot(name, window_id)
             .await
             .map_err(|e| ToolError::Failed(e.to_string()))?;
         tokio::fs::write(&dest, shot.png)
@@ -115,7 +123,7 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
         let id = shot.snapshot_id;
         let info = format!(
             "window of {name:?}, image: {w}x{h}. Use app={name:?} and snapshot_id={id} \
-             for one computer action at window pixel coordinates."
+             with computer at window pixel coordinates."
         );
         (dest, info)
     } else {

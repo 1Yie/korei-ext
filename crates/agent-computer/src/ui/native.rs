@@ -68,6 +68,7 @@ use std::sync::Mutex;
 #[derive(Default)]
 pub(super) struct Native(Mutex<Option<Binding>>);
 
+#[derive(Clone)]
 struct Binding {
     id: u64,
     name: String,
@@ -79,7 +80,7 @@ struct Binding {
     image: Option<[u32; 2]>,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Identity {
     role: String,
     identifier: Option<String>,
@@ -465,175 +466,321 @@ impl UiBackend for Native {
         request: Request,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<()> {
-        let b = self.take(&request.app, request.snapshot_id)?;
+        let report = self.perform_batch(vec![request], cancel).await?;
+        match report.error {
+            Some(err) => bail!(err),
+            None => Ok(()),
+        }
+    }
+
+    async fn perform_batch(
+        &self,
+        requests: Vec<Request>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<BatchResult> {
+        let Some(first) = requests.first() else {
+            return Ok(BatchResult {
+                completed: 0,
+                window_id: None,
+                error: None,
+            });
+        };
+        if requests
+            .iter()
+            .any(|r| r.app != first.app || r.snapshot_id != first.snapshot_id)
+        {
+            bail!("batched application actions must share the same app and snapshot_id");
+        }
+        let b = Arc::new(self.take(&first.app, first.snapshot_id)?);
+        let window_id = b.window.id;
         // Losing the caller while resolving the target must not deliver input.
-        let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
+        let (lifetime, guard) = tokio::sync::oneshot::channel::<()>();
         tokio::task::spawn_blocking(move || {
-            let mut c = computer()?;
+            let _guard = guard;
+            let mut c = Some(computer()?);
             let app = format!("pid:{}", b.pid);
-            // Pixel scrolling also needs the tree: the wheel distance is based
-            // on the scroll area under the point, not just the window size.
-            let mut opts = options()
-                .include_tree(b.image.is_none() || matches!(request.action, Action::Scroll(..)));
-            if let Some(id) = b.window.id {
-                opts = opts.window(WindowSelector::Id(id));
-            }
-            let state = c.get_app_state(&app, &opts)?;
-            if state.app.name != b.name
-                || state.app.pid != Some(b.pid)
-                || state.window != b.window
-                || lifetime.is_closed()
-                || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
-            {
-                return Err(stale());
-            }
-            let check = |at| b.checked(state, at);
-            if matches!(request.action, Action::Type(_) | Action::Key(_)) {
-                if b.focused != state.focused {
-                    return Err(stale());
-                }
-                if let Some(i) = b.focused {
-                    check(Location::Element(i))?;
-                }
-            }
-            #[cfg(target_os = "macos")]
-            let element_needs_pointer =
-                if let Action::Click(Location::Element(index), crate::MouseButton::Left, 1) =
-                    request.action
-                {
-                    let needs_pointer = b.element_needs_pointer(state, index)?;
-                    if needs_pointer {
-                        crate::macos::input_access()?;
+            let total = requests.len();
+            let mut completed = 0usize;
+            let mut mutated = false;
+            for (idx, request) in requests.into_iter().enumerate() {
+                if let Action::Wait(ms) = request.action {
+                    if let Err(err) = sleep_blocking(ms, &lifetime, cancel.as_ref(), "wait") {
+                        return Ok(BatchResult {
+                            completed,
+                            window_id,
+                            error: Some(err.to_string()),
+                        });
                     }
-                    needs_pointer
-                } else {
-                    false
+                    completed += 1;
+                    continue;
+                }
+                let action = request.action;
+                let settle_after = match action {
+                    Action::Click(..) | Action::Drag(..) | Action::Invoke(..) | Action::Key(..) => {
+                        Some(120u64)
+                    }
+                    Action::Type(..) | Action::Scroll(..) | Action::SetValue(..) => Some(40u64),
+                    Action::Hover(..) | Action::SelectText(..) | Action::Wait(..) => None,
                 };
-            // Resolve the click on the worker, before queuing any pointer event.
-            // AXPress and a simulated click are mutually exclusive, even on error.
-            #[cfg(target_os = "macos")]
-            if let Action::Click(at @ Location::Pixel(_), crate::MouseButton::Left, 1) =
-                request.action
-            {
-                if !state.app.is_active && b.pid != std::process::id() {
-                    use computer_use::Backend;
-                    let info = state.app.clone();
-                    let point = b.point(at).ok_or_else(stale)?;
-                    if let Some(control) =
-                        crate::appkit::resolve_press(c.backend(), &info, &b.window, point)?
-                    {
-                        if lifetime.is_closed()
-                            || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
-                        {
-                            bail!("desktop control stopped");
-                        }
-                        tracing::debug!(pid = b.pid, "background window click via AXPress");
-                        c.backend().perform_action(&control, "AXPress")?;
-                        return Ok(());
+                let (next_c, outcome) = match run_app_action(
+                    c.take().unwrap(),
+                    b.clone(),
+                    app.clone(),
+                    action,
+                    mutated,
+                    lifetime.is_closed(),
+                    cancel.clone(),
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        return Ok(BatchResult {
+                            completed,
+                            window_id,
+                            error: Some(err.to_string()),
+                        });
                     }
-                    crate::macos::input_access()?;
-                    tracing::debug!(pid = b.pid, "background window click via synthetic focus");
+                };
+                c = Some(next_c);
+                if let Err(err) = outcome {
+                    return Ok(BatchResult {
+                        completed,
+                        window_id,
+                        error: Some(err.to_string()),
+                    });
+                }
+                mutated = true;
+                completed += 1;
+                if idx + 1 < total {
+                    if let Some(ms) = settle_after {
+                        if let Err(err) = sleep_blocking(ms, &lifetime, cancel.as_ref(), "settle")
+                        {
+                            return Ok(BatchResult {
+                                completed,
+                                window_id,
+                                error: Some(err.to_string()),
+                            });
+                        }
+                    }
                 }
             }
-            #[cfg(target_os = "macos")]
-            let main = requires_appkit(b.pid, &request.action) || element_needs_pointer;
-            #[cfg(not(target_os = "macos"))]
-            let element_needs_pointer = false;
-            let deliver = move || -> Result<()> {
-                if lifetime.is_closed()
-                    || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
-                {
-                    bail!("desktop control stopped");
+            Ok(BatchResult {
+                completed,
+                window_id,
+                error: None,
+            })
+        })
+        .await?
+    }
+}
+
+fn sleep_blocking(
+    ms: u64,
+    lifetime: &tokio::sync::oneshot::Sender<()>,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    label: &str,
+) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < deadline {
+        if lifetime.is_closed() || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!("{label} cancelled by user");
+        }
+        let left = deadline - std::time::Instant::now();
+        std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
+    }
+    Ok(())
+}
+
+fn run_app_action(
+    mut c: Computer<Platform>,
+    b: Arc<Binding>,
+    app: String,
+    action: Action,
+    after_mutation: bool,
+    caller_closed: bool,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<(Computer<Platform>, Result<()>)> {
+    // Pixel scrolling also needs the tree: the wheel distance is based
+    // on the scroll area under the point, not just the window size.
+    let mut opts = options()
+        .include_tree(b.image.is_none() || matches!(action, Action::Scroll(..)));
+    if let Some(id) = b.window.id {
+        opts = opts.window(WindowSelector::Id(id));
+    }
+    let state = match c.get_app_state(&app, &opts) {
+        Ok(state) => state,
+        Err(err) => return Ok((c, Err(err.into()))),
+    };
+    if state.app.name != b.name
+        || state.app.pid != Some(b.pid)
+        || state.window != b.window
+        || caller_closed
+        || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+    {
+        return Ok((c, Err(stale())));
+    }
+    let check = |at| b.checked(state, at);
+    // Standalone Type/Key must match the captured focused element. Inside a
+    // batch after an earlier click/action, focus may legitimately have moved
+    // within the same validated window of the same PID.
+    if !after_mutation && matches!(action, Action::Type(_) | Action::Key(_)) {
+        if b.focused != state.focused {
+            return Ok((c, Err(stale())));
+        }
+        if let Some(i) = b.focused {
+            if let Err(err) = check(Location::Element(i)) {
+                return Ok((c, Err(err)));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let element_needs_pointer =
+        if let Action::Click(Location::Element(index), crate::MouseButton::Left, 1) = action {
+            let needs_pointer = match b.element_needs_pointer(state, index) {
+                Ok(v) => v,
+                Err(err) => return Ok((c, Err(err))),
+            };
+            if needs_pointer {
+                if let Err(err) = crate::macos::input_access() {
+                    return Ok((c, Err(err)));
                 }
-                let state = c.state(&app).ok_or_else(stale)?;
-                let check = |at| b.checked(state, at);
-                match request.action {
-                    Action::Click(at, button, count) => {
-                        let target = check(at)?;
-                        // Auto is selected only before any action is attempted.
-                        // It never retries an AX action after an error.
-                        let opts = click_options(at, button, count, element_needs_pointer);
-                        c.click(&app, target, opts)?;
+            }
+            needs_pointer
+        } else {
+            false
+        };
+    // Resolve the click on the worker, before queuing any pointer event.
+    // AXPress and a simulated click are mutually exclusive, even on error.
+    #[cfg(target_os = "macos")]
+    if let Action::Click(at @ Location::Pixel(_), crate::MouseButton::Left, 1) = action {
+        if !state.app.is_active && b.pid != std::process::id() {
+            use computer_use::Backend;
+            let info = state.app.clone();
+            let point = match b.point(at).ok_or_else(stale) {
+                Ok(p) => p,
+                Err(err) => return Ok((c, Err(err))),
+            };
+            match crate::appkit::resolve_press(c.backend(), &info, &b.window, point) {
+                Ok(Some(control)) => {
+                    if caller_closed || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Ok((c, Err(anyhow::anyhow!("desktop control stopped"))));
                     }
-                    Action::Hover(at) => {
+                    tracing::debug!(pid = b.pid, "background window click via AXPress");
+                    let res = c
+                        .backend()
+                        .perform_action(&control, "AXPress")
+                        .map_err(Into::into);
+                    return Ok((c, res));
+                }
+                Ok(None) => {}
+                Err(err) => return Ok((c, Err(err))),
+            }
+            if let Err(err) = crate::macos::input_access() {
+                return Ok((c, Err(err)));
+            }
+            tracing::debug!(pid = b.pid, "background window click via synthetic focus");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let main = requires_appkit(b.pid, &action) || element_needs_pointer;
+    #[cfg(not(target_os = "macos"))]
+    let element_needs_pointer = false;
+    let b_window = b.window.clone();
+    let deliver = move || -> (Computer<Platform>, Result<()>) {
+        let outcome = (|| -> Result<()> {
+            if caller_closed || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                bail!("desktop control stopped");
+            }
+            let state = c.state(&app).ok_or_else(stale)?;
+            let check = |at| b.checked(state, at);
+        match action {
+            Action::Click(at, button, count) => {
+                let target = check(at)?;
+                // Auto is selected only before any action is attempted.
+                // It never retries an AX action after an error.
+                let opts = click_options(at, button, count, element_needs_pointer);
+                c.click(&app, target, opts)?;
+            }
+            Action::Hover(at) => {
+                let point = match at {
+                    Location::Element(i) => b.visible_element_point(state, i)?,
+                    Location::Pixel(_) => b.point(at).ok_or_else(stale)?,
+                };
+                #[cfg(target_os = "macos")]
+                {
+                    crate::macos::input_access()?;
+                    crate::appkit::hover(&state.app, &b_window, point)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = point;
+                    bail!(
+                        "application hover is not supported on this platform yet; use global hover"
+                    );
+                }
+            }
+            Action::Scroll(at, dir, amount) => {
+                let direction = match dir {
+                    crate::ScrollDir::Up => ScrollDirection::Up,
+                    crate::ScrollDir::Down => ScrollDirection::Down,
+                    crate::ScrollDir::Right => ScrollDirection::Right,
+                    crate::ScrollDir::Left => ScrollDirection::Left,
+                };
+                match amount {
+                    ScrollAmount::Pages(pages) => {
+                        let target = b.scroll_target(state, at, direction, pages)?;
+                        c.scroll_at(&app, target, direction, pages)?;
+                    }
+                    ScrollAmount::Steps(steps) => {
+                        use computer_use::{Backend, Delivery, InputTarget};
                         let point = match at {
                             Location::Element(i) => b.visible_element_point(state, i)?,
                             Location::Pixel(_) => b.point(at).ok_or_else(stale)?,
                         };
-                        #[cfg(target_os = "macos")]
-                        {
-                            crate::macos::input_access()?;
-                            crate::appkit::hover(&state.app, &b.window, point)?;
-                        }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            let _ = point;
-                            bail!("application hover is not supported on this platform yet; use global hover");
-                        }
-                    }
-                    Action::Scroll(at, dir, amount) => {
-                        let direction = match dir {
-                            crate::ScrollDir::Up => ScrollDirection::Up,
-                            crate::ScrollDir::Down => ScrollDirection::Down,
-                            crate::ScrollDir::Right => ScrollDirection::Right,
-                            crate::ScrollDir::Left => ScrollDirection::Left,
+                        let (dx, dy) = crate::input::scroll_delta(dir, steps);
+                        let delivery = if cfg!(target_os = "macos") {
+                            Delivery::FocusedBackground
+                        } else {
+                            Delivery::Background
                         };
-                        match amount {
-                            ScrollAmount::Pages(pages) => {
-                                let target = b.scroll_target(state, at, direction, pages)?;
-                                c.scroll_at(&app, target, direction, pages)?;
-                            }
-                            ScrollAmount::Steps(steps) => {
-                                use computer_use::{Backend, Delivery, InputTarget};
-                                let point = match at {
-                                    Location::Element(i) => b.visible_element_point(state, i)?,
-                                    Location::Pixel(_) => b.point(at).ok_or_else(stale)?,
-                                };
-                                let (dx, dy) = crate::input::scroll_delta(dir, steps);
-                                let delivery = if cfg!(target_os = "macos") {
-                                    Delivery::FocusedBackground
-                                } else {
-                                    Delivery::Background
-                                };
-                                let target = InputTarget {
-                                    app: &state.app,
-                                    window: Some(&b.window),
-                                    delivery,
-                                };
-                                c.backend().scroll(target, point, dx, dy)?;
-                            }
-                        }
+                        let target = InputTarget {
+                            app: &state.app,
+                            window: Some(&b_window),
+                            delivery,
+                        };
+                        c.backend().scroll(target, point, dx, dy)?;
                     }
-                    Action::Drag(from, to) => {
-                        let start = b.point(Location::Pixel(from)).ok_or_else(stale)?;
-                        let end = b.point(Location::Pixel(to)).ok_or_else(stale)?;
-                        c.drag_screen(&app, start, end)?;
-                    }
-                    Action::SetValue(i, text) => {
-                        check(Location::Element(i))?;
-                        c.set_value(&app, i, &text)?;
-                    }
-                    Action::SelectText(i, text) => {
-                        check(Location::Element(i))?;
-                        c.select_text(&app, i, &TextSelection::new(text))?;
-                    }
-                    Action::Invoke(i, name) => {
-                        check(Location::Element(i))?;
-                        c.perform_secondary_action(&app, i, &name)?;
-                    }
-                    Action::Type(text) => c.type_text(&app, &text)?,
-                    Action::Key(key) => c.press_key(&app, &key)?,
                 }
-                Ok(())
-            };
-            #[cfg(target_os = "macos")]
-            if main {
-                return crate::appkit::on_main(deliver);
             }
-            deliver()
-        })
-        .await?
+            Action::Drag(from, to) => {
+                let start = b.point(Location::Pixel(from)).ok_or_else(stale)?;
+                let end = b.point(Location::Pixel(to)).ok_or_else(stale)?;
+                c.drag_screen(&app, start, end)?;
+            }
+            Action::SetValue(i, text) => {
+                check(Location::Element(i))?;
+                c.set_value(&app, i, &text)?;
+            }
+            Action::SelectText(i, text) => {
+                check(Location::Element(i))?;
+                c.select_text(&app, i, &TextSelection::new(text))?;
+            }
+            Action::Invoke(i, name) => {
+                check(Location::Element(i))?;
+                c.perform_secondary_action(&app, i, &name)?;
+            }
+            Action::Type(text) => c.type_text(&app, &text)?,
+            Action::Key(key) => c.press_key(&app, &key)?,
+            Action::Wait(_) => unreachable!("Wait handled before dispatch"),
+        }
+        Ok(())
+        })();
+        (c, outcome)
+    };
+    #[cfg(target_os = "macos")]
+    if main {
+        return crate::appkit::on_main(move || Ok(deliver()));
     }
+    Ok(deliver())
 }
 
 #[test]
