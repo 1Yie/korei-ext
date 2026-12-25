@@ -98,7 +98,7 @@ impl DesktopBackend for WindowsBackend {
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        Input::Drag(self.map(from), self.map(to)).send().await
+        Input::Drag(self.map(from), self.map(to), None).send().await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {

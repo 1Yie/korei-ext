@@ -281,6 +281,18 @@ pub trait DesktopBackend: Send + Sync {
     /// Press left at `from`, move to `to`, release.
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()>;
 
+    /// Press left at `from`, move to `to` over `duration_ms` (when supported),
+    /// and release. Backends without configurable drag timing fall back to
+    /// [`Self::drag`].
+    async fn drag_with_duration(
+        &self,
+        from: [i32; 2],
+        to: [i32; 2],
+        _duration_ms: Option<u64>,
+    ) -> Result<()> {
+        self.drag(from, to).await
+    }
+
     /// Type `text` into the focused window.
     async fn type_text(&self, text: &str) -> Result<()>;
 

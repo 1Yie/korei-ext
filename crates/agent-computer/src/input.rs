@@ -5,7 +5,7 @@ use anyhow::Result;
 
 pub(crate) enum Input {
     Click([i32; 2], MouseButton, u32),
-    Drag([i32; 2], [i32; 2]),
+    Drag([i32; 2], [i32; 2], Option<u64>),
     Type(String),
     Key(String),
     Scroll([i32; 2], ScrollDir, i32),
@@ -64,7 +64,17 @@ impl Input {
                 Self::Click(at, button, count) => {
                     backend.click(target, point(at), button.into(), count)?
                 }
-                Self::Drag(from, to) => backend.drag(target, point(from), point(to))?,
+                Self::Drag(from, to, duration_ms) => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::appkit::drag(target, point(from), point(to), duration_ms)?;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = duration_ms;
+                        backend.drag(target, point(from), point(to))?;
+                    }
+                }
                 Self::Type(text) => backend.type_text(target, &text)?,
                 Self::Key(key) => backend.press_key(target, &key.parse()?)?,
                 Self::Scroll(at, dir, amount) => {

@@ -54,6 +54,9 @@ struct ActionStep {
     pages: Option<f64>,
     /// Target `[x, y]` in screenshot coordinates.
     coordinate: Option<[i32; 2]>,
+    /// `left_click_drag` only: control index from ui_snapshot where the drag starts.
+    /// Mutually exclusive with `start_coordinate`.
+    start_element: Option<usize>,
     /// `left_click_drag` only: where the drag starts.
     start_coordinate: Option<[i32; 2]>,
     /// `type`: text to type. `key` / `hold_key`: key or chord, e.g. `"Return"`, `"ctrl+s"`.
@@ -64,7 +67,8 @@ struct ActionStep {
     /// ~64 px Linux per step: `1–2` fine nudge, `3–5` normal, `10–30` large jump).
     /// Supported in both global and scoped `app` mode; mutually exclusive with `pages`.
     scroll_amount: Option<i32>,
-    /// `wait` / `hold_key` / `hover`: duration in milliseconds (`1..=10000`).
+    /// `wait` / `hold_key` / `hover` / `left_click_drag`: duration in milliseconds
+    /// (`1..=10000`). For `left_click_drag`, sets drag travel time (default ~288ms).
     duration_ms: Option<u64>,
 }
 
@@ -98,6 +102,10 @@ struct ComputerArgs {
     /// last `screenshot` reported). Required by the pointer actions.
     coordinate: Option<[i32; 2]>,
 
+    /// `left_click_drag` only: control index from ui_snapshot where the drag starts.
+    /// Mutually exclusive with `start_coordinate`.
+    start_element: Option<usize>,
+
     /// `left_click_drag` only: where the drag starts.
     start_coordinate: Option<[i32; 2]>,
 
@@ -115,6 +123,8 @@ struct ComputerArgs {
 
     /// `wait`: milliseconds to pause. `hold_key`: how long to hold the chord.
     /// `hover`: optional milliseconds to keep hovering (default 400).
+    /// `left_click_drag`: optional drag travel duration in milliseconds (`1..=10000`,
+    /// default ~288ms; smaller is faster, larger is slower).
     duration_ms: Option<u64>,
 }
 
@@ -145,7 +155,9 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
             "For application tasks, keep the user's chat in front. Do not ask the user to focus the app, \
              switch applications, or click the desktop to activate it. Use ui_snapshot(app) even when \
              the window is covered. Supply app, snapshot_id and \
-             element for left_click, hover (optional duration_ms), set_value or select_text (text), invoke (secondary_action), \
+             element for left_click, hover (optional duration_ms), left_click_drag \
+             (start_element/start_coordinate → element/coordinate, optional duration_ms in 1..=10000), \
+             set_value or select_text (text), invoke (secondary_action), \
              or scroll (scroll_direction, plus either pages in (0,100] with fractions allowed \
              or scroll_amount wheel steps in 1..=500). Choose scroll distance deliberately: \
              small pages (0.1-0.3) or 1-2 steps for fine positioning, 0.5-1 pages or 5-10 steps \
@@ -169,7 +181,7 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
              out-of-range values clamp. Actions: `left_click`, `right_click`, \
              `middle_click`, `double_click`, `mouse_move` (`coordinate`), \
              `hover` (`coordinate` + optional `duration_ms`, default 400ms), \
-             `left_click_drag` (`start_coordinate` → `coordinate`), `type` \
+             `left_click_drag` (`start_coordinate` → `coordinate`, optional `duration_ms` in 1..=10000), `type` \
              (`text`), `key` (`text`, e.g. `ctrl+s`), `hold_key` (`text` + \
              `duration_ms`), `scroll` (`scroll_direction` + `scroll_amount` in 1..=500, \
              default 3; 1-2 fine nudge, 3-5 normal, 10-30 long jump), \
@@ -268,6 +280,7 @@ fn validate_common(args: &Args) -> Result<(), ToolError> {
             || parsed.secondary_action.is_some()
             || parsed.pages.is_some()
             || parsed.coordinate.is_some()
+            || parsed.start_element.is_some()
             || parsed.start_coordinate.is_some()
             || parsed.text.is_some()
             || parsed.scroll_direction.is_some()
@@ -591,10 +604,15 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
                         .into(),
                 )
             })?;
-            desktop.drag(from, to).await.map_err(fail)?;
+            let ms = drag_duration(step.duration_ms)?;
+            desktop
+                .drag_with_duration(from, to, ms)
+                .await
+                .map_err(fail)?;
+            let timing = ms.map(|m| format!(" over {m}ms")).unwrap_or_default();
             (
                 format!(
-                    "dragged from ({}, {}) to ({}, {})",
+                    "dragged from ({}, {}) to ({}, {}){timing}",
                     from[0], from[1], to[0], to[1]
                 ),
                 true,
@@ -765,9 +783,16 @@ pub fn scroll_dir_of(args: &serde_json::Value) -> Option<agent_computer::ScrollD
 }
 
 fn scoped(args: &Args) -> bool {
-    ["app", "snapshot_id", "element", "secondary_action", "pages"]
-        .iter()
-        .any(|k| args.get(k).is_some_and(|v| !v.is_null()))
+    [
+        "app",
+        "snapshot_id",
+        "element",
+        "start_element",
+        "secondary_action",
+        "pages",
+    ]
+    .iter()
+    .any(|k| args.get(k).is_some_and(|v| !v.is_null()))
 }
 
 enum AppPlan {
@@ -794,6 +819,7 @@ fn steps_from_args(a: &ComputerArgs) -> Result<Vec<ActionStep>, ToolError> {
         secondary_action: a.secondary_action.clone(),
         pages: a.pages,
         coordinate: a.coordinate,
+        start_element: a.start_element,
         start_coordinate: a.start_coordinate,
         text: a.text.clone(),
         scroll_direction: a.scroll_direction.clone(),
@@ -810,6 +836,18 @@ fn hover_duration(raw: Option<u64>) -> Result<u64, ToolError> {
         )));
     }
     Ok(ms)
+}
+
+fn drag_duration(raw: Option<u64>) -> Result<Option<u64>, ToolError> {
+    if let Some(ms) = raw {
+        if ms == 0 || ms > MAX_WAIT_MS {
+            return Err(ToolError::Args(format!(
+                "`left_click_drag` duration_ms must be 1..={MAX_WAIT_MS}"
+            )));
+        }
+        return Ok(Some(ms));
+    }
+    Ok(None)
 }
 
 fn scroll_steps(raw: Option<i32>) -> Result<i32, ToolError> {
@@ -855,6 +893,7 @@ fn build_app_plan(a: &ComputerArgs) -> Result<AppPlan, ToolError> {
             || s.element.is_some()
             || s.text.is_some()
             || s.coordinate.is_some()
+            || s.start_element.is_some()
             || s.start_coordinate.is_some()
             || s.secondary_action.is_some()
             || s.pages.is_some()
@@ -909,10 +948,11 @@ fn build_app_action(a: &ActionStep, action: &str) -> Result<(Action, Option<u64>
     let error = |s: &str| ToolError::Args(s.into());
     if (a.pages.is_some() || a.scroll_direction.is_some() || a.scroll_amount.is_some())
         && action != "scroll"
-        || a.start_coordinate.is_some() && action != "left_click_drag"
+        || (a.start_element.is_some() || a.start_coordinate.is_some())
+            && action != "left_click_drag"
         || a.text.is_some()
             && !matches!(action, "type" | "key" | "set_value" | "select_text")
-        || a.duration_ms.is_some() && !matches!(action, "hover" | "wait")
+        || a.duration_ms.is_some() && !matches!(action, "hover" | "wait" | "left_click_drag")
     {
         return Err(error("unexpected parameters for this application action"));
     }
@@ -949,11 +989,24 @@ fn build_app_action(a: &ActionStep, action: &str) -> Result<(Action, Option<u64>
             };
             Action::Click(at, button, if action == "double_click" { 2 } else { 1 })
         }
-        "left_click_drag" => Action::Drag(
-            a.start_coordinate
-                .ok_or_else(|| error("missing start_coordinate"))?,
-            need_coordinate(a, action)?,
-        ),
+        "left_click_drag" => {
+            let start = match (a.start_element, a.start_coordinate) {
+                (Some(i), None) => Location::Element(i),
+                (None, Some(at)) => Location::Pixel(at),
+                (Some(_), Some(_)) => {
+                    return Err(error(
+                        "start_element and start_coordinate cannot be combined",
+                    ));
+                }
+                (None, None) => {
+                    return Err(error(
+                        "supply start_element or start_coordinate for left_click_drag",
+                    ));
+                }
+            };
+            let end = location()?;
+            Action::Drag(start, end, drag_duration(a.duration_ms)?)
+        }
         "scroll" => {
             let dir = match a.scroll_direction.as_deref() {
                 Some("up") => agent_computer::ScrollDir::Up,
@@ -1040,12 +1093,7 @@ pub fn pointer_action(args: &Args) -> Option<PointerAction> {
             Action::Hover(at) => (at, None, false, true),
             Action::Invoke(i, _) => (Location::Element(i), None, false, false),
             Action::Scroll(at, _, _) => (at, None, false, false),
-            Action::Drag(from, to) => (
-                Location::Pixel(from),
-                Some(Location::Pixel(to)),
-                false,
-                false,
-            ),
+            Action::Drag(from, to, _) => (from, Some(to), false, false),
             _ => return None,
         };
         return Some(PointerAction::Application {
@@ -1104,6 +1152,7 @@ fn format_batch_step_summary(step: &ActionStep, scoped_mode: bool) -> String {
         "secondary_action": step.secondary_action,
         "pages": step.pages,
         "coordinate": step.coordinate,
+        "start_element": step.start_element,
         "start_coordinate": step.start_coordinate,
         "text": step.text,
         "scroll_direction": step.scroll_direction,
@@ -1155,6 +1204,7 @@ fn describe_step(args: &serde_json::Value, scoped_mode: bool) -> String {
         };
         for key in [
             "element",
+            "start_element",
             "start_coordinate",
             "coordinate",
             "secondary_action",
@@ -1189,7 +1239,10 @@ fn describe_step(args: &serde_json::Value, scoped_mode: bool) -> String {
             None => p,
         }),
         "left_click_drag" => match (point("start_coordinate"), point("coordinate")) {
-            (Some(a), Some(b)) => Some(format!("{a} → {b}")),
+            (Some(a), Some(b)) => Some(match ms {
+                Some(m) => format!("{a} → {b} {m}ms"),
+                None => format!("{a} → {b}"),
+            }),
             _ => None,
         },
         "type" | "key" | "launch" => text.map(|t| format!("{t:?}")),
@@ -1252,6 +1305,7 @@ pub fn describe(args: &serde_json::Value) -> String {
             "app",
             "snapshot_id",
             "element",
+            "start_element",
             "start_coordinate",
             "coordinate",
             "secondary_action",
@@ -1354,6 +1408,22 @@ mod tests {
             Ok(())
         }
         async fn drag(&self, _f: [i32; 2], _t: [i32; 2]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn drag_with_duration(
+            &self,
+            from: [i32; 2],
+            to: [i32; 2],
+            duration_ms: Option<u64>,
+        ) -> anyhow::Result<()> {
+            self.log.lock().unwrap().push(format!(
+                "drag:{},{}->{},{}:{}",
+                from[0],
+                from[1],
+                to[0],
+                to[1],
+                duration_ms.map_or_else(|| "default".into(), |m| m.to_string())
+            ));
             Ok(())
         }
         async fn type_text(&self, t: &str) -> anyhow::Result<()> {
@@ -1602,10 +1672,109 @@ mod tests {
                 scroll_direction: None,
                 scroll_amount: None,
                 duration_ms: None,
+                start_element: None,
             },
             false,
         );
         assert!(summary.ends_with(" (212 chars)"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn drag_supports_elements_and_duration_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = Arc::new(TestCtx::with_desktop(
+            dir.path(),
+            Arc::new(MockDesktop {
+                log: log.clone(),
+                fail_on: None,
+            }),
+        ));
+        let res = (spec::<TestCtx>().exec)(
+            serde_json::json!({
+                "action": "left_click_drag",
+                "start_coordinate": [1, 2],
+                "coordinate": [30, 40],
+                "duration_ms": 750
+            }),
+            ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(*log.lock().unwrap(), vec!["drag:1,2->30,40:750"]);
+        assert!(res.content.contains("over 750ms"), "{}", res.content);
+
+        let parsed: ComputerArgs = serde_json::from_value(serde_json::json!({
+            "action": "left_click_drag",
+            "app": "Editor",
+            "snapshot_id": 1,
+            "start_element": 3,
+            "element": 7,
+            "duration_ms": 600
+        }))
+        .unwrap();
+        let AppPlan::Batch { requests, .. } = build_app_plan(&parsed).unwrap() else {
+            panic!("expected scoped plan");
+        };
+        assert!(matches!(
+            requests[0].action,
+            Action::Drag(Location::Element(3), Location::Element(7), Some(600))
+        ));
+
+        let mixed: ComputerArgs = serde_json::from_value(serde_json::json!({
+            "action": "left_click_drag",
+            "app": "Editor",
+            "snapshot_id": 1,
+            "start_coordinate": [10, 20],
+            "element": 7
+        }))
+        .unwrap();
+        let AppPlan::Batch { requests, .. } = build_app_plan(&mixed).unwrap() else {
+            panic!("expected scoped plan");
+        };
+        assert!(matches!(
+            requests[0].action,
+            Action::Drag(Location::Pixel([10, 20]), Location::Element(7), None)
+        ));
+
+        for bad in [
+            serde_json::json!({
+                "action": "left_click_drag",
+                "app": "Editor",
+                "snapshot_id": 1,
+                "start_element": 3,
+                "start_coordinate": [1, 2],
+                "element": 7
+            }),
+            serde_json::json!({
+                "action": "left_click_drag",
+                "app": "Editor",
+                "snapshot_id": 1,
+                "element": 7
+            }),
+            serde_json::json!({
+                "action": "left_click",
+                "app": "Editor",
+                "snapshot_id": 1,
+                "start_element": 3,
+                "element": 7
+            }),
+        ] {
+            let parsed: ComputerArgs = serde_json::from_value(bad).unwrap();
+            assert!(build_app_plan(&parsed).is_err());
+        }
+
+        for bad_ms in [0, MAX_WAIT_MS + 1] {
+            let e = call(serde_json::json!({
+                "action": "left_click_drag",
+                "start_coordinate": [1, 2],
+                "coordinate": [3, 4],
+                "duration_ms": bad_ms
+            }))
+            .await
+            .unwrap_err();
+            assert!(e.contains("duration_ms must be"), "{e}");
+        }
     }
 
     #[tokio::test]
@@ -1727,6 +1896,23 @@ mod tests {
         ));
         assert!(matches!(
             pointer_action(&json!({
+                "action": "left_click_drag",
+                "app": "Editor",
+                "snapshot_id": 1,
+                "start_element": 3,
+                "element": 7,
+                "duration_ms": 600
+            })),
+            Some(PointerAction::Application {
+                at: Location::Element(3),
+                end: Some(Location::Element(7)),
+                click: false,
+                hover: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            pointer_action(&json!({
                 "actions": [
                     {"action":"left_click", "coordinate":[5,6]},
                     {"action":"type", "text":"hi"}
@@ -1770,6 +1956,18 @@ mod tests {
                 serde_json::json!({"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [3, 4]})
             ),
             "left_click_drag (1, 2) → (3, 4)"
+        );
+        assert_eq!(
+            d(
+                serde_json::json!({"action": "left_click_drag", "start_coordinate": [1, 2], "coordinate": [3, 4], "duration_ms": 800})
+            ),
+            "left_click_drag (1, 2) → (3, 4) 800ms"
+        );
+        assert_eq!(
+            d(
+                serde_json::json!({"action": "left_click_drag", "app": "Editor", "snapshot_id": 1, "start_element": 3, "element": 7, "duration_ms": 800})
+            ),
+            "left_click_drag app=\"Editor\" snapshot_id=1 element=7 start_element=3 duration_ms=800"
         );
         assert_eq!(
             d(serde_json::json!({"action": "scroll", "scroll_direction": "down"})),

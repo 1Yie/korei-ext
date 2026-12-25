@@ -34,6 +34,18 @@ use std::{
 pub(super) const POINTER_SETTLE: Duration = Duration::from_millis(60);
 const EVENT_GAP: Duration = Duration::from_millis(12);
 const DRAG_STEPS: u32 = 24;
+const MAX_DRAG_STEPS: u32 = 200;
+const MAX_DRAG_DURATION_MS: u64 = 10_000;
+
+fn drag_plan(duration_ms: Option<u64>) -> (u32, Duration) {
+    let Some(ms) = duration_ms else {
+        return (DRAG_STEPS, EVENT_GAP);
+    };
+    let total_ms = ms.clamp(1, MAX_DRAG_DURATION_MS);
+    let steps = (total_ms / 12).clamp(1, u64::from(MAX_DRAG_STEPS)) as u32;
+    let step_wait = Duration::from_micros(((total_ms * 1000) / u64::from(steps)).max(1000));
+    (steps, step_wait)
+}
 
 /// Longer than `computer-use-rs`'s scaled timings (10 ms / 0.2x) so
 /// background apps finish activating, hovering, and consuming mouse-up.
@@ -595,7 +607,13 @@ pub(super) fn click(
     Ok(())
 }
 
-pub(super) fn drag(target: InputTarget<'_>, from: Point, to: Point) -> Result<()> {
+pub(crate) fn drag(
+    target: InputTarget<'_>,
+    from: Point,
+    to: Point,
+    duration_ms: Option<u64>,
+) -> Result<()> {
+    let (steps, step_wait) = drag_plan(duration_ms);
     let sky = skylight();
     if sky.focus_available() && sky.window_event_available() {
         if let Some((pid, window, window_id)) = background_window(target) {
@@ -623,10 +641,10 @@ pub(super) fn drag(target: InputTarget<'_>, from: Point, to: Point) -> Result<()
             thread::sleep(POINTER_SETTLE);
             emit(CGEventType::LeftMouseDown, from, 1, 3)?;
             thread::sleep(EVENT_GAP * 4);
-            for step in 1..=DRAG_STEPS {
-                let point = from.lerp(to, f64::from(step) / f64::from(DRAG_STEPS));
+            for step in 1..=steps {
+                let point = from.lerp(to, f64::from(step) / f64::from(steps));
                 emit(CGEventType::LeftMouseDragged, point, 1, 3)?;
-                thread::sleep(EVENT_GAP);
+                thread::sleep(step_wait);
             }
             thread::sleep(EVENT_GAP * 4);
             emit(CGEventType::LeftMouseUp, to, 1, 3)?;
@@ -639,10 +657,10 @@ pub(super) fn drag(target: InputTarget<'_>, from: Point, to: Point) -> Result<()
     thread::sleep(POINTER_SETTLE);
     sink.mouse(CGEventType::LeftMouseDown, from, CGMouseButton::Left, 1)?;
     thread::sleep(EVENT_GAP * 4);
-    for step in 1..=DRAG_STEPS {
-        let point = from.lerp(to, f64::from(step) / f64::from(DRAG_STEPS));
+    for step in 1..=steps {
+        let point = from.lerp(to, f64::from(step) / f64::from(steps));
         sink.mouse(CGEventType::LeftMouseDragged, point, CGMouseButton::Left, 1)?;
-        thread::sleep(EVENT_GAP);
+        thread::sleep(step_wait);
     }
     thread::sleep(EVENT_GAP * 4);
     sink.mouse(CGEventType::LeftMouseUp, to, CGMouseButton::Left, 1)
@@ -684,6 +702,20 @@ pub(crate) fn hover(app: &computer_use::AppInfo, window: &WindowInfo, point: Poi
 mod tests {
     use super::*;
     use computer_use::{AppInfo, Rect};
+
+    #[test]
+    fn drag_plan_scales_steps_and_caps_step_count() {
+        assert_eq!(drag_plan(None), (DRAG_STEPS, EVENT_GAP));
+        let (fast_steps, fast_wait) = drag_plan(Some(60));
+        assert_eq!(fast_steps, 5);
+        assert_eq!(fast_wait, Duration::from_millis(12));
+        let (slow_steps, slow_wait) = drag_plan(Some(5000));
+        assert_eq!(slow_steps, MAX_DRAG_STEPS);
+        assert_eq!(slow_wait, Duration::from_millis(25));
+        let (tiny_steps, tiny_wait) = drag_plan(Some(1));
+        assert_eq!(tiny_steps, 1);
+        assert_eq!(tiny_wait, Duration::from_millis(1));
+    }
 
     #[test]
     fn click_settles_once_after_move_before_pressing() {

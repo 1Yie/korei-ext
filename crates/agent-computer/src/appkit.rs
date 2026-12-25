@@ -12,7 +12,7 @@ mod scroll;
 pub(crate) use hit::{
     ensure_chromium_accessibility, is_chromium_browser, resolve as resolve_press,
 };
-pub(crate) use pointer::hover;
+pub(crate) use pointer::{drag, hover};
 
 type Job = Box<dyn FnOnce() + Send>;
 type Schedule = dyn Fn(Job) -> std::result::Result<(), String> + Send + Sync;
@@ -143,7 +143,7 @@ impl Backend for GuiBackend {
         if t.delivery == computer_use::Delivery::Global && !t.app.is_active {
             return self.0.drag(t, from, to);
         }
-        pointer::drag(t, from, to)
+        pointer::drag(t, from, to, None)
     }
     fn type_text(&self, t: InputTarget<'_>, text: &str) -> Result<()> {
         self.0.type_text(t, text)

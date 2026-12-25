@@ -110,7 +110,7 @@ pub enum Action {
     Click(Location, crate::MouseButton, u32),
     Hover(Location),
     Scroll(Location, crate::ScrollDir, ScrollAmount),
-    Drag([i32; 2], [i32; 2]),
+    Drag(Location, Location, Option<u64>),
     SetValue(usize, String),
     SelectText(usize, String),
     Invoke(usize, String),

@@ -128,7 +128,18 @@ impl DesktopBackend for MacBackend {
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        Input::Drag(self.map(from), self.map(to)).send().await
+        self.drag_with_duration(from, to, None).await
+    }
+
+    async fn drag_with_duration(
+        &self,
+        from: [i32; 2],
+        to: [i32; 2],
+        duration_ms: Option<u64>,
+    ) -> Result<()> {
+        Input::Drag(self.map(from), self.map(to), duration_ms)
+            .send()
+            .await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {

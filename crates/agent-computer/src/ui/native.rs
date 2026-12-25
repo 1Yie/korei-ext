@@ -631,6 +631,13 @@ fn same_window(live: &WindowInfo, captured: &WindowInfo, after_mutation: bool) -
     }
 }
 
+fn resolve_point(b: &Binding, state: &AppState, at: Location) -> Result<Point> {
+    match at {
+        Location::Element(i) => b.visible_element_point(state, i),
+        Location::Pixel(_) => b.point(at).ok_or_else(stale),
+    }
+}
+
 fn run_app_action(
     mut c: Computer<Platform>,
     b: Arc<Binding>,
@@ -742,10 +749,7 @@ fn run_app_action(
                 c.click(&app, target, opts)?;
             }
             Action::Hover(at) => {
-                let point = match at {
-                    Location::Element(i) => b.visible_element_point(state, i)?,
-                    Location::Pixel(_) => b.point(at).ok_or_else(stale)?,
-                };
+                let point = resolve_point(&b, state, at)?;
                 #[cfg(target_os = "macos")]
                 {
                     crate::macos::input_access()?;
@@ -773,10 +777,7 @@ fn run_app_action(
                     }
                     ScrollAmount::Steps(steps) => {
                         use computer_use::{Backend, Delivery, InputTarget};
-                        let point = match at {
-                            Location::Element(i) => b.visible_element_point(state, i)?,
-                            Location::Pixel(_) => b.point(at).ok_or_else(stale)?,
-                        };
+                        let point = resolve_point(&b, state, at)?;
                         let (dx, dy) = crate::input::scroll_delta(dir, steps);
                         let delivery = if cfg!(target_os = "macos") {
                             Delivery::FocusedBackground
@@ -792,10 +793,25 @@ fn run_app_action(
                     }
                 }
             }
-            Action::Drag(from, to) => {
-                let start = b.point(Location::Pixel(from)).ok_or_else(stale)?;
-                let end = b.point(Location::Pixel(to)).ok_or_else(stale)?;
-                c.drag_screen(&app, start, end)?;
+            Action::Drag(from, to, duration_ms) => {
+                let start = resolve_point(&b, state, from)?;
+                let end = resolve_point(&b, state, to)?;
+                #[cfg(target_os = "macos")]
+                {
+                    use computer_use::{Delivery, InputTarget};
+                    crate::macos::input_access()?;
+                    let target = InputTarget {
+                        app: &state.app,
+                        window: Some(&b_window),
+                        delivery: Delivery::FocusedBackground,
+                    };
+                    crate::appkit::drag(target, start, end, duration_ms)?;
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = duration_ms;
+                    c.drag_screen(&app, start, end)?;
+                }
             }
             Action::SetValue(i, text) => {
                 check(Location::Element(i))?;
