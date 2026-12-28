@@ -18,17 +18,54 @@ jobs:
       - run: ./scripts/check-deps.sh
 
   test:
-    name: Build and test
-    runs-on: ubuntu-latest
+    name: Linux native tests (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - run: nice -n 10 cargo test --locked --workspace
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap socat
+      - name: Test workspace with a delegated cgroup
+        if: matrix.runner == 'ubuntu-24.04'
+        run: .github/scripts/with-test-cgroup.sh nice -n 10 cargo test --locked --workspace
+      - name: Test ARM64 sandbox with a delegated cgroup
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        run: .github/scripts/with-test-cgroup.sh nice -n 10 cargo test --locked -p agent-sandbox --all-targets
+      - name: Check native contracts with the sandbox feature enabled
+        run: .github/scripts/with-test-cgroup.sh ./scripts/check-native.sh
 
-  sandbox-arm64:
-    name: Linux ARM64 sandbox
-    runs-on: ubuntu-24.04-arm
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: nice -n 10 cargo test --locked -p agent-sandbox --all-targets
+      - run: ./scripts/check-native.sh
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p agent-computer -p agent-tools-computer --lib
+      - name: Verify native AppContainer launch and cancellation
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo test --locked -p agent-sandbox --lib windows_isolated::tests -- --format=pretty --color=never |
+            Tee-Object -Variable transcript
+          if ($LASTEXITCODE -ne 0 -or -not ($transcript -cmatch '^test (?:.*::)?native_appcontainer_stdio_job_and_cancellation \.\.\. ok$')) {
+            throw 'Missing or failed native AppContainer test'
+          }
