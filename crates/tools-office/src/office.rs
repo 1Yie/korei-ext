@@ -553,7 +553,6 @@ fn is_sensitive_office_path(path: &str) -> bool {
             ".git"
                 | ".github"
                 | ".husky"
-                | ".husk"
                 | ".agents"
                 | ".claude"
                 | ".pi"
@@ -586,7 +585,10 @@ fn l2_write_review<C: WorkspaceCtx>(
     args: &agent_tool::Args,
     ctx: &Arc<C>,
 ) -> agent_tool::Review {
-    let file = args.get(file_key).and_then(|v| v.as_str()).unwrap_or_default();
+    let file = args
+        .get(file_key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     if !file.is_empty() && is_sensitive_office_target(&**ctx, file) {
         return agent_tool::Review {
             risk: agent_tool::CallRisk::Critical,
@@ -604,7 +606,10 @@ fn l2_write_review<C: WorkspaceCtx>(
 }
 
 fn batch_review<C: WorkspaceCtx>(args: &agent_tool::Args, ctx: &Arc<C>) -> agent_tool::Review {
-    let file = args.get("file").and_then(|v| v.as_str()).unwrap_or_default();
+    let file = args
+        .get("file")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
     let summary = (!file.is_empty()).then(|| format!("batch {file}"));
     if !file.is_empty() && is_sensitive_office_target(&**ctx, file) {
         return agent_tool::Review {
@@ -1324,7 +1329,14 @@ fn is_output_flag(flag: &str) -> bool {
 fn is_input_file_flag(flag: &str) -> bool {
     matches!(
         flag,
-        "-f" | "--file" | "-i" | "--input" | "--source" | "--template" | "--src" | "--image" | "--csv"
+        "-f" | "--file"
+            | "-i"
+            | "--input"
+            | "--source"
+            | "--template"
+            | "--src"
+            | "--image"
+            | "--csv"
     )
 }
 
@@ -1457,7 +1469,10 @@ fn validate_exec_args<C: WorkspaceCtx>(
     ctx: &Arc<C>,
     args: &[String],
 ) -> Result<Vec<String>, ToolError> {
-    let verb = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    let verb = args
+        .first()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
     let verb_writes_target = matches!(
         verb.as_str(),
         "create" | "set" | "add" | "remove" | "move" | "batch" | "merge" | "import" | "raw-set"
@@ -1470,15 +1485,13 @@ fn validate_exec_args<C: WorkspaceCtx>(
     for (idx, arg) in args.iter().enumerate() {
         if expect_output {
             expect_output = false;
-            let resolved = check_exec_path(ctx, arg, true, false)?
-                .unwrap_or_else(|| arg.clone());
+            let resolved = check_exec_path(ctx, arg, true, false)?.unwrap_or_else(|| arg.clone());
             out.push(resolved);
             continue;
         }
         if expect_input {
             expect_input = false;
-            let resolved = check_exec_path(ctx, arg, false, false)?
-                .unwrap_or_else(|| arg.clone());
+            let resolved = check_exec_path(ctx, arg, false, false)?.unwrap_or_else(|| arg.clone());
             out.push(resolved);
             continue;
         }
@@ -1511,14 +1524,14 @@ fn validate_exec_args<C: WorkspaceCtx>(
         }
         if let Some((flag, val)) = arg.split_once('=') {
             if is_output_flag(flag) {
-                let resolved = check_exec_path(ctx, val, true, false)?
-                    .unwrap_or_else(|| val.to_string());
+                let resolved =
+                    check_exec_path(ctx, val, true, false)?.unwrap_or_else(|| val.to_string());
                 out.push(format!("{flag}={resolved}"));
                 continue;
             }
             if is_input_file_flag(flag) {
-                let resolved = check_exec_path(ctx, val, false, false)?
-                    .unwrap_or_else(|| val.to_string());
+                let resolved =
+                    check_exec_path(ctx, val, false, false)?.unwrap_or_else(|| val.to_string());
                 out.push(format!("{flag}={resolved}"));
                 continue;
             }
@@ -1576,8 +1589,7 @@ fn validate_exec_args<C: WorkspaceCtx>(
         if is_file_slot || arg.contains('/') || arg.contains('\\') {
             let write = (idx == 1 && verb_writes_target && verb != "merge")
                 || (idx == 2 && verb == "merge");
-            let resolved = check_exec_path(ctx, arg, write, false)?
-                .unwrap_or_else(|| arg.clone());
+            let resolved = check_exec_path(ctx, arg, write, false)?.unwrap_or_else(|| arg.clone());
             out.push(resolved);
             continue;
         }
@@ -1711,7 +1723,10 @@ printf %s "$2" > received
         )
         .await
         .unwrap();
-        assert_eq!(std::fs::read_to_string(root.join("received")).unwrap(), file);
+        assert_eq!(
+            std::fs::read_to_string(root.join("received")).unwrap(),
+            file
+        );
     }
 
     /// Plain tokens pass through unquoted — the common case stays readable.
@@ -1840,7 +1855,17 @@ printf %s "$2" > received
         // Allowed: document node paths, plain values, workspace files, linked reads/writes.
         assert!(validate_exec_args(&ctx, &argv(&["get", "deck.pptx", "/slide[1]"])).is_ok());
         assert!(validate_exec_args(&ctx, &argv(&["dump", "a.docx", "/body"])).is_ok());
-        assert!(validate_exec_args(&ctx, &argv(&["mark", "deck.pptx", "/slide[1]/shape[2]", "--prop", "text=hello"])).is_ok());
+        assert!(validate_exec_args(
+            &ctx,
+            &argv(&[
+                "mark",
+                "deck.pptx",
+                "/slide[1]/shape[2]",
+                "--prop",
+                "text=hello"
+            ])
+        )
+        .is_ok());
         assert!(validate_exec_args(
             &ctx,
             &argv(&["get", ro.join("tpl.docx").to_str().unwrap(), "/"])
@@ -1848,7 +1873,13 @@ printf %s "$2" > received
         .is_ok());
         assert!(validate_exec_args(
             &ctx,
-            &argv(&["view", "deck.pptx", "pdf", "-o", rw.join("out.pdf").to_str().unwrap()])
+            &argv(&[
+                "view",
+                "deck.pptx",
+                "pdf",
+                "-o",
+                rw.join("out.pdf").to_str().unwrap()
+            ])
         )
         .is_ok());
 
@@ -1869,7 +1900,13 @@ printf %s "$2" > received
         .is_err());
         assert!(validate_exec_args(
             &ctx,
-            &argv(&["view", "deck.pptx", "pdf", "-o", outside.join("new.pdf").to_str().unwrap()])
+            &argv(&[
+                "view",
+                "deck.pptx",
+                "pdf",
+                "-o",
+                outside.join("new.pdf").to_str().unwrap()
+            ])
         )
         .is_err());
         assert!(validate_exec_args(
@@ -1894,7 +1931,13 @@ printf %s "$2" > received
         .is_err());
         assert!(validate_exec_args(
             &ctx,
-            &argv(&["view", "deck.pptx", "pdf", "-o", ro.join("out.pdf").to_str().unwrap()])
+            &argv(&[
+                "view",
+                "deck.pptx",
+                "pdf",
+                "-o",
+                ro.join("out.pdf").to_str().unwrap()
+            ])
         )
         .is_err());
         assert!(validate_exec_args(
@@ -2116,7 +2159,9 @@ fn raw_access_matches_the_dispatched_verb() {
         assert_eq!(raw_review(&call).risk, CallRisk::RequiresApproval);
         call[key] = serde_json::Value::Null;
     }
-    let sensitive = serde_json::json!({"file":".husk/x.pptx","part":"slide1.xml","xml":"<a/>"});
+    let mut sensitive = serde_json::json!({"file":".husk/x.pptx","part":"slide1.xml","xml":"<a/>"});
+    assert_eq!(raw_review(&sensitive).risk, CallRisk::RequiresApproval);
+    sensitive["file"] = serde_json::json!(".husk/.git/x.pptx");
     assert_eq!(raw_review(&sensitive).risk, CallRisk::Critical);
 }
 
@@ -2145,11 +2190,26 @@ fn l2_and_batch_reviews_are_explicit_and_escalate_destructive_ops() {
     };
     for (name, args) in [
         ("office_create", serde_json::json!({"file": "deck.pptx"})),
-        ("office_set", serde_json::json!({"file": "deck.pptx", "path": "/slide[1]", "props": {}})),
-        ("office_add", serde_json::json!({"file": "deck.pptx", "parent": "/slide[1]"})),
-        ("office_move", serde_json::json!({"file": "deck.pptx", "path": "/slide[1]"})),
-        ("office_merge", serde_json::json!({"template": "t.docx", "output": "out.docx", "data": {}})),
-        ("office_import", serde_json::json!({"file": "book.xlsx", "parent": "/Sheet1", "source": "a.csv"})),
+        (
+            "office_set",
+            serde_json::json!({"file": "deck.pptx", "path": "/slide[1]", "props": {}}),
+        ),
+        (
+            "office_add",
+            serde_json::json!({"file": "deck.pptx", "parent": "/slide[1]"}),
+        ),
+        (
+            "office_move",
+            serde_json::json!({"file": "deck.pptx", "path": "/slide[1]"}),
+        ),
+        (
+            "office_merge",
+            serde_json::json!({"template": "t.docx", "output": "out.docx", "data": {}}),
+        ),
+        (
+            "office_import",
+            serde_json::json!({"file": "book.xlsx", "parent": "/Sheet1", "source": "a.csv"}),
+        ),
     ] {
         assert_eq!(review_of(name, args).risk, CallRisk::Normal, "{name}");
     }

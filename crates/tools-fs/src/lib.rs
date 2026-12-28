@@ -25,7 +25,6 @@ pub fn is_sensitive_path(path: &str) -> bool {
             ".git"
                 | ".github"
                 | ".husky"
-                | ".husk"
                 | ".agents"
                 | ".claude"
                 | ".pi"

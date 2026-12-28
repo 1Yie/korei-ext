@@ -711,6 +711,8 @@ mod tests {
             RequiresApproval
         );
         assert_eq!(risk("*** Add File: .env.local\n+x"), Critical);
+        assert_eq!(risk("*** Add File: .husk/config.toml\n+x"), Normal);
+        assert_eq!(risk("*** Add File: .husk/.env.local\n+x"), Critical);
         assert_eq!(risk(&"*** Add File: a\n+x\n".repeat(10)), RequiresApproval);
     }
 
