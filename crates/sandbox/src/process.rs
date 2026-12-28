@@ -94,7 +94,14 @@ fn leader_exited(pid: u32) -> io::Result<bool> {
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(info.si_signo != 0)
+    // Darwin can report CLD_STOPPED with WEXITED | WNOWAIT. Treating
+    // that notification as exit would drop the process-group guard and
+    // kill the job the user just paused. Only terminal states are final.
+    Ok(info.si_signo == libc::SIGCHLD
+        && matches!(
+            info.si_code,
+            libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED
+        ))
 }
 
 impl ManagedChild {

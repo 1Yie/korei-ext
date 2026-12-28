@@ -443,8 +443,15 @@ mod tests {
             "kill -9 12345",
         ] {
             let audit = crate::audit::audit_command(cmd);
-            assert_eq!(audit.risk, RiskLevel::High, "expected High risk for `{cmd}`");
-            assert_eq!(audit.force_snapshot, None, "`{cmd}` must not force snapshot");
+            assert_eq!(
+                audit.risk,
+                RiskLevel::High,
+                "expected High risk for `{cmd}`"
+            );
+            assert_eq!(
+                audit.force_snapshot, None,
+                "`{cmd}` must not force snapshot"
+            );
             let plan = SandboxPlan::from_audit(
                 &audit,
                 PathBuf::from("/tmp/ws"),

@@ -14,6 +14,23 @@ use crate::netpolicy::EgressPolicy;
 use crate::proxy::SandboxProxy;
 use crate::traits::SandboxConfig;
 
+/// Apply parent grants before more specific children on both OS backends.
+/// At the same path read-only wins, except for the working directory itself.
+pub(crate) fn command_mounts(
+    cfg: &SandboxConfig,
+    workspace: &Path,
+) -> std::collections::BTreeMap<PathBuf, bool> {
+    let mut writable = std::collections::BTreeMap::new();
+    for root in &cfg.extra_rw_mounts {
+        writable.insert(root.clone(), true);
+    }
+    for root in &cfg.extra_ro_mounts {
+        writable.insert(root.clone(), false);
+    }
+    writable.insert(workspace.to_owned(), true);
+    writable
+}
+
 /// Sensitive dirs/files under HOME that must not be readable inside the
 /// sandbox — bwrap masks them, seatbelt denies them last-match.
 pub(crate) const SENSITIVE_NAMES: &[&str] = &[

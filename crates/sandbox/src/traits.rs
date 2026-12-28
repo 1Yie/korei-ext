@@ -55,6 +55,9 @@ pub struct SandboxConfig {
     pub allowed_domains: Vec<String>,
     /// Egress denylist — checked before the allowlist, always wins.
     pub denied_domains: Vec<String>,
+    /// Host-private roots hidden from ambient reads. Explicit workspace and
+    /// mount grants apply on top, then the usual secret and user denies.
+    pub private_roots: Vec<PathBuf>,
     /// Extra read-deny paths beyond the backend's built-in secrets set
     /// (srt `denyRead`). Backends mask these — a denied dir reads as empty.
     pub deny_read: Vec<PathBuf>,
@@ -102,6 +105,7 @@ impl Default for SandboxConfig {
             allow_network: false,
             allowed_domains: Vec::new(),
             denied_domains: Vec::new(),
+            private_roots: Vec::new(),
             deny_read: Vec::new(),
             allow_read: Vec::new(),
             deny_write: Vec::new(),

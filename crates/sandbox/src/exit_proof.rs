@@ -3,7 +3,9 @@
 //! The query never signals or kills. A platform that cannot tie a pid to an
 //! immutable start identity reports that the exit is unprovable.
 
-use anyhow::{bail, Context, Result};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::{bail, Result};
 
 /// Identity captured from the live process table. It is not a permission to signal.
 #[derive(Clone, Debug, PartialEq, Eq)]

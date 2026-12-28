@@ -1416,7 +1416,23 @@ fn unix_command(
         grants.allow(path, None, "Seatbelt runtime read")?;
     }
     let cwd = scope.cwd(request)?;
+    // Seatbelt's last matching rule wins. Apply just the host's storage
+    // guard before granting the leased working copies. Even a second deny
+    // of the same path from the tool policy must still take precedence.
+    let mut storage_deny = None;
     if request.kind == ExecutionKind::Tool {
+        if let ExecutionScope::Snapshot(lease) = scope {
+            if let Some(guard) = &lease.storage_guard {
+                let index = request
+                    .deny_read
+                    .iter()
+                    .rposition(|path| path == guard)
+                    .context("missing private storage deny")?;
+                profile.push_str(&format!("(deny file-read* (subpath {}))", quote(guard)?));
+                grants.deny(guard, "Seatbelt private storage deny");
+                storage_deny = Some(index);
+            }
+        }
         for root in scope.writable_roots()? {
             profile.push_str(&format!(
                 "(allow file-read* file-write* (subpath {}))",
@@ -1425,7 +1441,10 @@ fn unix_command(
             grants.allow(&root, None, "Seatbelt private read/write")?;
         }
     }
-    for path in &request.deny_read {
+    for (index, path) in request.deny_read.iter().enumerate() {
+        if storage_deny == Some(index) {
+            continue;
+        }
         profile.push_str(&format!("(deny file-read* (subpath {}))", quote(path)?));
         grants.deny(path, "Seatbelt read deny");
     }
@@ -1455,7 +1474,9 @@ fn unix_command(
     if backend.id() != "bwrap" {
         bail!("bwrap is required");
     }
-    let mut command = Command::new("bwrap");
+    // Keep the isolated backend pinned to the system binary checked by
+    // the host. A workspace-controlled PATH cannot substitute its own.
+    let mut command = Command::new("/usr/bin/bwrap");
     command.args([
         "--die-with-parent",
         "--new-session",

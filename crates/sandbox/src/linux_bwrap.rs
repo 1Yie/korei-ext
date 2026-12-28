@@ -128,29 +128,23 @@ fn at_or_under(p: &Path, root: &Path) -> bool {
 /// and the writable root covering it — a mountpoint can't be renamed or
 /// removed, so `mv .git aside; mkdir .git` can't unwrap the deny. Writable
 /// (not ro like srt): `.git` must stay writable for `git add`/`git commit`.
-fn ancestor_pins(seeds: &[PathBuf], writable_roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut pins = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+fn pin_ancestors(seeds: &[PathBuf], mounts: &mut std::collections::BTreeMap<PathBuf, bool>) {
     for seed in seeds {
-        let mut dir = seed.parent().map(Path::to_path_buf);
-        while let Some(d) = dir {
-            if d.as_os_str() == "/" {
+        let Some(parent) = seed.parent() else {
+            continue;
+        };
+        if parent.ancestors().find_map(|d| mounts.get(d)) != Some(&true) {
+            continue; // A writable pin must never reopen a read-only subtree.
+        }
+        for dir in parent.ancestors() {
+            if dir.parent().is_none() || mounts.contains_key(dir) {
                 break;
             }
-            if !writable_roots.iter().any(|r| at_or_under(&d, r)) {
-                break; // above the writable root — nothing to pin
+            if dir.is_dir() {
+                mounts.insert(dir.to_owned(), true);
             }
-            if writable_roots.contains(&d) {
-                break; // the root itself is already a live rw mountpoint
-            }
-            if seen.insert(d.clone()) && d.is_dir() {
-                pins.push(d.clone());
-            }
-            dir = d.parent().map(Path::to_path_buf);
         }
     }
-    pins.sort();
-    pins
 }
 
 /// How deep below `$HOME` host Unix sockets are searched for, and the work
@@ -209,6 +203,67 @@ fn host_socket_masks(root: &Path, skip: &[PathBuf]) -> Vec<PathBuf> {
     found
 }
 
+fn mask_paths(argv: &mut Vec<String>, paths: &[PathBuf]) {
+    for mask in paths {
+        if !mask.exists() {
+            continue;
+        }
+        if mask.is_dir() {
+            argv.push("--tmpfs".into());
+        } else {
+            argv.push("--ro-bind".into());
+            argv.push("/dev/null".into());
+        }
+        argv.push(mask.to_string_lossy().into_owned());
+    }
+}
+
+fn bind_path(argv: &mut Vec<String>, path: &Path, writable: bool) {
+    let flag = if writable { "--bind" } else { "--ro-bind" };
+    argv.push(flag.into());
+    argv.push(path.to_string_lossy().into_owned());
+    argv.push(path.to_string_lossy().into_owned());
+}
+
+fn bind_command_roots(
+    argv: &mut Vec<String>,
+    cfg: &SandboxConfig,
+    ws: &Path,
+    mut deny_read: Vec<PathBuf>,
+) {
+    let mut mounts = crate::shared::command_mounts(cfg, ws);
+    let mut deny_write = Vec::new();
+    for path in cfg.deny_write.iter().filter(|p| p.exists()) {
+        if path.ancestors().any(|dir| mounts.contains_key(dir)) {
+            deny_write.push(path.clone());
+        } else {
+            // A read-only bind is also a read grant. Apply restrictions on
+            // ambient locations before masking host state, never through it.
+            bind_path(argv, path, false);
+            for (root, writable) in &mut mounts {
+                if root.starts_with(path) {
+                    *writable = false;
+                }
+            }
+        }
+    }
+    mask_paths(argv, &cfg.private_roots);
+    // Pins and explicit grants must share the same parent-first order, or a
+    // pin can hide a more restrictive child mount.
+    pin_ancestors(&deny_write, &mut mounts);
+    for (root, writable) in mounts {
+        if root != ws && !root.exists() {
+            continue;
+        }
+        bind_path(argv, &root, writable);
+    }
+    for path in &deny_write {
+        bind_path(argv, path, false);
+    }
+    deny_read.extend(cfg.deny_read.iter().cloned());
+    mask_paths(argv, &deny_read);
+}
+
 /// Assemble the `bwrap` argv up to the `--` separator — shared by
 /// `run_command` (appends `sh -c …`) and `wrap_spawn`.
 fn sandbox_argv(cfg: &SandboxConfig, run_dir: &Path, ws: &Path, net: &NetPlan) -> Vec<String> {
@@ -253,76 +308,17 @@ fn sandbox_argv(cfg: &SandboxConfig, run_dir: &Path, ws: &Path, net: &NetPlan) -
     argv.push("--bind".into());
     argv.push(run_dir.to_string_lossy().into_owned());
     argv.push(run_dir.to_string_lossy().into_owned());
-    for extra_rw in &cfg.extra_rw_mounts {
-        if extra_rw.exists() {
-            argv.push("--bind".into());
-            argv.push(extra_rw.to_string_lossy().into_owned());
-            argv.push(extra_rw.to_string_lossy().into_owned());
-        }
-    }
     for cache in cache_mounts() {
         argv.push("--bind".into());
         argv.push(cache.to_string_lossy().into_owned());
         argv.push(cache.to_string_lossy().into_owned());
     }
-    for extra_ro in &cfg.extra_ro_mounts {
-        if extra_ro.exists() {
-            argv.push("--ro-bind".into());
-            argv.push(extra_ro.to_string_lossy().into_owned());
-            argv.push(extra_ro.to_string_lossy().into_owned());
-        }
-    }
-    // Workspace bind last among the writable roots.
-    argv.push("--bind".into());
-    argv.push(ws.to_string_lossy().into_owned());
-    argv.push(ws.to_string_lossy().into_owned());
-
-    // denyWrite — mandatory protected set + caller's. Pins first so the
-    // denies' ancestors can't be moved aside.
-    let writable_roots: Vec<PathBuf> = {
-        let mut v = cfg.extra_rw_mounts.clone();
-        v.push(ws.to_path_buf());
-        v
-    };
-    let deny_write: Vec<PathBuf> = cfg
-        .deny_write
-        .iter()
-        .filter(|p| p.exists())
-        .cloned()
-        .collect();
-    for pin in ancestor_pins(&deny_write, &writable_roots) {
-        argv.push("--bind".into());
-        argv.push(pin.to_string_lossy().into_owned());
-        argv.push(pin.to_string_lossy().into_owned());
-    }
-    for p in &deny_write {
-        argv.push("--ro-bind".into());
-        argv.push(p.to_string_lossy().into_owned());
-        argv.push(p.to_string_lossy().into_owned());
-    }
-
-    // denyRead — masks land after every rw bind so they cover paths inside
-    // writable roots too. A dir gets a tmpfs (empty), a file gets
-    // /dev/null re-bound over it.
-    let mut deny_read: Vec<PathBuf> = sensitive_masks();
-    deny_read.extend(cfg.deny_read.iter().cloned());
-    for mask in &deny_read {
-        if !mask.exists() {
-            continue;
-        }
-        if mask.is_dir() {
-            argv.push("--tmpfs".into());
-            argv.push(mask.to_string_lossy().into_owned());
-        } else {
-            argv.push("--ro-bind".into());
-            argv.push("/dev/null".into());
-            argv.push(mask.to_string_lossy().into_owned());
-        }
-    }
+    bind_command_roots(&mut argv, cfg, ws, sensitive_masks());
     // Host Unix sockets under $HOME (terminal multiplexers, editor and IPC
     // daemons). /run is already empty; these are the ones outside it.
     if let Some(home) = crate::shared::dirs_home() {
-        let mut own: Vec<PathBuf> = writable_roots.clone();
+        let mut own = cfg.extra_rw_mounts.clone();
+        own.push(ws.to_owned());
         own.push(run_dir.to_path_buf());
         for sock in host_socket_masks(&home, &own) {
             // A socket can vanish between the scan and this mount (a temp
@@ -635,6 +631,58 @@ impl SandboxBackend for LinuxBwrap {
 mod socket_mask_tests {
     use super::*;
     use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn command_mounts_keep_nested_grants_and_explicit_denials_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path().join("private");
+        let ws = private.join("workspace");
+        let ro = ws.join("docs");
+        let rw = ro.join("output");
+        let denied = rw.join("blocked");
+        let pinned = ro.join(".git/config");
+        let sibling = private.join("config.toml");
+        std::fs::create_dir_all(&denied).unwrap();
+        std::fs::create_dir_all(pinned.parent().unwrap()).unwrap();
+        std::fs::write(&pinned, "fixture").unwrap();
+        std::fs::write(&sibling, "fixture").unwrap();
+        let cfg = SandboxConfig {
+            workspace_dir: ws.clone(),
+            private_roots: vec![private.clone()],
+            extra_ro_mounts: vec![ro.clone(), ws.clone()],
+            extra_rw_mounts: vec![rw.clone()],
+            deny_write: vec![pinned.clone(), sibling.clone()],
+            deny_read: vec![denied.clone()],
+            ..Default::default()
+        };
+        let mut argv = Vec::new();
+        bind_command_roots(&mut argv, &cfg, &ws, Vec::new());
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(
+            argv,
+            vec![
+                "--ro-bind".to_owned(),
+                path(&sibling),
+                path(&sibling),
+                "--tmpfs".into(),
+                path(&private),
+                "--bind".into(),
+                path(&ws),
+                path(&ws),
+                "--ro-bind".into(),
+                path(&ro),
+                path(&ro),
+                "--bind".into(),
+                path(&rw),
+                path(&rw),
+                "--ro-bind".into(),
+                path(&pinned),
+                path(&pinned),
+                "--tmpfs".into(),
+                path(&denied),
+            ]
+        );
+    }
 
     #[test]
     fn finds_sockets_within_depth_and_skips_owned_roots() {

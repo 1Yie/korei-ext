@@ -255,6 +255,8 @@ impl Drop for Private {
 pub struct SnapshotLease {
     private: Arc<Private>,
     root_count: usize,
+    #[cfg(target_os = "macos")]
+    pub(crate) storage_guard: Option<PathBuf>,
 }
 
 /// A file capability that keeps its snapshot unsealable until closed.
@@ -570,7 +572,30 @@ impl SnapshotLease {
         Self {
             private: Arc::clone(&self.private),
             root_count: self.root_count,
+            #[cfg(target_os = "macos")]
+            storage_guard: None,
         }
+    }
+
+    /// Mark one host storage deny for this launch only. Seatbelt must apply
+    /// it before the grant for the leased copies, never before a source grant.
+    #[cfg(target_os = "macos")]
+    pub fn for_guarded_launch(&self, guard: &Path) -> Result<Self> {
+        for id in self.roots() {
+            let source = self.source_root(id)?;
+            let working = self.working_root(id)?;
+            if !guard.is_absolute()
+                || !working.starts_with(guard)
+                || working == guard
+                || source.starts_with(guard)
+                || guard.starts_with(source)
+            {
+                bail!("invalid private storage guard for snapshot lease");
+            }
+        }
+        let mut launch = self.retain();
+        launch.storage_guard = Some(guard.to_owned());
+        Ok(launch)
     }
 
     pub fn roots(&self) -> impl Iterator<Item = RootId> + '_ {
@@ -1124,6 +1149,8 @@ impl WorkspaceSnapshot {
         Ok(SnapshotLease {
             private: Arc::clone(&self.private),
             root_count: self.private.roots.len(),
+            #[cfg(target_os = "macos")]
+            storage_guard: None,
         })
     }
 
@@ -1573,7 +1600,7 @@ fn unique(prefix: &str) -> String {
 fn skipped_inventory_dir(name: &OsString) -> bool {
     matches!(
         name.as_os_str().to_str(),
-        Some("target" | "node_modules" | ".husk" | ".scratch")
+        Some("target" | "node_modules" | ".scratch")
     )
 }
 
@@ -2222,6 +2249,8 @@ mod ignore_config_tests {
         std::fs::create_dir(&storage).unwrap();
         std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(source.join("keep.txt"), b"kept").unwrap();
+        std::fs::create_dir(source.join(".husk")).unwrap();
+        std::fs::write(source.join(".husk/config.toml"), b"kept").unwrap();
         let generated = source.join("target");
         std::fs::create_dir(&generated).unwrap();
         std::fs::write(generated.join("huge.bin"), vec![1; 64]).unwrap();
@@ -2238,6 +2267,10 @@ mod ignore_config_tests {
         .unwrap();
         let working = &snapshot.private.roots.values[0].working.path;
         assert_eq!(std::fs::read(working.join("keep.txt")).unwrap(), b"kept");
+        assert_eq!(
+            std::fs::read(working.join(".husk/config.toml")).unwrap(),
+            b"kept"
+        );
         assert!(!working.join("target").exists());
     }
 

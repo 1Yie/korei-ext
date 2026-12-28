@@ -105,13 +105,31 @@ fn sbpl(cfg: &SandboxConfig, ws: &Path, net: &MacNet) -> String {
          (literal \"/dev/urandom\") (literal \"/dev/random\") (literal \"/dev/tty\") \
          (regex \"^/dev/ptmx\") (regex \"^/dev/ttys\"))",
     );
-    // Writable roots — scratch, workspace, caller mounts, toolchain caches.
-    let writable = writable_roots(cfg, ws);
-    for d in &writable {
+    // Ambient writable locations must not reopen private host state.
+    for d in &ambient_writable_roots() {
         p.push_str(&format!(
             "(allow file-read* file-write* file-map-executable (subpath \"{}\"))",
             sb(d)
         ));
+    }
+    for d in &cfg.private_roots {
+        p.push_str(&format!(
+            "(deny file-read* file-write* file-map-executable (subpath \"{}\"))",
+            sb(d)
+        ));
+    }
+    // Reopen only the caller's grants, never siblings under a private root.
+    for (root, writable) in crate::shared::command_mounts(cfg, ws) {
+        let path = sb(&root);
+        if writable {
+            p.push_str(&format!(
+                "(allow file-read* file-write* file-map-executable (subpath \"{path}\"))"
+            ));
+        } else {
+            p.push_str(&format!(
+                "(allow file-read* file-map-executable (subpath \"{path}\"))(deny file-write* (subpath \"{path}\"))"
+            ));
+        }
     }
 
     // --- overlays (each later rule wins over earlier allows) ---
@@ -155,15 +173,13 @@ fn sbpl(cfg: &SandboxConfig, ws: &Path, net: &MacNet) -> String {
     p
 }
 
-fn writable_roots(cfg: &SandboxConfig, ws: &Path) -> Vec<PathBuf> {
+fn ambient_writable_roots() -> Vec<PathBuf> {
     let mut writable: Vec<PathBuf> = vec![
         "/tmp".into(),
         "/private/tmp".into(),
         "/private/var/folders".into(),
         "/var/tmp".into(),
     ];
-    writable.push(ws.to_path_buf());
-    writable.extend(cfg.extra_rw_mounts.iter().cloned());
     writable.extend(cache_mounts());
     writable
 }
@@ -171,7 +187,10 @@ fn writable_roots(cfg: &SandboxConfig, ws: &Path) -> Vec<PathBuf> {
 /// Both foreground commands and services use the same filtered toolchain.
 fn command_env(cfg: &SandboxConfig, ws: &Path) -> Vec<(String, String)> {
     let mut envs = sanitize_env(&cfg.env_vars);
-    let mut denied = writable_roots(cfg, ws);
+    let mut denied = ambient_writable_roots();
+    denied.push(ws.to_path_buf());
+    denied.extend(cfg.extra_rw_mounts.iter().cloned());
+    denied.extend(cfg.private_roots.iter().cloned());
     denied.push(cfg.workspace_dir.clone());
     denied.push("/private/var/tmp".into());
     denied.push("/var/folders".into());

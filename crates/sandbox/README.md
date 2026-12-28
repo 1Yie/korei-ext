@@ -237,7 +237,7 @@ rejected at seal.
 The filesystem boundary uses handle-relative traversal, rejects links and
 special files, and preserves native path representations. Inventory skips
 symlinks, hard links and special files instead of failing preparation, and it
-does not enter `target`, `node_modules`, `.husk` or `.scratch`. Opening or
+does not enter `target`, `node_modules` or `.scratch`. Opening or
 writing a link still fails closed. Windows operations
 use directory-rooted NT opens and reject reparse traversal; directory
 enumeration, rename, deletion and temporary ACL access use handles. Windows
@@ -296,5 +296,5 @@ junction mutation with pinned directory handles.
 Run them on Windows with
 `cargo test --locked --offline -p agent-sandbox --lib --bin agent-sandbox-launcher`
 under the same build-resource limits. The
-[Code Mode Native workflow](../../.github/workflows/code-mode-native.yml) runs
+[Code Mode Native workflow](https://github.com/1Yie/korei-ext/blob/51f0e9114ce2b479c41e6f0a5a85fcfa6e5346b0/.github/workflows/code-mode-native.yml) runs
 both platform suites with their native prerequisites.
