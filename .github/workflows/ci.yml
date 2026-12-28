@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
+      - run: nice -n 10 cargo test --locked --workspace
 
   sandbox-arm64:
     name: Linux ARM64 sandbox

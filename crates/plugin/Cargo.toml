@@ -6,9 +6,9 @@ description = "Plugin system: manifest, Plugin trait, PluginManager, MCP stdio b
 license = "MIT"
 
 [dependencies]
-agent-paths = { path = "../agent-paths" }
+agent-paths.workspace = true
 agent-llm-core.workspace = true   # ToolCall shape only
-agent-sandbox = { path = "../agent-sandbox" } # sandboxed spawn (permissions enforcement)
+agent-sandbox.workspace = true # sandboxed spawn (permissions enforcement)
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true

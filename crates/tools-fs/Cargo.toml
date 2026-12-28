@@ -7,7 +7,7 @@ edition = "2021"
 # The contract only — these tools are generic over the context, so nothing here
 # depends on the kernel that instantiates them.
 agent-tool.workspace = true
-agent-capabilities = { path = "../agent-capabilities" }
+agent-capabilities.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -40,4 +40,4 @@ tree-sitter = [
 
 [dev-dependencies]
 tempfile = "3"
-agent-sandbox = { path = "../agent-sandbox" }
+agent-sandbox.workspace = true

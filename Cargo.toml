@@ -3,6 +3,12 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.dependencies]
+agent-capabilities = { path = "crates/capabilities" }
+agent-computer = { path = "crates/computer" }
+agent-paths = { path = "crates/paths" }
+agent-sandbox = { path = "crates/sandbox" }
+agent-tools-shell = { path = "crates/tools-shell" }
+
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 futures = "0.3"

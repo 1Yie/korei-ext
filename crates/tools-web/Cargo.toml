@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 agent-tool.workspace = true
-agent-capabilities = { path = "../agent-capabilities" }
+agent-capabilities.workspace = true
 agent-llm-core.workspace = true
 futures.workspace = true
 serde.workspace = true
@@ -21,6 +21,6 @@ html5ever = "0.40"
 sandbox = ["agent-capabilities/sandbox"]
 
 [dev-dependencies]
-agent-sandbox = { path = "../agent-sandbox" }
+agent-sandbox.workspace = true
 tempfile = "3"
 tokio.workspace = true

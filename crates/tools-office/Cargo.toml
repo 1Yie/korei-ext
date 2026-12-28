@@ -5,11 +5,11 @@ edition = "2021"
 
 [dependencies]
 agent-tool.workspace = true
-agent-capabilities = { path = "../agent-capabilities", features = ["sandbox"] }
-agent-sandbox = { path = "../agent-sandbox" }
+agent-capabilities = { workspace = true, features = ["sandbox"] }
+agent-sandbox.workspace = true
 # `sandbox_cfg` and `util` are shared with the process tools rather than
 # duplicated: an officecli run obeys the same mount/network policy as bash.
-agent-tools-shell = { path = "../agent-tools-shell" }
+agent-tools-shell.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

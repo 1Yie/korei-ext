@@ -7,9 +7,9 @@ license = "MIT"
 
 [dependencies]
 agent-tool.workspace = true
-agent-paths = { path = "../agent-paths" }
-agent-sandbox = { path = "../agent-sandbox", optional = true }
-agent-computer = { path = "../agent-computer", optional = true }
+agent-paths.workspace = true
+agent-sandbox = { workspace = true, optional = true }
+agent-computer = { workspace = true, optional = true }
 
 [features]
 default = []

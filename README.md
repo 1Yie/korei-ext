@@ -1,11 +1,13 @@
 # korei-ext
 
 Tools and capabilities for the [korei](https://github.com/1Yie/korei) agent
-kernel.
+kernel. Packages keep their public `agent-*` names under short directories in
+`crates/`. The [workspace manifest](Cargo.toml) declares the paths for dependencies
+between crates and pins the kernel contracts.
 
 | crate | what it is |
 |---|---|
-| [`agent-code-mode`](crates/agent-code-mode/README.md) | bounded JavaScript worker with host-mediated native capabilities and external tools |
+| [`agent-code-mode`](crates/code-mode/README.md) | bounded JavaScript worker with host-mediated native capabilities and external tools |
 | `agent-tools-fs` | read, search and edit files in a workspace |
 | `agent-tools-shell` | run commands and keep background services up |
 | `agent-tools-web` | fetch and search the web |
