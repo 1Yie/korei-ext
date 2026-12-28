@@ -24,13 +24,18 @@ mod input;
 mod keys;
 mod launch;
 pub mod none;
+#[cfg(any(windows, target_os = "linux", test))]
+mod pointer;
 pub mod traits;
 pub mod ui;
+#[cfg(any(target_os = "linux", test))]
 pub mod x11;
 
 // Wayland input over libei (portal-granted). Linux only.
 #[cfg(target_os = "linux")]
 pub mod libei;
+#[cfg(any(target_os = "linux", test))]
+mod regions;
 
 // Per-OS backends — only compiled (and only link their OS APIs) on their
 // own target, the same way `detect` only probes them there.

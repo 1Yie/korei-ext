@@ -275,7 +275,7 @@ mod tests {
     #[async_trait::async_trait]
     impl UiBackend for Fake {
         async fn windows(&self, app: &str) -> anyhow::Result<Vec<UiWindow>> {
-            assert_eq!(app, "Editor");
+            assert!(matches!(app, "Editor" | "Text Editor"));
             Ok(vec![UiWindow {
                 id: Some(9),
                 title: Some("Document".into()),
@@ -397,8 +397,14 @@ mod tests {
                 card.action.unwrap(),
                 args["action"].as_str().unwrap().trim().to_lowercase()
             );
+            let launch = args["action"] == " Launch ";
             let click = args["action"] == "left_click";
             let result = (tool.exec)(args, ctx.clone()).await.unwrap();
+            if launch {
+                assert!(result
+                    .content
+                    .starts_with("Computer action: effect=verified\n"));
+            }
             if click {
                 assert!(result.content.contains("effect is unverified"));
                 assert!(!result.content.contains("Delivered"));

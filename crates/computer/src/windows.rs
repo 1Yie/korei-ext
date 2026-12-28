@@ -25,7 +25,7 @@ use crate::traits::{
 /// One Windows session's worth of state — the last capture's scale, so input
 /// coordinates map image→display exactly like the X11 backend.
 pub struct WindowsBackend {
-    last: Mutex<Option<Capture>>,
+    last: Mutex<Option<([i32; 2], Capture)>>,
 }
 
 impl WindowsBackend {
@@ -45,27 +45,51 @@ impl WindowsBackend {
         }
     }
 
-    fn last_capture(&self) -> Option<Capture> {
-        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    fn last_capture(&self) -> Result<Option<([i32; 2], Capture)>> {
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((origin, cap)) = last {
+            anyhow::ensure!(
+                virtual_screen() == Some((origin, cap.display)),
+                "monitor layout changed; take another screenshot"
+            );
+        }
+        Ok(last)
     }
 
-    /// Image coordinate → display coordinate.
-    fn map(&self, c: [i32; 2]) -> [i32; 2] {
-        match self.last_capture() {
-            Some(cap) => cap.map_to_display(c),
-            None => c,
-        }
+    fn map(&self, at: [i32; 2]) -> Result<[i32; 2]> {
+        let Some(([x, y], cap)) = self.last_capture()? else {
+            anyhow::bail!("take a desktop screenshot before using coordinates")
+        };
+        cap.validate(at)?;
+        let [dx, dy] = cap.map_to_display(at);
+        let pos = [x + dx, y + dy];
+        check_monitor(pos)?;
+        Ok(pos)
     }
 }
 
 #[async_trait::async_trait]
 impl DesktopBackend for WindowsBackend {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn foreground_window(&self) -> Result<(u32, u64)> {
+        crate::ui::native::foreground_window().await
+    }
+
     fn id(&self) -> &'static str {
         "windows"
     }
 
+    fn validate_point(&self, point: [i32; 2]) -> Result<()> {
+        self.map(point).map(|_| ())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn verify_focus_at(&self, window: (u32, u64), point: [i32; 2]) -> Result<()> {
+        crate::input::verify_focus_at(window, self.map(point)?).await
+    }
+
     fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
-        self.last_capture()?.normalize(point)
+        self.last_capture().ok()??.1.normalize(point)
     }
 
     async fn screenshot(&self, dest: &Path) -> Result<ScreenshotMeta> {
@@ -75,30 +99,39 @@ impl DesktopBackend for WindowsBackend {
                 .with_context(|| format!("create {}", parent.display()))?;
         }
         let dest = dest.to_path_buf();
-        let meta = tokio::task::spawn_blocking(move || capture_primary(&dest))
+        let (origin, meta) = tokio::task::spawn_blocking(move || capture_desktop(&dest))
             .await
             .context("screenshot task panicked")??;
-        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta.capture());
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some((origin, meta.capture()));
         Ok(meta)
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at), button, 1).send().await
+        Input::Click(self.map(at)?, button, 1).send().await
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at), MouseButton::Left, 2)
+        Input::Click(self.map(at)?, MouseButton::Left, 2)
             .send()
             .await
     }
 
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
-        let [x, y] = self.map(at);
+        let [x, y] = self.map(at)?;
         move_abs(x, y)
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        Input::Drag(self.map(from), self.map(to), None).send().await
+        self.drag_with_duration(from, to, None).await
+    }
+
+    async fn drag_with_duration(
+        &self,
+        from: [i32; 2],
+        to: [i32; 2],
+        duration: Option<u64>,
+    ) -> Result<()> {
+        crate::pointer::drag(WinPointer, self.map(from)?, self.map(to)?, duration).await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -130,7 +163,7 @@ impl DesktopBackend for WindowsBackend {
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
         let point = match at {
-            Some(point) => self.map(point),
+            Some(point) => self.map(point)?,
             None => get_cursor()?,
         };
         Input::Scroll(point, dir, amount).send().await
@@ -138,8 +171,8 @@ impl DesktopBackend for WindowsBackend {
 
     async fn cursor_position(&self) -> Result<[i32; 2]> {
         let pos = get_cursor()?;
-        Ok(match self.last_capture() {
-            Some(cap) => cap.map_to_image(pos),
+        Ok(match self.last_capture()? {
+            Some(([x, y], cap)) => cap.map_to_image([pos[0] - x, pos[1] - y]),
             None => pos,
         })
     }
@@ -157,22 +190,50 @@ use windows::Win32::Graphics::Gdi::{
     GetDIBits, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXSCREEN, SM_CYSCREEN,
+    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
-/// The primary monitor's physical pixel size — `None` on a truly headless box.
-fn virtual_screen() -> Option<(i32, i32)> {
-    let w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    (w > 0 && h > 0).then(|| (w, h))
+fn virtual_screen() -> Option<([i32; 2], [u32; 2])> {
+    // SAFETY: these metrics have no output pointer, in the process DPI context.
+    unsafe {
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        (w > 0 && h > 0).then(|| {
+            (
+                [
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                ],
+                [w as u32, h as u32],
+            )
+        })
+    }
 }
 
-/// Grab the primary screen via GDI BitBlt, downscale to `MAX_EDGE`, write the
-/// model-facing PNG to `dest`. Runs on `spawn_blocking` — BitBlt + the encode
-/// are CPU work that must not sit on the async executor.
-fn capture_primary(dest: &Path) -> Result<ScreenshotMeta> {
-    let (dw, dh) = virtual_screen().ok_or_else(|| anyhow!("no display to capture"))?;
-    let rgba = grab_primary(dw, dh).context("BitBlt capture")?;
+pub(crate) fn is_foreground(id: Option<u64>) -> bool {
+    // SAFETY: reads a borrowed handle. computer-use-rs encodes HWNDs as addresses.
+    let window = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    !window.is_invalid() && id == Some(window.0.addr() as u64)
+}
+
+fn check_monitor([x, y]: [i32; 2]) -> Result<()> {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    // A virtual desktop may have empty space between monitors.
+    anyhow::ensure!(
+        !unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_invalid(),
+        "point outside attached monitors"
+    );
+    Ok(())
+}
+
+fn capture_desktop(dest: &Path) -> Result<([i32; 2], ScreenshotMeta)> {
+    let (origin, [dw, dh]) = virtual_screen().ok_or_else(|| anyhow!("no display to capture"))?;
+    anyhow::ensure!(
+        u64::from(dw) * u64::from(dh) <= 128 * 1024 * 1024,
+        "desktop capture exceeds pixel limit"
+    );
+    let rgba = grab_desktop(origin, dw as i32, dh as i32).context("BitBlt capture")?;
     let (tw, th) = fit_dimensions(dw as u32, dh as u32, MAX_EDGE);
     let dyn_img = image::DynamicImage::ImageRgba8(
         image::RgbaImage::from_raw(dw as u32, dh as u32, rgba)
@@ -185,17 +246,20 @@ fn capture_primary(dest: &Path) -> Result<ScreenshotMeta> {
     };
     out.save_with_format(dest, image::ImageFormat::Png)
         .with_context(|| format!("write screenshot {}", dest.display()))?;
-    Ok(ScreenshotMeta {
-        path: dest.to_path_buf(),
-        display: [dw as u32, dh as u32],
-        image: [tw, th],
-    })
+    Ok((
+        origin,
+        ScreenshotMeta {
+            path: dest.to_path_buf(),
+            display: [dw as u32, dh as u32],
+            image: [tw, th],
+        },
+    ))
 }
 
-/// `CreateDC` on the primary display → `BitBlt` the whole frame into a DIB,
+/// `CreateDC` on the virtual desktop → `BitBlt` the whole frame into a DIB,
 /// return it as RGBA bytes (GDI emits BGRA — swap the channels here so the
 /// shared `image` PNG path stays format-agnostic).
-fn grab_primary(w: i32, h: i32) -> Result<Vec<u8>> {
+fn grab_desktop([x, y]: [i32; 2], w: i32, h: i32) -> Result<Vec<u8>> {
     unsafe {
         let screen_dc = CreateDCW(
             windows::core::w!("DISPLAY"),
@@ -210,7 +274,7 @@ fn grab_primary(w: i32, h: i32) -> Result<Vec<u8>> {
         let bmp = CreateCompatibleBitmap(screen_dc, w, h);
         // HBITMAP → HGDIOBJ for SelectObject/DeleteObject.
         let previous = SelectObject(mem_dc, bmp.into());
-        let copied = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), 0, 0, SRCCOPY);
+        let copied = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), x, y, SRCCOPY);
         // GetDIBits and DeleteObject both require a deselected bitmap.
         SelectObject(mem_dc, previous);
 
@@ -263,6 +327,38 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 /// Absolute pixel move (the whole virtual desktop, so multi-monitor works).
+pub(crate) struct WinPointer;
+impl crate::pointer::Pointer for WinPointer {
+    fn motion(&self, at: [i32; 2]) -> Result<()> {
+        check_monitor(at)?;
+        move_abs(at[0], at[1])
+    }
+    fn button(&self, down: bool) -> Result<()> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: if down {
+                        MOUSEEVENTF_LEFTDOWN
+                    } else {
+                        MOUSEEVENTF_LEFTUP
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: one initialized mouse event with the Win32 INPUT size.
+        anyhow::ensure!(
+            unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } == 1,
+            "mouse button input refused"
+        );
+        Ok(())
+    }
+}
+
 fn move_abs(x: i32, y: i32) -> Result<()> {
     unsafe { SetCursorPos(x, y) }.map_err(|e| anyhow!("SetCursorPos: {e}"))
 }

@@ -1,4 +1,4 @@
-//! X11 — computer-use-rs input, xdotool for cursor and held chords, `scrot` (or ImageMagick `import`) for
+//! X11 — computer-use-rs input, XTest pointer, xdotool for held chords, `scrot` (or ImageMagick `import`) for
 //! capture; scaling happens in-process via the pure-Rust `image` decoder.
 //!
 //! **Why this does not go through `ctx.sandbox`:** bwrap builds the namespace
@@ -23,8 +23,6 @@ use crate::traits::{
     fit_dimensions, Capture, DesktopBackend, MouseButton, ScreenshotMeta, ScrollDir, MAX_EDGE,
 };
 
-/// Every one of these commands is short; a hung one is a hung session.
-const CMD_TIMEOUT: Duration = Duration::from_secs(15);
 /// Capture is the slow one — a 4K grab plus decode. Still bounded.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -69,31 +67,38 @@ impl X11Backend {
         )
     }
 
-    /// Map a screenshot-space coordinate onto the display. Without a capture
-    /// the two spaces coincide (nothing has been scaled yet).
-    fn map(&self, at: [i32; 2]) -> [i32; 2] {
-        let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-        match *last {
-            Some(cap) => cap.map_to_display(at),
-            None => at,
-        }
+    fn map(&self, at: [i32; 2]) -> Result<[i32; 2]> {
+        let cap = self
+            .last_capture()
+            .ok_or_else(|| anyhow!("take a desktop screenshot before using coordinates"))?;
+        cap.validate(at)?;
+        Ok(cap.map_to_display(at))
     }
 
     /// The last capture's scale, for mapping display coordinates back.
     fn last_capture(&self) -> Option<Capture> {
         *self.last.lock().unwrap_or_else(|e| e.into_inner())
     }
-
-    /// One `xdotool` invocation.
-    async fn x(&self, args: &[&str]) -> Result<String> {
-        run("xdotool", args, CMD_TIMEOUT).await
-    }
 }
 
 #[async_trait::async_trait]
 impl DesktopBackend for X11Backend {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn foreground_window(&self) -> Result<(u32, u64)> {
+        crate::ui::native::foreground_window().await
+    }
+
     fn id(&self) -> &'static str {
         "x11"
+    }
+
+    fn validate_point(&self, point: [i32; 2]) -> Result<()> {
+        self.map(point).map(|_| ())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn verify_focus_at(&self, window: (u32, u64), point: [i32; 2]) -> Result<()> {
+        crate::input::verify_focus_at(window, self.map(point)?).await
     }
 
     fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
@@ -108,24 +113,31 @@ impl DesktopBackend for X11Backend {
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at), button, 1).send().await
+        Input::Click(self.map(at)?, button, 1).send().await
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at), MouseButton::Left, 2)
+        Input::Click(self.map(at)?, MouseButton::Left, 2)
             .send()
             .await
     }
 
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
-        let [x, y] = self.map(at);
-        let (xs, ys) = (x.to_string(), y.to_string());
-        self.x(&["mousemove", "--sync", &xs, &ys]).await?;
-        Ok(())
+        use crate::pointer::Pointer;
+        let at = self.map(at)?;
+        tokio::task::spawn_blocking(move || XPointer::open()?.motion(at)).await?
     }
-
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        Input::Drag(self.map(from), self.map(to), None).send().await
+        self.drag_with_duration(from, to, None).await
+    }
+    async fn drag_with_duration(
+        &self,
+        from: [i32; 2],
+        to: [i32; 2],
+        duration: Option<u64>,
+    ) -> Result<()> {
+        let pointer = tokio::task::spawn_blocking(XPointer::open).await??;
+        crate::pointer::drag(pointer, self.map(from)?, self.map(to)?, duration).await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
@@ -157,26 +169,15 @@ impl DesktopBackend for X11Backend {
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
         let point = match at {
-            Some(point) => self.map(point),
-            None => self.map(self.cursor_position().await?),
+            Some(point) => self.map(point)?,
+            None => tokio::task::spawn_blocking(|| XPointer::open()?.position()).await??,
         };
         Input::Scroll(point, dir, amount).send().await
     }
 
     async fn cursor_position(&self) -> Result<[i32; 2]> {
-        let out = self.x(&["getmouselocation", "--shell"]).await?;
-        let mut xy = [0i32; 2];
-        for line in out.lines() {
-            if let Some(v) = line.strip_prefix("X=") {
-                xy[0] = v.trim().parse().unwrap_or(0);
-            } else if let Some(v) = line.strip_prefix("Y=") {
-                xy[1] = v.trim().parse().unwrap_or(0);
-            }
-        }
-        Ok(match self.last_capture() {
-            Some(cap) => cap.map_to_image(xy),
-            None => xy,
-        })
+        let pos = tokio::task::spawn_blocking(|| XPointer::open()?.position()).await??;
+        Ok(self.last_capture().map_or(pos, |c| c.map_to_image(pos)))
     }
 
     async fn launch_app(&self, command: &str) -> Result<()> {
@@ -239,7 +240,7 @@ pub(crate) fn capture_tool_on_path() -> Option<CaptureTool> {
 }
 
 /// `PATH` lookup — no `which` subprocess, no shell.
-fn on_path(bin: &str) -> bool {
+pub(crate) fn on_path(bin: &str) -> bool {
     let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
@@ -347,7 +348,7 @@ fn is_blank(img: &image::DynamicImage) -> bool {
 /// sees. `display` is the *raw* size: synthetic input speaks the same space as
 /// a full-screen grab, so the captured dimensions are the mapping's target,
 /// not a separately queried screen size that could disagree with it.
-fn downscale_png(raw: &Path, dest: &Path) -> Result<ScreenshotMeta> {
+pub(crate) fn downscale_png(raw: &Path, dest: &Path) -> Result<ScreenshotMeta> {
     let img = image::open(raw).with_context(|| format!("decode capture {}", raw.display()))?;
     let (dw, dh) = img.dimensions();
     if is_blank(&img) {
@@ -462,12 +463,10 @@ mod tests {
         assert_eq!(ok.id(), "x11");
     }
 
-    /// Before any capture the two coordinate spaces coincide: a caller that
-    /// skipped the screenshot means display coordinates.
     #[test]
-    fn mapping_is_identity_until_a_capture_lands() {
+    fn coordinates_require_a_valid_capture() {
         let b = probe_inner(true, Some(CaptureTool::Scrot), false).unwrap();
-        assert_eq!(b.map([100, 200]), [100, 200]);
+        assert!(b.map([100, 200]).is_err());
         assert!(b.last_capture().is_none());
         assert_eq!(b.normalize([100, 200]), None);
 
@@ -475,7 +474,8 @@ mod tests {
             display: [3840, 2160],
             image: [1568, 882],
         });
-        assert_eq!(b.map([784, 441]), [1920, 1080]);
+        assert!(b.map([1568, 0]).is_err());
+        assert_eq!(b.map([784, 441]).unwrap(), [1920, 1080]);
         assert_eq!(b.normalize([784, 441]), Some([0.5, 0.5]));
         assert_eq!(b.normalize([-50, 9999]), Some([0.0, 2159.0 / 2160.0]));
     }
@@ -589,5 +589,58 @@ mod tests {
         assert!(is_blank(&image::DynamicImage::ImageRgb8(
             image::RgbImage::new(1920, 1080)
         )));
+    }
+}
+
+pub(crate) struct XPointer {
+    conn: x11rb::rust_connection::RustConnection,
+    root: u32,
+}
+
+impl XPointer {
+    pub(crate) fn open() -> Result<Self> {
+        use x11rb::connection::Connection;
+        let (conn, screen) = x11rb::connect(None)?;
+        let root = conn.setup().roots[screen].root;
+        Ok(Self { conn, root })
+    }
+    fn position(&self) -> Result<[i32; 2]> {
+        use x11rb::protocol::xproto::ConnectionExt;
+        let pos = self.conn.query_pointer(self.root)?.reply()?;
+        anyhow::ensure!(pos.same_screen, "cursor is on a different X screen");
+        Ok([pos.root_x.into(), pos.root_y.into()])
+    }
+}
+
+impl crate::pointer::Pointer for XPointer {
+    fn motion(&self, [x, y]: [i32; 2]) -> Result<()> {
+        use x11rb::protocol::{xproto::MOTION_NOTIFY_EVENT, xtest::ConnectionExt};
+        self.conn
+            .xtest_fake_input(
+                MOTION_NOTIFY_EVENT,
+                0,
+                0,
+                self.root,
+                x.try_into()?,
+                y.try_into()?,
+                0,
+            )?
+            .check()?;
+        Ok(())
+    }
+    fn button(&self, down: bool) -> Result<()> {
+        use x11rb::protocol::{
+            xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT},
+            xtest::ConnectionExt,
+        };
+        let event = if down {
+            BUTTON_PRESS_EVENT
+        } else {
+            BUTTON_RELEASE_EVENT
+        };
+        self.conn
+            .xtest_fake_input(event, 1, 0, 0, 0, 0, 0)?
+            .check()?;
+        Ok(())
     }
 }

@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "agent-computer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -59,7 +59,9 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "url",
  "windows 0.101.0",
+ "x11rb 0.13.2",
 ]
 
 [[package]]
@@ -154,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "agent-tools-computer"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "agent-capabilities",
  "agent-computer",
@@ -736,7 +738,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "thiserror 2.0.21",
  "windows 0.62.2",
- "x11rb",
+ "x11rb 0.14.0",
  "zbus 5.19.0",
 ]
 
@@ -4844,14 +4846,31 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x11rb"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9993aa5be5a26815fe2c3eacfc1fde061fc1a1f094bf1ad2a18bf9c495dd7414"
+dependencies = [
+ "gethostname",
+ "rustix",
+ "x11rb-protocol 0.13.2",
+]
+
+[[package]]
+name = "x11rb"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a8885a854a8bfdf87a301e53e41b17c5f8f33639903131338b997b1eb614f44"
 dependencies = [
  "gethostname",
  "rustix",
- "x11rb-protocol",
+ "x11rb-protocol 0.14.0",
 ]
+
+[[package]]
+name = "x11rb-protocol"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "x11rb-protocol"

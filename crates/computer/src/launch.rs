@@ -19,7 +19,7 @@ const EARLY_EXIT_WINDOW: Duration = Duration::from_millis(600);
 /// path separator is checked as given. Only macOS needs it (to tell a CLI
 /// tool from an application name), hence the `dead_code` allowance elsewhere.
 #[cfg_attr(
-    not(any(target_os = "macos", feature = "check-macos", test)),
+    not(any(target_os = "macos", feature = "check-macos", all(test, unix))),
     allow(dead_code)
 )]
 pub(crate) fn program_exists(program: &str) -> bool {

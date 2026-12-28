@@ -3,9 +3,8 @@
 //! Coordinates in this API are **screenshot-space**: the model looks at the
 //! PNG [`DesktopBackend::screenshot`] wrote, so every input method takes
 //! `[x, y]` in *that image's* pixel grid and the backend maps it onto the real
-//! display through the capture it last took. A backend that has not captured
-//! yet falls back to identity (the caller's coordinates are display
-//! coordinates) — which is what a caller that skipped the screenshot means.
+//! display through the capture it last took. Native inputs require a capture
+//! and reject points outside its grid before any display mapping.
 
 use std::path::{Path, PathBuf};
 
@@ -51,6 +50,20 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Reject invalid input before the lower-level mapping can clamp it to an edge.
+    pub fn validate(&self, point: [i32; 2]) -> Result<()> {
+        if self.display.contains(&0)
+            || !(0..2).all(|i| point[i] >= 0 && (point[i] as u32) < self.image[i])
+        {
+            bail!(
+                "point outside screenshot ({}x{}); take a fresh screenshot",
+                self.image[0],
+                self.image[1]
+            )
+        }
+        Ok(())
+    }
+
     /// Fraction of the captured desktop, using the same rounding as input.
     pub fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
         if self.image.contains(&0) || self.display.contains(&0) {
@@ -260,6 +273,23 @@ pub trait DesktopBackend: Send + Sync {
     /// Stable id for telemetry/UI (`"x11"`, `"wayland"`, `"none"`).
     fn id(&self) -> &'static str;
 
+    /// Stable identity required for global input. Refuse the
+    /// sequence when the platform cannot establish a focused window.
+    async fn foreground_window(&self) -> Result<(u32, u64)> {
+        anyhow::bail!("cannot verify foreground window; use app and snapshot_id")
+    }
+
+    /// Validate every endpoint before the first input and again after preview.
+    fn validate_point(&self, point: [i32; 2]) -> Result<()> {
+        anyhow::ensure!(point.iter().all(|&v| v >= 0), "point outside screenshot");
+        Ok(())
+    }
+
+    /// A click alone is not proof that keyboard focus moved to the target.
+    async fn verify_focus_at(&self, _window: (u32, u64), _point: [i32; 2]) -> Result<()> {
+        bail!("cannot verify keyboard focus after click; inspect the target using ui_snapshot")
+    }
+
     /// Position for a decorative cursor. Never probe the desktop for this.
     fn normalize(&self, _point: [i32; 2]) -> Option<[f64; 2]> {
         None
@@ -332,6 +362,26 @@ pub trait DesktopBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_invalid_input_instead_of_clicking_a_clamped_edge() {
+        let cap = Capture {
+            image: [600, 400],
+            display: [1200, 800],
+        };
+        for point in [[0, 0], [599, 399]] {
+            cap.validate(point).unwrap();
+        }
+        for point in [[-1, 2], [600, 0], [0, 400], [0, i32::MAX]] {
+            assert!(cap.validate(point).is_err());
+        }
+        assert!(Capture {
+            display: [0, 0],
+            ..cap
+        }
+        .validate([0, 0])
+        .is_err());
+    }
 
     #[test]
     fn fit_dimensions_never_upscales() {

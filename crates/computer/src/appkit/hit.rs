@@ -3,13 +3,15 @@
 use computer_use::{
     AppInfo, Backend, CaptureRequest, ElementStates, MacElement, Point, RawNode, WindowInfo,
 };
-use core_foundation::base::{CFEqual, CFType, CFTypeRef, TCFType};
+use core_foundation::base::{CFEqual, CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
+use std::{ffi::c_void, sync::OnceLock};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
         attr: CFTypeRef,
@@ -18,6 +20,62 @@ extern "C" {
     fn AXUIElementSetAttributeValue(element: CFTypeRef, attr: CFTypeRef, value: CFTypeRef) -> i32;
     fn AXUIElementCopyElementAtPosition(app: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef)
         -> i32;
+}
+
+fn application(pid: u32) -> Option<CFType> {
+    let pid = i32::try_from(pid).ok().filter(|pid| *pid > 0)?;
+    // SAFETY: AXUIElementCreateApplication returns an owned AX element.
+    unsafe {
+        let raw = AXUIElementCreateApplication(pid);
+        (!raw.is_null()).then(|| CFType::wrap_under_create_rule(raw))
+    }
+}
+
+fn element_attribute(element: &CFType, name: &str) -> Option<CFType> {
+    let attr = CFString::new(name);
+    let mut raw = std::ptr::null();
+    // SAFETY: element and attribute remain live for the call. A successful
+    // copy returns an owned CF object, which must itself be an AX element.
+    unsafe {
+        if AXUIElementCopyAttributeValue(element.as_CFTypeRef(), attr.as_CFTypeRef(), &mut raw) != 0
+            || raw.is_null()
+        {
+            return None;
+        }
+        let value = CFType::wrap_under_create_rule(raw);
+        (value.type_of() == AXUIElementGetTypeID()).then_some(value)
+    }
+}
+
+fn window_id(element: &CFType) -> Option<u64> {
+    type GetWindow = unsafe extern "C" fn(CFTypeRef, *mut u32) -> i32;
+    static GET_WINDOW: OnceLock<Option<GetWindow>> = OnceLock::new();
+    let get = (*GET_WINDOW.get_or_init(|| {
+        // SAFETY: ApplicationServices remains linked for the process lifetime.
+        // This is the same optional symbol/ABI as computer-use's AX bridge.
+        unsafe {
+            let ptr = libc::dlsym(libc::RTLD_DEFAULT, c"_AXUIElementGetWindow".as_ptr());
+            (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, GetWindow>(ptr))
+        }
+    }))?;
+    let mut id = 0;
+    // SAFETY: the input is a live AX element, and id is writable storage.
+    let status = unsafe { get(element.as_CFTypeRef(), &mut id) };
+    (status == 0 && id != 0).then_some(u64::from(id))
+}
+
+/// A main window or the first visible window need not own keyboard focus.
+pub(crate) fn focused_window_id(pid: u32) -> Option<u64> {
+    let read = move || window_id(&element_attribute(&application(pid)?, "AXFocusedWindow")?);
+    if pid == std::process::id() {
+        return super::on_main(move || Ok(read())).ok().flatten();
+    }
+    read()
+}
+
+// Used only while typing to a verified external foreground application.
+pub(super) fn focused_element(pid: u32) -> Option<CFType> {
+    element_attribute(&application(pid)?, "AXFocusedUIElement")
 }
 
 pub(crate) fn is_chromium_browser(name: &str) -> bool {
@@ -66,16 +124,11 @@ pub(crate) fn ensure_chromium_accessibility(pid: u32) -> bool {
 }
 
 fn hit_test(pid: u32, point: Point) -> Option<CFType> {
-    let pid = i32::try_from(pid).ok()?;
+    let app = application(pid)?;
     let mut hit = std::ptr::null();
-    // SAFETY: both Create and successful Copy return owned CF objects. The
+    // SAFETY: a successful Copy returns an owned CF object. The
     // application stays alive throughout the call and out points to local storage.
     unsafe {
-        let raw = AXUIElementCreateApplication(pid);
-        if raw.is_null() {
-            return None;
-        }
-        let app = CFType::wrap_under_create_rule(raw);
         let status = AXUIElementCopyElementAtPosition(
             app.as_CFTypeRef(),
             point.x as f32,
@@ -87,6 +140,31 @@ fn hit_test(pid: u32, point: Point) -> Option<CFType> {
         }
         Some(CFType::wrap_under_create_rule(hit))
     }
+}
+
+fn check_hit_window(
+    window: &WindowInfo,
+    point: Point,
+    hit_id: Option<u64>,
+    windows: impl FnOnce() -> computer_use::Result<Vec<WindowInfo>>,
+) -> anyhow::Result<()> {
+    // A canvas or a truncated AX tree can lack a leaf. Only allow the
+    // window-directed pointer fallback if a sibling cannot be the hit.
+    let matches = match hit_id {
+        Some(id) => window.id == Some(id),
+        None => {
+            let live = windows()?;
+            live.contains(window)
+                && !live
+                    .iter()
+                    .any(|other| other.id != window.id && other.frame.contains(point))
+        }
+    };
+    anyhow::ensure!(
+        matches,
+        "Cannot confirm the target window at this point. Refresh the application snapshot."
+    );
+    Ok(())
 }
 
 // A label inside a link can be the leaf. Only walk its own parents, never
@@ -105,14 +183,16 @@ fn press_target<H>(
         {
             anyhow::bail!("The target is disabled or offscreen. Refresh the application snapshot.");
         }
+        // AXPress can focus an editor without placing the caret at the
+        // requested position. Keep the original point for editable hits.
+        if node.data.states.contains(ElementStates::EDITABLE) {
+            return Ok(None);
+        }
         if node.data.actions.iter().any(|a| a.name == "AXPress") {
             if !node.data.frame.is_some_and(|r| r.contains(point)) {
                 anyhow::bail!("The control moved. Refresh the application snapshot.");
             }
             return Ok(Some(&node.handle));
-        }
-        if node.data.states.contains(ElementStates::EDITABLE) {
-            return Ok(None);
         }
         let Some(parent) = node.parent.filter(|&parent| parent < index) else {
             return Ok(None);
@@ -131,7 +211,7 @@ pub(crate) fn resolve(
         anyhow::bail!("missing process ID")
     };
     if window.id.is_none() || !window.frame.contains(point) {
-        anyhow::bail!("No matching background window. Use ui_snapshot and an element index.");
+        anyhow::bail!("No matching target window. Use ui_snapshot and an element index.");
     }
     let request = CaptureRequest::new(true, false, crate::ui::MAX_NODES, crate::ui::MAX_DEPTH)
         .with_window(window.id);
@@ -139,7 +219,15 @@ pub(crate) fn resolve(
     if tree.window != *window {
         anyhow::bail!("The target window changed. Refresh the application snapshot.");
     }
-    let Some(hit) = hit_test(pid, point) else {
+    let hit = hit_test(pid, point);
+    let hit_id = hit.as_ref().and_then(|element| {
+        element_attribute(element, "AXWindow")
+            .as_ref()
+            .and_then(window_id)
+            .or_else(|| window_id(element))
+    });
+    check_hit_window(window, point, hit_id, || backend.list_windows(app))?;
+    let Some(hit) = hit else {
         return Ok(None);
     };
     let Some(index) = tree.nodes.iter().position(|node| {
@@ -151,7 +239,7 @@ pub(crate) fn resolve(
             ) != 0
         }
     }) else {
-        // A different window of this PID may overlap the intended window.
+        // AX may expose a leaf beyond the capture depth or node budget.
         return Ok(None);
     };
     Ok(press_target(&tree.nodes, index, point)?.cloned())
@@ -161,6 +249,19 @@ pub(crate) fn resolve(
 mod tests {
     use super::*;
     use computer_use::{Action, ElementData, Rect};
+
+    #[test]
+    fn a_sibling_hit_or_ambiguous_overlap_never_becomes_a_pointer_click() {
+        let frame = Rect::new(0., 0., 90., 90.);
+        let target = WindowInfo::new(Some(41), None, frame);
+        let sibling = WindowInfo::new(Some(42), None, frame);
+        let p = Point::new(30., 40.);
+        assert!(check_hit_window(&target, p, Some(42), || unreachable!()).is_err());
+        assert!(check_hit_window(&target, p, Some(41), || unreachable!()).is_ok());
+        assert!(check_hit_window(&target, p, None, || Ok(vec![target.clone(), sibling])).is_err());
+        assert!(check_hit_window(&target, p, None, || Ok(Vec::new())).is_err());
+        assert!(check_hit_window(&target, p, None, || Ok(vec![target.clone()])).is_ok());
+    }
 
     #[test]
     fn recognizes_chromium_browsers_only() {
@@ -194,6 +295,8 @@ mod tests {
         ];
         assert_eq!(press_target(&nodes, 1, point).unwrap(), Some(&0));
         nodes[1].data.states = ElementStates::EDITABLE;
+        assert!(press_target(&nodes, 1, point).unwrap().is_none());
+        nodes[1].data.actions.push(Action::new("AXPress", true));
         assert!(press_target(&nodes, 1, point).unwrap().is_none());
         nodes[1].data.states = ElementStates::DISABLED;
         assert!(press_target(&nodes, 1, point).is_err());

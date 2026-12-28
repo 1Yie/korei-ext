@@ -1,6 +1,6 @@
 [package]
 name = "agent-computer"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Desktop-control backends for computer-use tools: screenshot capture + synthetic input"
 license = "MIT"
@@ -38,7 +38,9 @@ windows = { version = "0.101", features = [
 # only. `ashpd` runs the portal handshake (granted once, remembered by the
 # compositor); `reis` speaks the EI protocol on the socket it hands back.
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "remote_desktop", "screencast", "screenshot"] }
+url = "2"
+x11rb = { version = "0.13", features = ["xtest"] }
 reis = { version = "0.7", features = ["tokio"] }
 futures-util = "0.3"
 
@@ -49,6 +51,7 @@ libc.workspace = true
 core-foundation = "0.10"
 
 [dev-dependencies]
+x11rb = { version = "0.13", features = ["xtest"] }
 tempfile = "3"
 
 [features]

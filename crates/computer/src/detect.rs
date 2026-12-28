@@ -12,10 +12,8 @@ use crate::traits::DesktopBackend;
 pub fn detect_backend() -> Arc<dyn DesktopBackend> {
     #[cfg(target_os = "linux")]
     fn pick() -> Result<Arc<dyn DesktopBackend>, String> {
-        // Wayland: input goes through libei (the portal grants it once and the
-        // compositor remembers). xdotool is NOT used here — XWayland clients
-        // only, so its clicks never reach native windows. Screenshots still
-        // need an external grabber that understands Wayland (spectacle).
+        // Native Wayland uses libei for input and the screenshot portal
+        // or KDE Spectacle for capture. X11 grabbers miss native windows.
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             return Ok(Arc::new(crate::libei::LibeiBackend::new(
                 crate::x11::CaptureTool::Spectacle,

@@ -57,18 +57,37 @@ impl MacBackend {
         *self.last.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn map(&self, c: [i32; 2]) -> [i32; 2] {
-        match self.last_capture() {
-            Some(cap) => cap.map_to_display(c),
-            None => c,
-        }
+    fn map(&self, at: [i32; 2]) -> Result<[i32; 2]> {
+        let cap = self
+            .last_capture()
+            .ok_or_else(|| anyhow!("take a desktop screenshot before using coordinates"))?;
+        cap.validate(at)?;
+        anyhow::ensure!(
+            cap.display == main_display_points()?,
+            "display changed; take another screenshot"
+        );
+        Ok(cap.map_to_display(at))
     }
 }
 
 #[async_trait::async_trait]
 impl DesktopBackend for MacBackend {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn foreground_window(&self) -> Result<(u32, u64)> {
+        crate::ui::native::foreground_window().await
+    }
+
     fn id(&self) -> &'static str {
         "macos"
+    }
+
+    fn validate_point(&self, point: [i32; 2]) -> Result<()> {
+        self.map(point).map(|_| ())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn verify_focus_at(&self, window: (u32, u64), point: [i32; 2]) -> Result<()> {
+        crate::input::verify_focus_at(window, self.map(point)?).await
     }
 
     fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
@@ -111,11 +130,11 @@ impl DesktopBackend for MacBackend {
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at), button, 1).send().await
+        Input::Click(self.map(at)?, button, 1).send().await
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at), MouseButton::Left, 2)
+        Input::Click(self.map(at)?, MouseButton::Left, 2)
             .send()
             .await
     }
@@ -123,7 +142,7 @@ impl DesktopBackend for MacBackend {
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
         #[cfg(target_os = "macos")]
         require_external_target().await?;
-        let [x, y] = self.map(at);
+        let [x, y] = self.map(at)?;
         cg_move(x, y)
     }
 
@@ -137,7 +156,7 @@ impl DesktopBackend for MacBackend {
         to: [i32; 2],
         duration_ms: Option<u64>,
     ) -> Result<()> {
-        Input::Drag(self.map(from), self.map(to), duration_ms)
+        Input::Drag(self.map(from)?, self.map(to)?, duration_ms)
             .send()
             .await
     }
@@ -173,7 +192,7 @@ impl DesktopBackend for MacBackend {
 
     async fn scroll(&self, dir: ScrollDir, amount: i32, at: Option<[i32; 2]>) -> Result<()> {
         let point = match at {
-            Some(point) => self.map(point),
+            Some(point) => self.map(point)?,
             None => cg_cursor()?,
         };
         Input::Scroll(point, dir, amount).send().await

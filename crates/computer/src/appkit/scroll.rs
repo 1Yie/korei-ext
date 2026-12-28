@@ -1,6 +1,6 @@
-use computer_use::{Error, Point, Result, WindowInfo};
+use computer_use::{Delivery, Error, Point, Result, WindowInfo};
 use core_graphics::{
-    event::{CGEvent, ScrollEventUnit},
+    event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton, ScrollEventUnit},
     event_source::{CGEventSource, CGEventSourceStateID},
     geometry::CGPoint,
 };
@@ -30,27 +30,69 @@ pub(super) fn send(
     point: Point,
     dx: f64,
     dy: f64,
+    stopped: impl Fn() -> bool,
 ) -> Result<()> {
+    let check = || super::pointer::check_target(target, stopped());
+    check()?;
     let pid = target
         .app
         .pid
         .and_then(|id| i32::try_from(id).ok())
         .filter(|id| *id > 0)
         .ok_or_else(|| Error::Platform("missing scroll target process".into()))?;
-    let window = target
-        .window
-        .ok_or_else(|| Error::Platform("missing scroll target window".into()))?;
-    let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
-        .map_err(|_| Error::Platform("could not create scroll source".into()))?;
+    let global = target.delivery == Delivery::Global;
+    let source = CGEventSource::new(if global {
+        CGEventSourceStateID::HIDSystemState
+    } else {
+        CGEventSourceStateID::CombinedSessionState
+    })
+    .map_err(|_| Error::Platform("could not create scroll source".into()))?;
+    let window = if global {
+        let event = CGEvent::new_mouse_event(
+            source.clone(),
+            CGEventType::MouseMoved,
+            CGPoint::new(point.x, point.y),
+            CGMouseButton::Left,
+        )
+        .map_err(|_| Error::Platform("could not position the pointer".into()))?;
+        super::pointer::stamp_timestamp(&event);
+        event.post(CGEventTapLocation::HID);
+        std::thread::sleep(super::pointer::POINTER_SETTLE);
+        None
+    } else {
+        Some(
+            target
+                .window
+                .ok_or_else(|| Error::Platform("missing scroll target window".into()))?,
+        )
+    };
+    send_steps(dx, dy, check, |x, y| {
+        let event = wheel(&source, window, point, x, y)?;
+        if global {
+            event.post(CGEventTapLocation::HID);
+        } else {
+            event.post_to_pid(pid);
+        }
+        std::thread::sleep(Duration::from_millis(12));
+        Ok(())
+    })
+}
+
+fn send_steps(
+    dx: f64,
+    dy: f64,
+    check: impl Fn() -> Result<()>,
+    emit: impl Fn(i32, i32) -> Result<()>,
+) -> Result<()> {
     // Match computer-use's pixel wheel cadence while bounding event count so
     // large step/page scrolls stay responsive instead of stalling for seconds.
     const MAX_WHEEL_EVENTS: f64 = 40.0;
     let steps = wheel_event_count(dx, dy, MAX_WHEEL_EVENTS);
     let delta = |d: f64, i: u32| (d * f64::from(i) / f64::from(steps)).round() as i32;
     for i in 1..=steps {
+        check()?;
         let step = |d| delta(d, i) - delta(d, i - 1);
-        wheel(&source, window, point, step(dx), step(dy))?.post_to_pid(pid);
-        std::thread::sleep(Duration::from_millis(12));
+        emit(step(dx), step(dy))?;
     }
     Ok(())
 }
@@ -65,7 +107,7 @@ const WINDOW_NUMBER: u32 = 51;
 
 fn wheel(
     source: &CGEventSource,
-    window: &WindowInfo,
+    window: Option<&WindowInfo>,
     point: Point,
     dx: i32,
     dy: i32,
@@ -74,6 +116,9 @@ fn wheel(
         .map_err(|_| Error::Platform("could not create a scroll event".into()))?;
     super::pointer::stamp_timestamp(&event);
     event.set_location(CGPoint::new(point.x, point.y));
+    let Some(window) = window else {
+        return Ok(event);
+    };
     let id = window
         .id
         .and_then(|id| u32::try_from(id).ok())
@@ -90,6 +135,33 @@ fn wheel(
 }
 
 #[test]
+fn scroll_stops_between_events_and_preserves_integer_distance() {
+    use std::cell::Cell;
+    let total = Cell::new((0, 0));
+    let emit = |x, y| {
+        let (a, b) = total.get();
+        total.set((a + x, b + y));
+        Ok(())
+    };
+    send_steps(-19., 311., || Ok(()), emit).unwrap();
+    assert_eq!(total.get(), (-19, 311));
+    total.set((0, 0));
+    assert!(send_steps(
+        0.,
+        300.,
+        || {
+            if total.get().1 >= 100 {
+                return Err(Error::Platform("stopped".into()));
+            }
+            Ok(())
+        },
+        emit
+    )
+    .is_err());
+    assert_eq!(total.get(), (0, 100));
+}
+
+#[test]
 fn background_wheel_targets_the_snapshot_window() {
     let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).unwrap();
     let window = WindowInfo::new(
@@ -97,7 +169,7 @@ fn background_wheel_targets_the_snapshot_window() {
         None,
         computer_use::Rect::new(-800., 100., 700., 500.),
     );
-    let event = wheel(&source, &window, Point::new(-450., 300.), 0, 100).unwrap();
+    let event = wheel(&source, Some(&window), Point::new(-450., 300.), 0, 100).unwrap();
     assert_eq!(event.get_integer_value_field(WINDOW_NUMBER), 42);
     extern "C" {
         fn CGEventGetWindowLocation(event: *const c_void) -> CGPoint;

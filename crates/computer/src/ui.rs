@@ -4,9 +4,33 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 
+#[cfg(target_os = "macos")]
+pub use crate::appkit::BackgroundFocus;
+
 pub const MAX_NODES: usize = 500;
 pub const MAX_DEPTH: usize = 20;
 pub const MAX_TEXT: usize = 256;
+
+/// Per-call host feedback. A before hook may wait for a cursor preview or
+/// reject an action if permission changed. No user input text is emitted.
+#[async_trait]
+pub trait Feedback: Send + Sync {
+    /// GUI hosts can share synthetic focus across calls in a single turn.
+    #[cfg(target_os = "macos")]
+    fn background_focus(&self) -> Option<Arc<BackgroundFocus>> {
+        None
+    }
+    async fn before(&self, index: usize) -> Result<()>;
+    fn after(&self, index: usize, success: bool);
+    async fn before_observe(&self, screenshot: bool) -> Result<Box<dyn Send>>;
+}
+
+#[derive(Clone)]
+pub struct BatchFeedback {
+    pub sink: Arc<dyn Feedback>,
+    /// Exclusive end of each logical step in the native request array.
+    pub ends: Vec<usize>,
+}
 
 #[async_trait]
 pub trait UiBackend: Send + Sync {
@@ -44,6 +68,7 @@ pub trait UiBackend: Send + Sync {
             if let Err(err) = self.perform(req, cancel.clone()).await {
                 return Ok(BatchResult {
                     completed,
+                    evidence: Vec::new(),
                     window_id: None,
                     error: Some(err.to_string()),
                 });
@@ -52,9 +77,27 @@ pub trait UiBackend: Send + Sync {
         }
         Ok(BatchResult {
             completed,
+            evidence: Vec::new(),
             window_id: None,
             error: None,
         })
+    }
+    async fn perform_with_feedback(
+        &self,
+        requests: Vec<Request>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        progress: BatchFeedback,
+    ) -> Result<BatchResult> {
+        // Hosts implementing only perform_batch cannot guarantee inter-step checks.
+        if progress.ends.len() != 1 {
+            bail!("backend does not support guarded application sequences")
+        }
+        progress.sink.before(0).await?;
+        let result = self.perform_batch(requests, cancel).await;
+        progress
+            .sink
+            .after(0, result.as_ref().is_ok_and(|r| r.error.is_none()));
+        result
     }
     fn screen_point(&self, _app: &str, _id: u64, _at: Location) -> Option<ScreenPoint> {
         None
@@ -88,7 +131,23 @@ pub enum Location {
     Pixel([i32; 2]),
 }
 
+/// Whether the target's postcondition could be observed after dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    Verified,
+    Unverified,
+    Unchanged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActionEvidence {
+    pub delivery: &'static str,
+    pub effect: Effect,
+}
+
 pub struct BatchResult {
+    /// One entry per completed native request. Absent evidence means unverified.
+    pub evidence: Vec<ActionEvidence>,
     pub completed: usize,
     pub window_id: Option<u64>,
     pub error: Option<String>,

@@ -1,34 +1,13 @@
-//! Wayland desktop backend — libei through the RemoteDesktop portal.
-//!
-//! Wayland has no way for an ordinary client to move the pointer: `xdotool`
-//! injects through XWayland, which KWin only applies to X clients, so clicks
-//! land nowhere on native windows. The sanctioned route is the compositor's
-//! input-emulation socket: the `RemoteDesktop` portal grants a session, hands
-//! back an EIS socket (`ConnectToEIS`), and we speak libei on it.
-//!
-//! **Grant is remembered.** The session is created with
-//! `PersistMode::ExplicitlyRevoked`, so the compositor asks the user once and
-//! then stays quiet on later runs.
-//!
-//! **One connection per process.** `DesktopBackend` instances are created per
-//! session, but the portal grant and EIS socket are a single resource, so the
-//! connection lives in a process-wide `OnceLock` and every backend shares it.
-//! It is established lazily — the first input call — so sessions that only
-//! take screenshots never touch the portal.
-//!
-//! **Coordinates.** Screenshot space → display pixels (`Capture::map_to_display`)
-//! → logical pixels. KWin reports the pointer region in logical pixels with a
-//! physical `scale` (1.25 here: a 2560×1440 screen is a 2048×1152 region), and
-//! `motion_absolute` takes logical pixels. Dividing by `scale` is the whole
-//! mapping; passing physical pixels straight through is what put clicks off
-//! target under `xdotool`.
-//!
-//! **Keyboard.** EI keys are evdev keycodes (physical positions), not
-//! characters. Only US-layout ASCII is mapped here; other text is refused with
-//! a message rather than typed wrong.
-
+//! Wayland uses a portal-backed libei session. Regions are in logical pixels.
+//! When the layout or authorization changes, negotiate a fresh session.
+//! Non-ASCII insertion uses the verified accessible field, never the clipboard.
+use crate::regions::{target, Region};
+use ashpd::desktop::{remote_desktop::RemoteDesktop, Session};
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -59,9 +38,8 @@ struct Connection {
     pointer: Emitter,
     /// Keyboard device, when the compositor grants one.
     keyboard: Option<Emitter>,
-    /// Logical size of the pointer region, and its physical `scale`.
-    region_logical: [f32; 2],
-    scale: f32,
+    regions: Vec<Region>,
+    live: AtomicBool,
     /// One frame at a time: `start_emulating` … `stop_emulating` must not
     /// interleave between concurrent tool calls.
     gate: std::sync::Mutex<u32>,
@@ -78,30 +56,33 @@ struct Emitter {
     serial: u32,
 }
 
-/// Process-wide connection. `Err` is cached too, so a refused grant is reported
-/// on every call instead of re-prompting the portal each time.
-static CONNECTION: OnceLock<std::result::Result<Arc<Connection>, String>> = OnceLock::new();
-
-/// The EIS connection for this process, establishing it on first use.
+// Serialize permission requests. Debounce refusal without permanently caching it.
+static CONNECTION: tokio::sync::Mutex<Option<Arc<Connection>>> =
+    tokio::sync::Mutex::const_new(None);
+static RETRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 async fn connection() -> Result<Arc<Connection>> {
-    if let Some(c) = CONNECTION.get() {
-        return c.clone().map_err(|e| anyhow!(e));
+    let mut slot = CONNECTION.lock().await;
+    if let Some(conn) = slot.as_ref().filter(|c| c.live.load(Ordering::Acquire)) {
+        return Ok(conn.clone());
     }
-    let made = tokio::time::timeout(SETUP_TIMEOUT, establish())
+    anyhow::ensure!(
+        RETRY
+            .lock()
+            .unwrap()
+            .is_none_or(|t| std::time::Instant::now() >= t),
+        "portal input unavailable; wait before requesting permission again"
+    );
+    let result = tokio::time::timeout(SETUP_TIMEOUT, establish())
         .await
-        .map_err(|_| anyhow!("timed out waiting for the desktop portal to grant input"))
+        .map_err(|_| anyhow!("desktop portal request timed out"))
         .and_then(|r| r);
-    let stored = made.map_err(|e| format!("{e:#}"));
-    // Two tasks racing here both establish; the first to store wins and the
-    // other's socket is dropped. Acceptable: this is a once-per-process cost.
-    let _ = CONNECTION.set(stored);
-    CONNECTION
-        .get()
-        .expect("just set")
-        .clone()
-        .map_err(|e| anyhow!(e))
+    if let Ok(c) = &result {
+        *slot = Some(c.clone());
+    } else {
+        *RETRY.lock().unwrap() = Some(std::time::Instant::now() + Duration::from_secs(10));
+    }
+    result
 }
-
 /// Portal handshake → EIS socket → libei handshake → pointer and keyboard.
 ///
 /// The libei event stream is `!Send` (reis keeps `Box<dyn FnOnce>` callbacks
@@ -134,28 +115,35 @@ async fn establish() -> Result<Arc<Connection>> {
 
 /// Everything that touches the `!Send` event stream. Returns owned, `Send`
 /// protocol objects.
-async fn negotiate(done: tokio::sync::oneshot::Sender<Result<Arc<Connection>>>) {
-    match negotiate_inner().await {
-        Ok((conn, mut events)) => {
-            let _ = done.send(Ok(conn));
-            // Drain the stream on this thread for the life of the process. The
-            // compositor sends pings and frame acks; reis answers them while we
-            // read. Left unread, the socket backs up and input stalls.
-            while let Some(event) = events.next().await {
-                if event.is_err() {
-                    break;
+async fn negotiate(mut done: tokio::sync::oneshot::Sender<Result<Arc<Connection>>>) {
+    let result = tokio::select! {_=done.closed()=>return,result=negotiate_inner()=>result,};
+    match result {
+        Ok((conn, mut events, session)) => {
+            if done.send(Ok(conn.clone())).is_ok() {
+                while let Some(Ok(event)) = events.next().await {
+                    if matches!(
+                        event,
+                        EiEvent::DeviceRemoved(_)
+                            | EiEvent::DevicePaused(_)
+                            | EiEvent::DeviceAdded(_)
+                    ) {
+                        break;
+                    }
                 }
+                conn.live.store(false, Ordering::Release);
             }
+            let _ = session.close().await;
         }
-        Err(e) => {
-            let _ = done.send(Err(e));
+        Err(err) => {
+            let _ = done.send(Err(err));
         }
     }
 }
-
-/// The negotiation proper. Returns the `Send` connection plus the live event
-/// stream, which must stay on the thread that created it.
-async fn negotiate_inner() -> Result<(Arc<Connection>, reis::tokio::EiConvertEventStream)> {
+async fn negotiate_inner() -> Result<(
+    Arc<Connection>,
+    reis::tokio::EiConvertEventStream,
+    Session<RemoteDesktop>,
+)> {
     use ashpd::desktop::remote_desktop::{
         ConnectToEISOptions, DeviceType, RemoteDesktop, SelectDevicesOptions,
     };
@@ -186,11 +174,6 @@ async fn negotiate_inner() -> Result<(Arc<Connection>, reis::tokio::EiConvertEve
         .await
         .context("open the input socket")?;
 
-    // The grant lasts as long as the portal session. Park both for the life of
-    // the process so dropping them never revokes input mid-run.
-    std::mem::forget(session);
-    std::mem::forget(rd);
-
     let context = ei::Context::new(UnixStream::from(fd)).context("wrap the input socket")?;
     let (_connection, mut events) = context
         .handshake_tokio("agent", ei::handshake::ContextType::Sender)
@@ -200,7 +183,7 @@ async fn negotiate_inner() -> Result<(Arc<Connection>, reis::tokio::EiConvertEve
     // Pointer and keyboard are announced as separate devices. A device is only
     // usable once the compositor has resumed it (`DeviceResumed`), which also
     // carries the serial every emulation request needs.
-    let mut pointer: Option<(reis::event::Device, [f32; 2], f32)> = None;
+    let mut pointer: Option<reis::event::Device> = None;
     let mut keyboard_dev: Option<reis::event::Device> = None;
     let mut pointer_resumed: Option<u32> = None;
     let mut keyboard_resumed: Option<u32> = None;
@@ -222,22 +205,22 @@ async fn negotiate_inner() -> Result<(Arc<Connection>, reis::tokio::EiConvertEve
                 // announces button/scroll-only devices with none. Absolute
                 // pointer + a region is the one we aim with.
                 let d = &evt.device;
-                if pointer.is_none() && d.interface::<ei::PointerAbsolute>().is_some() {
-                    if let Some(r) = d.regions().first() {
-                        pointer = Some((
-                            d.clone(),
-                            [r.width as f32, r.height as f32],
-                            r.scale.max(0.01),
-                        ));
-                    }
-                } else if keyboard_dev.is_none() && d.interface::<ei::Keyboard>().is_some() {
+                if d.interface::<ei::PointerAbsolute>().is_some() && !d.regions().is_empty() {
+                    anyhow::ensure!(
+                        pointer.is_none(),
+                        "multiple input devices; monitor mapping ambiguous"
+                    );
+                    pointer = Some(d.clone());
+                }
+                if keyboard_dev.is_none() && d.interface::<ei::Keyboard>().is_some() {
                     keyboard_dev = Some(d.clone());
                 }
             }
             EiEvent::DeviceResumed(evt) => {
-                if pointer.as_ref().is_some_and(|(d, _, _)| d == &evt.device) {
+                if pointer.as_ref() == Some(&evt.device) {
                     pointer_resumed = Some(evt.serial);
-                } else if keyboard_dev.as_ref().is_some_and(|d| d == &evt.device) {
+                }
+                if keyboard_dev.as_ref() == Some(&evt.device) {
                     keyboard_resumed = Some(evt.serial);
                 }
             }
@@ -251,9 +234,20 @@ async fn negotiate_inner() -> Result<(Arc<Connection>, reis::tokio::EiConvertEve
         }
     }
 
-    let (pdev, region_logical, scale) = pointer
-        .ok_or_else(|| anyhow!("the compositor granted input but exposed no pointer region"))?;
-    let pointer = Emitter::from_device(&pdev, pointer_resumed.unwrap_or(0));
+    let pdev = pointer.ok_or_else(|| anyhow!("no input region"))?;
+    let regions = pdev
+        .regions()
+        .iter()
+        .map(|r| Region {
+            origin: [r.x, r.y],
+            size: [r.width, r.height],
+            scale: r.scale,
+        })
+        .collect();
+    let pointer = Emitter::from_device(
+        &pdev,
+        pointer_resumed.ok_or_else(|| anyhow!("pointer inactive"))?,
+    );
     let keyboard = keyboard_dev.map(|d| Emitter::from_device(&d, keyboard_resumed.unwrap_or(0)));
 
     Ok((
@@ -261,11 +255,12 @@ async fn negotiate_inner() -> Result<(Arc<Connection>, reis::tokio::EiConvertEve
             context,
             pointer,
             keyboard,
-            region_logical,
-            scale,
+            regions,
+            live: AtomicBool::new(true),
             gate: std::sync::Mutex::new(0),
         }),
         events,
+        session,
     ))
 }
 
@@ -282,28 +277,6 @@ impl Emitter {
             serial,
         }
     }
-}
-
-/// The pointer's logical-pixel target for a screenshot-space coordinate.
-///
-/// `display` is the physical capture size (what `Capture` maps into); dividing
-/// the physical position by the region's `scale` lands it in logical pixels,
-/// which is what `motion_absolute` takes.
-pub fn logical_target(
-    cap: Option<Capture>,
-    at: [i32; 2],
-    region: [f32; 2],
-    scale: f32,
-) -> [f32; 2] {
-    let phys = match cap {
-        Some(c) => c.map_to_display(at),
-        None => at,
-    };
-    let logical = [phys[0] as f32 / scale, phys[1] as f32 / scale];
-    [
-        logical[0].clamp(0.0, (region[0] - 1.0).max(0.0)),
-        logical[1].clamp(0.0, (region[1] - 1.0).max(0.0)),
-    ]
 }
 
 /// evdev code for a mouse button.
@@ -334,6 +307,7 @@ where
     F: FnOnce(&Emitter),
 {
     // No suspension inside a frame. Drop guards can send key-up synchronously.
+    anyhow::ensure!(conn.live.load(Ordering::Acquire), "portal disconnected");
     let mut seq = conn.gate.lock().unwrap_or_else(|e| e.into_inner());
     *seq = seq.wrapping_add(1);
     let sequence = *seq;
@@ -343,6 +317,7 @@ where
     dev.device.stop_emulating(dev.serial);
     conn.context
         .flush()
+        .inspect_err(|_| conn.live.store(false, Ordering::Release))
         .context("send input to the compositor")?;
     Ok(())
 }
@@ -360,31 +335,6 @@ fn now_micros() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn logical_target_divides_physical_by_scale() {
-        // 2560×1440 physical screen at scale 1.25 → 2048×1152 logical region.
-        let cap = Capture {
-            display: [2560, 1440],
-            image: [1429, 804],
-        };
-        // Image centre → physical centre (1280, 720) → logical (1024, 576).
-        let t = logical_target(Some(cap), [715, 402], [2048.0, 1152.0], 1.25);
-        assert!((t[0] - 1024.0).abs() < 1.5, "{t:?}");
-        assert!((t[1] - 576.0).abs() < 1.5, "{t:?}");
-    }
-
-    #[test]
-    fn logical_target_clamps_into_the_region() {
-        let t = logical_target(None, [99_999, -4], [2048.0, 1152.0], 1.25);
-        assert_eq!(t, [2047.0, 0.0]);
-    }
-
-    #[test]
-    fn unscaled_region_is_identity() {
-        let t = logical_target(None, [100, 200], [1920.0, 1080.0], 1.0);
-        assert_eq!(t, [100.0, 200.0]);
-    }
 
     #[test]
     fn buttons_use_evdev_codes() {
@@ -405,8 +355,8 @@ use std::path::Path;
 use crate::traits::{DesktopBackend, ScreenshotMeta};
 use crate::x11::{self, CaptureTool};
 
-/// Wayland desktop backend: screenshots through the same external tools as
-/// X11, input through the portal-granted libei connection.
+/// Wayland desktop capture uses the screenshot portal or KDE Spectacle.
+/// Pointer and keyboard events use the portal-granted libei connection.
 ///
 /// Holds its own capture scale (`last`) because input coordinates are mapped
 /// through the most recent screenshot, exactly as on X11.
@@ -416,8 +366,7 @@ pub struct LibeiBackend {
 }
 
 impl LibeiBackend {
-    /// Build the backend. The portal grant is NOT requested here — that waits
-    /// for the first input call, so a screenshot-only session never prompts.
+    /// Capture and input request their respective permissions lazily.
     pub fn new(capture_tool: CaptureTool) -> Self {
         Self {
             capture_tool,
@@ -425,40 +374,89 @@ impl LibeiBackend {
         }
     }
 
+    fn capture(&self) -> Result<Capture> {
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ok_or_else(|| anyhow!("take a desktop screenshot before using coordinates"))
+    }
+
     /// Screenshot-space point → logical pixels of the pointer region. Uses the
-    /// last capture's scale; with no capture yet, the point is taken as-is.
+    /// last capture's scale.
     async fn logical(&self, at: [i32; 2]) -> Result<(Arc<Connection>, [f32; 2])> {
         let conn = connection().await?;
-        let cap = *self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let t = logical_target(cap, at, conn.region_logical, conn.scale);
+        let cap = Some(self.capture()?);
+        let t = target(&conn.regions, cap, at)?.map(|v| v as f32);
         Ok((conn, t))
     }
 }
 
 #[async_trait::async_trait]
 impl DesktopBackend for LibeiBackend {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    async fn foreground_window(&self) -> Result<(u32, u64)> {
+        crate::ui::native::foreground_window().await
+    }
+
     fn id(&self) -> &'static str {
         "wayland"
     }
 
-    fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
-        let cap = (*self.last.lock().ok()?)?;
-        let normalized = cap.normalize(point)?;
-        // KWin may clamp a combined screenshot into a single pointer region.
-        // Reuse the prepared input mapping without opening a portal here.
-        let Some(Ok(conn)) = CONNECTION.get() else {
-            return Some(normalized);
-        };
-        let region = conn.region_logical;
-        let [x, y] = logical_target(Some(cap), point, region, conn.scale);
-        Some([
-            (x / region[0].max(1.0)) as f64,
-            (y / region[1].max(1.0)) as f64,
-        ])
+    fn validate_point(&self, point: [i32; 2]) -> Result<()> {
+        let cap = self.capture()?;
+        cap.validate(point)?;
+        if let Ok(cache) = CONNECTION.try_lock() {
+            if let Some(conn) = cache.as_ref() {
+                target(&conn.regions, Some(cap), point)?;
+            }
+        }
+        Ok(())
     }
 
+    async fn verify_focus_at(&self, window: (u32, u64), point: [i32; 2]) -> Result<()> {
+        let conn = connection().await?;
+        let point = target(&conn.regions, Some(self.capture()?), point)?;
+        crate::input::verify_focus_at(window, point).await
+    }
+
+    fn normalize(&self, point: [i32; 2]) -> Option<[f64; 2]> {
+        let cap = (*self.last.lock().ok()?)?;
+        // A layer surface only covers the origin monitor.
+        let cache = CONNECTION.try_lock().ok()?;
+        let conn = cache.as_ref()?;
+        if conn.regions.len() != 1 || conn.regions[0].origin != [0, 0] {
+            return None;
+        }
+        target(&conn.regions, Some(cap), point).ok()?;
+        cap.normalize(point)
+    }
     async fn screenshot(&self, dest: &Path) -> Result<ScreenshotMeta> {
-        x11::capture(self.capture_tool, &self.last, dest).await
+        if x11::on_path("spectacle")
+            && std::env::var("XDG_CURRENT_DESKTOP")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .contains("kde")
+        {
+            return x11::capture(self.capture_tool, &self.last, dest).await;
+        }
+        use ashpd::desktop::screenshot::Screenshot;
+        let reply = tokio::time::timeout(
+            SETUP_TIMEOUT,
+            Screenshot::request().interactive(false).send(),
+        )
+        .await??
+        .response()?;
+        let raw = url::Url::parse(reply.uri().as_str())?
+            .to_file_path()
+            .map_err(|_| anyhow!("expected local portal screenshot"))?;
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let dest = dest.to_owned();
+        // A portal may return a user-owned path. Do not remove the original.
+        let meta = tokio::task::spawn_blocking(move || x11::downscale_png(&raw, &dest)).await??;
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(meta.capture());
+        Ok(meta)
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
@@ -492,27 +490,29 @@ impl DesktopBackend for LibeiBackend {
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
-        let (conn, start) = self.logical(from).await?;
-        let (_, end) = self.logical(to).await?;
-        let device = conn
-            .pointer
-            .button
-            .as_ref()
-            .ok_or_else(|| anyhow!("pointer has no buttons"))?;
-        motion(&conn, start)?;
-        let release = crate::keys::Release::new(|| {
-            emit(&conn, &conn.pointer, |_| {
-                device.button(BTN_LEFT, ei::button::ButtonState::Released);
-            })
-        });
-        emit(&conn, &conn.pointer, |_| {
-            device.button(BTN_LEFT, ei::button::ButtonState::Press)
-        })?;
-        motion(&conn, end)?;
-        release.finish()
+        self.drag_with_duration(from, to, None).await
     }
-
+    async fn drag_with_duration(
+        &self,
+        from: [i32; 2],
+        to: [i32; 2],
+        duration: Option<u64>,
+    ) -> Result<()> {
+        let conn = connection().await?;
+        let cap = Some(self.capture()?);
+        let start = target(&conn.regions, cap, from)?;
+        let end = target(&conn.regions, cap, to)?;
+        crate::pointer::drag(conn, start, end, duration).await
+    }
     async fn type_text(&self, text: &str) -> Result<()> {
+        if !text.is_ascii() {
+            let text = text.to_owned();
+            let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
+            return tokio::task::spawn_blocking(move || {
+                crate::ui::native::insert_focused(&text, || lifetime.is_closed())
+            })
+            .await?;
+        }
         // Validate the entire string before sending its first character.
         let keys: Vec<_> = text
             .chars()
@@ -571,6 +571,65 @@ impl DesktopBackend for LibeiBackend {
     async fn prepare(&self) -> Result<()> {
         connection().await.map(|_| ())
     }
+}
+impl crate::pointer::Pointer for Arc<Connection> {
+    fn motion(&self, pos: [i32; 2]) -> Result<()> {
+        let p = target(&self.regions, None, pos)?;
+        motion(self, p.map(|v| v as f32))
+    }
+    fn button(&self, down: bool) -> Result<()> {
+        let button = self
+            .pointer
+            .button
+            .as_ref()
+            .ok_or_else(|| anyhow!("pointer has no buttons"))?;
+        emit(self, &self.pointer, |_| {
+            button.button(
+                BTN_LEFT,
+                if down {
+                    ei::button::ButtonState::Press
+                } else {
+                    ei::button::ButtonState::Released
+                },
+            )
+        })
+    }
+}
+pub(crate) fn application_pointer() -> Result<Box<dyn crate::pointer::Pointer>> {
+    Ok(Box::new(
+        tokio::runtime::Handle::current().block_on(connection())?,
+    ))
+}
+pub(crate) fn application_scroll(
+    at: [i32; 2],
+    dir: ScrollDir,
+    steps: i32,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let conn = tokio::runtime::Handle::current().block_on(connection())?;
+    let wheel = conn
+        .pointer
+        .scroll
+        .as_ref()
+        .ok_or_else(|| anyhow!("pointer has no scroll interface"))?;
+    let point = target(&conn.regions, None, at)?;
+    // The permission dialog may have changed the foreground window.
+    check()?;
+    motion(&conn, point.map(|v| v as f32))?;
+    let (dx, dy) = scroll_delta(dir, steps.clamp(1, 500));
+    emit(&conn, &conn.pointer, |_| wheel.scroll_discrete(dx, dy))
+}
+
+pub(crate) fn application_key(combo: &str, check: impl FnOnce() -> Result<()>) -> Result<()> {
+    let parts: Vec<_> = combo
+        .split('+')
+        .map(|k| key_name_code(k.trim()).ok_or_else(|| anyhow!("unknown key {k:?}")))
+        .collect::<Result<_>>()?;
+    tokio::runtime::Handle::current().block_on(async {
+        let conn = connection().await?;
+        check()?;
+        chord(&conn, &parts, None).await
+    })
 }
 
 fn motion(conn: &Connection, point: [f32; 2]) -> Result<()> {
