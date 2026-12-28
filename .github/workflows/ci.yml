@@ -30,6 +30,31 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap socat
+      - name: Verify unprivileged Bubblewrap namespaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() {
+            /usr/bin/bwrap --unshare-all --ro-bind /usr /usr --symlink usr/lib /lib \
+              --symlink usr/lib64 /lib64 --proc /proc --dev /dev --chdir / /usr/bin/true
+          }
+          if ! probe; then
+            # Ubuntu 24.04 may require an explicit userns grant. Keep the
+            # system-wide restriction and grant only the packaged executable.
+            [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) == 1 ]]
+            if [[ -f /etc/apparmor.d/bwrap ]]; then
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            else
+              sudo apparmor_parser -a <<'PROFILE'
+          abi <abi/4.0>,
+          include <tunables/global>
+          profile ci-bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            fi
+            probe
+          fi
       - name: Test workspace with a delegated cgroup
         if: matrix.runner == 'ubuntu-24.04'
         run: .github/scripts/with-test-cgroup.sh nice -n 10 cargo test --locked --workspace

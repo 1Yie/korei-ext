@@ -25,8 +25,12 @@ async fn reaches_host_loopback(cfg: &SandboxConfig) -> bool {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let cmd = format!("curl -sS -m 3 http://127.0.0.1:{port}/ >/dev/null 2>&1; true");
-    LinuxBwrap.run_command(&cmd, &[], cfg).await.unwrap();
+    let cmd = format!("curl -sS -m 3 http://127.0.0.1:{port}/ >/dev/null ; case $? in 0|7|28) exit 0;; *) exit 1;; esac");
+    let output = LinuxBwrap.run_command(&cmd, &[], cfg).await.unwrap();
+    assert!(
+        !output.is_timeout && output.status == 0,
+        "loopback probe failed: {output:?}"
+    );
     // A completed handshake waits in the backlog even if never accept()ed.
     listener.accept().is_ok()
 }
