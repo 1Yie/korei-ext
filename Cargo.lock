@@ -67,7 +67,7 @@ dependencies = [
 [[package]]
 name = "agent-llm-core"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei.git?rev=beb64f70307689b322cc698730b924896ad03b27#beb64f70307689b322cc698730b924896ad03b27"
+source = "git+https://github.com/1Yie/korei.git?rev=5431ef485f43ac26502354c5d1d465095ad22b3e#5431ef485f43ac26502354c5d1d465095ad22b3e"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -144,7 +144,7 @@ dependencies = [
 [[package]]
 name = "agent-tool"
 version = "0.1.0"
-source = "git+https://github.com/1Yie/korei.git?rev=beb64f70307689b322cc698730b924896ad03b27#beb64f70307689b322cc698730b924896ad03b27"
+source = "git+https://github.com/1Yie/korei.git?rev=5431ef485f43ac26502354c5d1d465095ad22b3e#5431ef485f43ac26502354c5d1d465095ad22b3e"
 dependencies = [
  "agent-llm-core",
  "futures",
