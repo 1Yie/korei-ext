@@ -53,6 +53,44 @@ fn target(apps: &[AppInfo], name: &str) -> Result<u32> {
         .ok_or_else(|| anyhow::anyhow!("no process ID available for {name}"))
 }
 
+/// Window reads need the exact running owner, not the installed application
+/// catalogue or a synchronous AXFocusedApplication query. Keep the same
+/// localized name and duplicate checks as the input backend. WindowServer
+/// independently verifies the selected window and PID before delivery.
+#[cfg(target_os = "macos")]
+fn observation_owner(name: &str) -> Result<(u32, bool)> {
+    use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+    let running = NSWorkspace::sharedWorkspace().runningApplications();
+    let mut matches = running.iter().filter(|app| {
+        app.activationPolicy() == NSApplicationActivationPolicy::Regular
+            && !app.isTerminated()
+            && app
+                .localizedName()
+                .map(|n| n.to_string())
+                .or_else(|| {
+                    let path = app.bundleURL()?.path()?.to_string();
+                    Some(
+                        std::path::Path::new(&path)
+                            .file_stem()?
+                            .to_str()?
+                            .to_owned(),
+                    )
+                })
+                .as_deref()
+                == Some(name)
+    });
+    let owner = matches
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("{name} is not running"))?;
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "multiple running applications named {name}"
+    );
+    let pid = u32::try_from(owner.processIdentifier())?;
+    anyhow::ensure!(pid > 0, "no process ID available for {name}");
+    Ok((pid, owner.isActive()))
+}
+
 pub(crate) async fn foreground_window() -> Result<(u32, u64)> {
     tokio::task::spawn_blocking(|| {
         let mut c = computer()?;
@@ -890,8 +928,7 @@ impl UiBackend for Native {
         let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
         let grant = feedback.clone();
         let (binding, image, watch) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let apps = computer()?.list_apps()?;
-            let pid = target(&apps, &name)?;
+            let (pid, active) = observation_owner(&name)?;
             let surface = crate::appkit::sheet::stack(pid)
                 .into_iter()
                 .find(|w| window.is_none() || w.id == window);
@@ -919,7 +956,7 @@ impl UiBackend for Native {
                         window: surface,
                         image: Some(size),
                         dynamic,
-                        active: apps.iter().any(|a| a.pid == Some(pid) && a.is_active),
+                        active,
                         focused: None,
                         elements: Vec::new(),
                         truncated: false,
@@ -960,8 +997,8 @@ impl UiBackend for Native {
                 return Ok(None);
             };
             let pid = watch.source_pid();
-            let apps = computer()?.list_apps()?;
-            anyhow::ensure!(target(&apps, &name)? == pid, "observation owner changed");
+            let (owner, active) = observation_owner(&name)?;
+            anyhow::ensure!(owner == pid, "observation owner changed");
             let Some((window, png, size, dynamic, info)) =
                 watch.late_view(repair, replace, || lifetime.is_closed())?
             else {
@@ -979,7 +1016,7 @@ impl UiBackend for Native {
             let binding = Binding {
                 id,
                 pid,
-                active: apps.iter().any(|a| a.pid == Some(pid) && a.is_active),
+                active,
                 browser_document: crate::appkit::hit::Focus::browser_document(
                     &name,
                     pid,

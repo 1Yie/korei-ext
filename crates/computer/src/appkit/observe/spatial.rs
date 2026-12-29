@@ -79,7 +79,13 @@ struct Diff {
     bounds: Rect,
     pixels: usize,
     score: f32,
+    idle_contrast: u32,
 }
+
+// Idle frames can differ by one level across a solid background and by
+// more along antialiased edges. Weight each pixel separately so a handful
+// of edge pixels cannot promote all the rounding noise in their tile.
+const IDLE_CONTRAST: u8 = 96;
 
 #[derive(Default)]
 struct Tile {
@@ -252,19 +258,20 @@ impl Matrix {
     /// Use net differences from the acknowledged mosaic, regardless of tile
     /// size. This filters idle refreshes only, never targeted input feedback.
     pub(super) fn significant_dirty(&self) -> bool {
-        let mut pixels = 0;
+        let mut contrast = 0;
         let mut bounds = Rect::default();
         for i in self.dirty.indices() {
             let diff = self.tiles[i].diff;
-            // Ignore compositor rounding across an otherwise static window.
-            if diff.score < 4.0 / 255.0 {
+            if diff.idle_contrast == 0 {
                 continue;
             }
-            pixels += diff.pixels;
+            contrast += diff.idle_contrast;
             bounds = bounds.union(diff.bounds);
-            // Count actual pixels, not a bounding box spanning distant specks.
-            // A vertical Retina caret can itself cross several tile borders.
-            if pixels >= 16 * 16 && (bounds.width > 4 || bounds.height > 96) {
+            // Equivalent to a 16x16 patch at full weight. A vertical
+            // Retina caret can itself cross several tile borders.
+            if contrast >= 16 * 16 * u32::from(IDLE_CONTRAST)
+                && (bounds.width > 4 || bounds.height > 96)
+            {
                 return true;
             }
         }
@@ -676,6 +683,7 @@ fn compare(area: Rect, source: &[u8], stride: usize, base: &[u8], pitch: usize) 
     let mut y1 = 0;
     let mut pixels = 0;
     let mut intensity = 0u64;
+    let mut idle_contrast = 0;
     for y in area.rows() {
         let now = area.line(source, stride, y);
         let old = area.line(base, pitch, y);
@@ -693,12 +701,13 @@ fn compare(area: Rect, source: &[u8], stride: usize, base: &[u8], pitch: usize) 
                 continue;
             }
             pixels += 1;
-            intensity += u64::from(
-                a[0].abs_diff(b[0])
-                    .max(a[1].abs_diff(b[1]))
-                    .max(a[2].abs_diff(b[2]))
-                    .max(a[3].abs_diff(b[3])),
-            );
+            let distance = a[0]
+                .abs_diff(b[0])
+                .max(a[1].abs_diff(b[1]))
+                .max(a[2].abs_diff(b[2]))
+                .max(a[3].abs_diff(b[3]));
+            intensity += u64::from(distance);
+            idle_contrast += u32::from(distance.saturating_sub(3).min(IDLE_CONTRAST));
             x0 = x0.min(area.x + x);
             x1 = x1.max(area.x + x + 1);
         }
@@ -716,6 +725,7 @@ fn compare(area: Rect, source: &[u8], stride: usize, base: &[u8], pitch: usize) 
             height: y1 - y0,
         },
         pixels,
+        idle_contrast,
         score: intensity as f32 / (pixels as f32 * 255.0),
     }
 }

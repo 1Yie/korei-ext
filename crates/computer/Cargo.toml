@@ -50,6 +50,7 @@ core-graphics = { version = "0.25", features = ["highsierra", "elcapitan"] }
 foreign-types = "0.5"
 libc.workspace = true
 core-foundation = "0.10"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "libc", "NSRunningApplication", "NSWorkspace"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"

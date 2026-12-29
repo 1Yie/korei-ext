@@ -154,6 +154,38 @@ fn idle_refresh_ignores_split_carets_specks_and_rounding() {
 }
 
 #[test]
+fn idle_compositor_edges_do_not_hide_a_late_document_change() {
+    for tile in [16, 64, 256] {
+        let mut s = Fixture::new(
+            512,
+            320,
+            Config {
+                tile,
+                ..Config::default()
+            },
+        );
+        let base = s.matrix.plan(s.at(1), true, None).unwrap();
+        assert!(s.matrix.commit(&base, s.at(2)));
+        // A covered macOS window may be recomposited after it settles.
+        // Preserve exact input evidence while suppressing a new preview.
+        s.paint(rect(0, 0, 512, 320), 1);
+        for x in [0, 504] {
+            for y in [0, 312] {
+                s.paint(rect(x, y, 8, 8), 48);
+            }
+        }
+        s.sample(10, None);
+        assert!(s.matrix.pending_at(rect(0, 0, 8, 8)));
+        assert!(!s.matrix.significant_dirty());
+        // The low-contrast background must not dilute a small real change
+        // in the very same tile.
+        s.paint(rect(44, 44, 16, 16), 120);
+        s.sample(20, None);
+        assert!(s.matrix.significant_dirty());
+    }
+}
+
+#[test]
 fn identical_horizontal_runs_extend_vertically_without_static_tiles() {
     let mut s = Fixture::new(
         576,
