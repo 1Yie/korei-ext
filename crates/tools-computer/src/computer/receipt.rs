@@ -43,6 +43,17 @@ pub(super) fn single(request: &str, evidence: ActionEvidence) -> String {
     )
 }
 
+/// Even a rejected first step consumes its input binding. A live watch
+/// may have supplied a replacement before the receipt was assembled.
+pub(super) fn rejected_recovery(snapshot_id: u64, has_observation: bool) -> String {
+    let next = if has_observation {
+        "Inspect the returned observation. Use its new snapshot_id if the target is clear. Recheck only missing evidence."
+    } else {
+        "If authorized to continue, obtain a fresh observation first."
+    };
+    format!("snapshot_id={snapshot_id} consumed. Do not reuse it. {next}")
+}
+
 /// An interrupted action can still have a usable observation. Status-only
 /// feedback may lack a new binding, so never infer one from a window ID.
 pub(super) fn app_recovery(failed_attempt: bool, has_observation: bool) -> String {

@@ -803,9 +803,9 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
     } else if application && failure.is_some() {
         // A native batch takes its single-use ID before live target checks.
         // Parameter errors return earlier, without consuming that ID.
-        parsed.snapshot_id.map(|id| format!(
-            "snapshot_id={id} consumed. Do not reuse it. If authorized to continue, obtain a fresh observation first."
-        ))
+        parsed
+            .snapshot_id
+            .map(|id| receipt::rejected_recovery(id, observation.is_some()))
     } else {
         None
     };
@@ -1141,9 +1141,12 @@ pub fn automatic_output(args: &Args) -> Option<AutoOutput> {
         let required = match action_of(step).as_str() {
             "scroll" => AutoOutput::Image,
             "wait" | "wait_for" => continue,
-            "type" | "set_value" | "select_text" => AutoOutput::Status,
-            "left_click" | "right_click" | "middle_click" | "double_click" | "hover"
-            | "left_click_drag" | "invoke" | "key" => AutoOutput::Changes,
+            // A changed editor invalidates its old pixel binding. Let the
+            // same authorized watch supply the delta and the next token.
+            "type" | "set_value" | "select_text" | "left_click" | "right_click"
+            | "middle_click" | "double_click" | "hover" | "left_click_drag" | "invoke" | "key" => {
+                AutoOutput::Changes
+            }
             _ => return None,
         };
         output = output.max(Some(required));
@@ -2544,6 +2547,9 @@ mod tests {
             "left_click_drag",
             "invoke",
             "key",
+            "type",
+            "set_value",
+            "select_text",
         ] {
             for observe in [Value::Null, json!(" Auto ")] {
                 let args = json!({"app":"Reader","action":action,"observe":observe});
@@ -2551,12 +2557,10 @@ mod tests {
                 assert_eq!(observe_of(&args), None);
             }
         }
-        for action in ["type", "set_value", "select_text"] {
-            let args = json!({"app":"Reader","action":action});
-            assert_eq!(automatic_output(&args), Some(AutoOutput::Status));
-        }
         for args in [
             json!({"action":"scroll","observe":"auto"}),
+            json!({"action":"type","text":"abc"}),
+            json!({"app":"Reader","action":"type","text":"abc","observe":"none"}),
             json!({"action":"launch","app":"Reader"}),
             json!({"app":"Reader","actions":[{"action":"wait"},{"action":"wait_for"}]}),
             json!({"app":"Reader","action":"scroll","observe":"none"}),
@@ -2589,6 +2593,18 @@ mod tests {
         assert!(
             validate_common(&json!({"action":"wait","duration_ms":1,"observe":"invalid"})).is_err()
         );
+    }
+
+    #[test]
+    fn session_93_first_rejection_reuses_the_returned_observation() {
+        let next = receipt::rejected_recovery(13, true);
+        assert!(next.contains("snapshot_id=13 consumed"));
+        assert!(next.contains("returned observation"));
+        assert!(next.contains("new snapshot_id"));
+        assert!(!next.contains("obtain a fresh observation first"));
+        let missing = receipt::rejected_recovery(13, false);
+        assert!(missing.contains("obtain a fresh observation first"));
+        assert!(!missing.contains("returned observation"));
     }
 
     #[test]
@@ -2674,7 +2690,7 @@ mod tests {
                 _: u64,
                 _: Option<WindowBaseline>,
             ) -> anyhow::Result<u64> {
-                if self.case == "static" {
+                if matches!(self.case, "static" | "typing") {
                     return Ok(77);
                 }
                 panic!("a separate resolution would consume the watch")
@@ -2785,12 +2801,7 @@ mod tests {
             }
             let result = execute(args, ctx, Some(watch.clone())).await.unwrap();
             if matches!(case, "typing" | "static") {
-                let expected = if case == "static" {
-                    &["input", "preview"][..]
-                } else {
-                    &["input"][..]
-                };
-                assert_eq!(*watch.calls.lock().unwrap(), expected);
+                assert_eq!(*watch.calls.lock().unwrap(), ["input", "preview"]);
                 assert!(result.images.is_empty() && !path.exists());
                 assert!(!result.content.contains("Observation failed"));
                 continue;
