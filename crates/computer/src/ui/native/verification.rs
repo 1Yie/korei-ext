@@ -141,6 +141,8 @@ pub(super) struct BatchGuard {
     clicked: Option<Location>,
     #[cfg(target_os = "macos")]
     visual_focus: Option<crate::appkit::hit::Focus>,
+    #[cfg(target_os = "macos")]
+    batch_press: bool,
 }
 
 impl BatchGuard {
@@ -151,6 +153,8 @@ impl BatchGuard {
             clicked: None,
             #[cfg(target_os = "macos")]
             visual_focus: b.visual_focus,
+            #[cfg(target_os = "macos")]
+            batch_press: false,
         }
     }
 
@@ -248,6 +252,21 @@ impl BatchGuard {
     }
 
     #[cfg(target_os = "macos")]
+    fn click_check(&self, b: &Binding, action: &Action) -> crate::appkit::ClickCheck {
+        use crate::appkit::ClickCheck;
+        match (self.mutated, b.dynamic, action) {
+            (false, false, _) => ClickCheck::Direct,
+            (false, true, Action::Click(_, crate::MouseButton::Left, 1)) => ClickCheck::Dynamic,
+            (true, _, Action::Click(Location::Pixel(_), crate::MouseButton::Left, 1))
+                if self.batch_press =>
+            {
+                ClickCheck::Batch
+            }
+            _ => ClickCheck::Detailed,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     pub(super) fn check_visual(
         &self,
         backend: &crate::appkit::GuiBackend,
@@ -255,7 +274,7 @@ impl BatchGuard {
         action: &Action,
         watch: Option<&crate::appkit::observe::Watch>,
     ) -> Result<()> {
-        use crate::appkit::{hit, ClickCheck};
+        use crate::appkit::hit;
         let visual = b.image.is_some() && b.elements.is_empty();
         *backend.expected_focus.lock().unwrap() =
             if visual && matches!(action, Action::Type(_) | Action::Key(_)) {
@@ -290,13 +309,7 @@ impl BatchGuard {
                 &b.window,
                 &points,
                 watch,
-                match (self.mutated, b.dynamic, action) {
-                    (false, true, Action::Click(_, crate::MouseButton::Left, 1)) => {
-                        ClickCheck::Dynamic
-                    }
-                    (false, false, _) => ClickCheck::Direct,
-                    _ => ClickCheck::Detailed,
-                },
+                self.click_check(b, action),
             )?;
         }
         Ok(())
@@ -319,6 +332,38 @@ impl BatchGuard {
     }
 
     #[cfg(target_os = "macos")]
+    fn window_shortcut(
+        &mut self,
+        b: &Binding,
+        live: &AppState,
+        action: &Action,
+        key_window: Option<u64>,
+    ) -> Result<bool> {
+        use crate::appkit::{browser_window_command, is_chromium_browser};
+        let Action::Key(key) = action else {
+            return Ok(false);
+        };
+        if !is_chromium_browser(&b.name)
+            || b.window != live.window
+            || !browser_window_command(&key.parse()?)
+        {
+            return Ok(false);
+        }
+        // Both tree and visual bindings refer to the browser's own key
+        // window. A window command never authorizes a new text destination.
+        b.check_window(live, false)?;
+        anyhow::ensure!(
+            b.window.id.is_some() && key_window == b.window.id,
+            "The target window no longer owns keyboard focus."
+        );
+        if self.clicked.take().is_some() {
+            self.visual_focus = None;
+            self.expected_focus = None;
+        }
+        Ok(true)
+    }
+
+    #[cfg(target_os = "macos")]
     fn check_visual_keyboard(
         &mut self,
         b: &Binding,
@@ -327,33 +372,26 @@ impl BatchGuard {
         key_window: Option<u64>,
         read_focus: impl FnOnce() -> Option<crate::appkit::hit::Focus>,
     ) -> Result<()> {
-        use crate::appkit::{browser_window_command, is_chromium_browser};
+        if self.window_shortcut(b, live, action, key_window)? {
+            return Ok(());
+        }
         anyhow::ensure!(
             b.window.id.is_some() && key_window == b.window.id,
             "The target window no longer owns keyboard focus."
         );
-        // The app-local key window is established by chromium::prepare.
-        // A window command can never authorize a different text destination.
-        if let Action::Key(key) = action {
-            if is_chromium_browser(&b.name)
-                && b.window == live.window
-                && browser_window_command(&key.parse()?)
-            {
-                if self.clicked.take().is_some() {
-                    self.visual_focus = None;
-                }
-                return Ok(());
-            }
-        }
         let clicked = self.clicked.and_then(|at| b.point(at));
-        let focus = read_focus().ok_or_else(stale)?;
+        let focus = read_focus().ok_or_else(|| {
+            anyhow::anyhow!(
+                "The bound window exposes no keyboard destination. No input sent for this step. Inspect the intended control inside the app."
+            )
+        })?;
         anyhow::ensure!(
             focus.accepts(
                 self.visual_focus,
                 clicked,
                 matches!(action, Action::Type(_))
             ),
-            "Cannot verify the intended keyboard target. Inspect the focused control."
+            "The app's keyboard destination does not match the bound control. No input sent for this step. Recheck the intended control without bringing the app forward."
         );
         self.visual_focus = Some(focus);
         self.clicked = None;
@@ -364,6 +402,24 @@ impl BatchGuard {
         #[cfg(target_os = "macos")]
         if b.image.is_some() && b.elements.is_empty() {
             b.preflight(action)?;
+            self.batch_press = self.mutated
+                && b.window == live.window
+                && matches!(
+                    action,
+                    Action::Click(Location::Pixel(_), crate::MouseButton::Left, 1)
+                );
+            if self.batch_press {
+                if let Some(document) = b.browser_document {
+                    let current = crate::appkit::hit::Focus::browser_document(
+                        &b.name, b.pid, &b.window, None,
+                    );
+                    anyhow::ensure!(
+                        current.is_none_or(|now| now == document),
+                        "stale_target: the bound browser document changed. No press sent."
+                    );
+                    self.batch_press = current.is_some();
+                }
+            }
             anyhow::ensure!(
                 !b.dynamic
                     || b.click_evidence.is_some()
@@ -401,10 +457,16 @@ impl BatchGuard {
             }
         }
         if matches!(action, Action::Type(_) | Action::Key(_)) {
+            #[cfg(target_os = "macos")]
+            let key_window = crate::appkit::focused_window_id(b.pid);
+            #[cfg(target_os = "macos")]
+            if self.window_shortcut(b, live, action, key_window)? {
+                return Ok(());
+            }
             self.check_focus(b, live)?;
             #[cfg(target_os = "macos")]
             anyhow::ensure!(
-                b.window.id.is_some() && crate::appkit::focused_window_id(b.pid) == b.window.id,
+                b.window.id.is_some() && key_window == b.window.id,
                 "target window does not own keyboard focus; take a fresh ui_snapshot"
             );
             // Pin subsequent type/key requests to this particular editor.
@@ -634,6 +696,64 @@ mod tests {
     }
 
     #[test]
+    fn session_93_tree_shortcuts_use_the_same_window_proof_as_pixels() {
+        let (mut live, mut b) = background_tab();
+        b.image = None;
+        b.focused = None;
+        live.focused = None;
+        let mut guard = BatchGuard::new(&b);
+        for chord in ["cmd+-", "cmd+-", "cmd+f"] {
+            let key = Action::Key(chord.into());
+            assert!(guard.window_shortcut(&b, &live, &key, b.window.id).unwrap());
+            guard.record(&b, &key);
+        }
+        for chord in ["cmd+a", "cmd+c", "Return", "Tab", "cmd+w"] {
+            let key = Action::Key(chord.into());
+            assert!(!guard.window_shortcut(&b, &live, &key, b.window.id).unwrap());
+        }
+        let zoom = Action::Key("cmd+-".into());
+        assert!(guard.window_shortcut(&b, &live, &zoom, None).is_err());
+        assert!(guard.window_shortcut(&b, &live, &zoom, Some(99)).is_err());
+        live.window.title = Some("A different tab".into());
+        assert!(!guard
+            .window_shortcut(&b, &live, &zoom, b.window.id)
+            .unwrap());
+        live.window = b.window.clone();
+        live.app.pid = Some(99);
+        assert!(guard
+            .window_shortcut(&b, &live, &zoom, b.window.id)
+            .is_err());
+    }
+
+    #[test]
+    fn batch_click_uses_local_evidence_only_on_the_same_window() {
+        use crate::appkit::ClickCheck;
+        let (mut live, mut b) = background_tab();
+        b.browser_document = None;
+        let mut guard = BatchGuard::new(&b);
+        let at = Location::Pixel([100, 150]);
+        let click = Action::Click(at, crate::MouseButton::Left, 1);
+        guard.check(&b, &live, &click).unwrap();
+        assert!(guard.click_check(&b, &click) == ClickCheck::Direct);
+        guard.record(&b, &click);
+        let end = Location::Pixel([600, 200]);
+        let second = Action::Click(end, crate::MouseButton::Left, 1);
+        guard.check(&b, &live, &second).unwrap();
+        assert!(guard.click_check(&b, &second) == ClickCheck::Batch);
+        for action in [
+            Action::Click(end, crate::MouseButton::Left, 2),
+            Action::Click(end, crate::MouseButton::Right, 1),
+            Action::Drag(at, end, None),
+        ] {
+            guard.check(&b, &live, &action).unwrap();
+            assert!(guard.click_check(&b, &action) == ClickCheck::Detailed);
+        }
+        live.window.title = Some("Changed document".into());
+        guard.check(&b, &live, &second).unwrap();
+        assert!(guard.click_check(&b, &second) == ClickCheck::Detailed);
+    }
+
+    #[test]
     fn session_93_background_zoom_and_find_do_not_need_an_ax_leaf() {
         let (mut live, b) = background_tab();
         let mut guard = BatchGuard::new(&b);
@@ -709,9 +829,10 @@ mod tests {
             guard.record(&b, &action);
         }
         let send = Action::Key("Return".into());
-        assert!(guard
+        let absent = guard
             .check_visual_keyboard(&b, &live, &send, b.window.id, || None)
-            .is_err());
+            .unwrap_err();
+        assert!(absent.to_string().contains("no keyboard destination"));
         assert!(guard
             .check_visual_keyboard(&b, &live, &send, Some(99), || Some(Focus::editor_fixture(
                 frame

@@ -3,6 +3,8 @@
 use super::*;
 use std::sync::Weak;
 
+type LateView = (WindowInfo, Vec<u8>, [u32; 2], bool, String);
+
 const CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
@@ -20,6 +22,7 @@ struct Idle {
     grant: Arc<Grant>,
     source: Source,
     pending: Option<(u64, Plan)>,
+    content_pending: bool,
 }
 
 impl Idle {
@@ -152,7 +155,21 @@ impl Session {
         let resumed = source.is_some();
         grant.check()?;
         let source = source.or_else(|| Source::new(pid, window, &grant));
-        Ok(Watch {
+        Ok(self.watch(pid, window, grant, source, continuous, resumed, restore))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn watch(
+        self: &Arc<Self>,
+        pid: u32,
+        window: &WindowInfo,
+        grant: Arc<Grant>,
+        source: Option<Source>,
+        continuous: bool,
+        resumed: bool,
+        restore: Option<Box<dyn Send>>,
+    ) -> Watch {
+        Watch {
             grant,
             source,
             transition: sheet::Transition::new(window.frame),
@@ -165,13 +182,72 @@ impl Session {
             resumed,
             idle_change: false,
             batch_change: false,
+            content_pending: false,
             selected: None,
             _restore: restore,
             feedback: Default::default(),
             pending: None,
             incremental: false,
             refreshed_layout: false,
-        })
+        }
+    }
+
+    /// Borrow only the already authorized source. Never acquire a new
+    /// stream, switch surfaces or revive a revoked grant during projection.
+    pub(crate) fn update(self: &Arc<Self>, repair: bool) -> Result<Option<Watch>> {
+        let old = {
+            let slot = self.0.lock().unwrap();
+            let Some(idle) = &slot.idle else {
+                return Ok(None);
+            };
+            if idle.pending.is_some() || !idle.usable() {
+                return Ok(None);
+            }
+            if !repair && !idle.content_pending {
+                let Some(mut state) = idle.source.ready_samples() else {
+                    return Ok(None);
+                };
+                if idle.source.worker.current(&state)
+                    && state.delivered
+                    && state.matrix.deadline().is_none()
+                    && !state.matrix.ready(Instant::now())
+                {
+                    return Ok(None);
+                }
+            }
+            idle.grant.clone()
+        };
+        old.check()?;
+        crate::macos::screen_capture_access()?;
+        let grant = Arc::new(Grant {
+            feedback: old.feedback.clone(),
+            cancel: old.cancel.clone(),
+            revoked: AtomicBool::new(false),
+        });
+        let idle = {
+            let mut slot = self.0.lock().unwrap();
+            let Some(idle) = slot
+                .idle
+                .take_if(|i| Arc::ptr_eq(&i.grant, &old) && !old.revoked.load(Ordering::Acquire))
+            else {
+                return Ok(None);
+            };
+            slot.active = Arc::downgrade(&grant);
+            idle
+        };
+        *idle.source.grant.lock().unwrap() = Arc::downgrade(&grant);
+        grant.check()?;
+        let mut watch = self.watch(
+            idle.pid,
+            &idle.window,
+            grant,
+            Some(idle.source),
+            true,
+            true,
+            None,
+        );
+        watch.content_pending = idle.content_pending;
+        Ok(Some(watch))
     }
 
     // A static window may never deliver another frame. Monitor the actual
@@ -241,8 +317,10 @@ impl Watch {
             };
             // Start measuring the gap at the last *delivered* frame. A
             // queued frame from the end of this action must not be lost.
-            state.epoch = state.last.unwrap();
-            state.grid.reset();
+            if !self.content_pending {
+                state.epoch = state.last.unwrap();
+                state.grid.reset();
+            }
             state.armed = false;
             state.checked.clear();
             state.opening_panel = false;
@@ -258,8 +336,115 @@ impl Watch {
             grant: self.grant.clone(),
             source,
             pending: snapshot.zip(self.pending),
+            content_pending: self.content_pending,
         });
         drop(slot);
         session.monitor(&self.grant);
+    }
+}
+
+impl Watch {
+    pub(crate) fn source_pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Resolve a late response once, while the host is building the request.
+    /// Quiet windows take the fast path in Session::update without any PNG.
+    pub(crate) fn late_view(
+        &mut self,
+        repair: bool,
+        replace: bool,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<LateView>> {
+        let Some(id) = self.window.id else {
+            return Ok(None);
+        };
+        let Some(source) = &self.source else {
+            return Ok(None);
+        };
+        let until = self.started
+            + if self.content_pending {
+                Duration::from_millis(850)
+            } else {
+                Duration::from_millis(240)
+            };
+        let revision = loop {
+            self.grant.check()?;
+            ensure!(!stopped(), "observation cancelled");
+            if !source.stream.fresh() {
+                source.stream.probe(false);
+            }
+            let Some(mut state) = source.current_samples() else {
+                return Ok(None);
+            };
+            let now = Instant::now();
+            let elapsed = stream::elapsed_ms(state.epoch, stream::now());
+            let status = state.grid.status(elapsed);
+            let due = state.matrix.response_ready(now);
+            let settled = if self.content_pending {
+                status.response_ready(elapsed, false)
+            } else {
+                !status.placeholder()
+                    && (!status.presentation.content || status.response_ready(elapsed, false))
+            };
+            // An idle caret must not replace an otherwise usable picture.
+            let relevant = self.content_pending
+                || !state.delivered
+                || view_changed(status)
+                || state.matrix.significant_dirty();
+            if settled && (repair || (due && relevant)) && source.stream.fresh() {
+                break state.matrix.revision();
+            }
+            if now >= until
+                || (!self.content_pending
+                    && !repair
+                    && (!relevant || state.matrix.deadline().is_none()))
+            {
+                return Ok(None);
+            }
+            let delay = until.saturating_duration_since(now).min(POLL);
+            drop(source.samples.1.wait_timeout(state, delay).unwrap());
+        };
+        let Some(window) = sheet::stack(self.pid)
+            .into_iter()
+            .find(|w| w.id == Some(id) && w.frame == self.window.frame)
+        else {
+            return Ok(None);
+        };
+        if sheet::covering(self.pid, id).is_some() {
+            return Ok(None);
+        }
+        self.window = window.clone();
+        self.incremental = !(repair || replace || self.content_pending);
+        let mut selected = Candidate {
+            id,
+            window: window.clone(),
+            revision: Some(revision),
+            tiles: None,
+            dynamic: false,
+            recent_motion: false,
+            timed_out: false,
+            note: None,
+        };
+        let Some((png, size, info)) = self.encode(&selected)? else {
+            return Ok(None);
+        };
+        self.grant.check()?;
+        ensure!(!stopped(), "observation cancelled");
+        let windows = sheet::stack(self.pid);
+        let live = windows.iter().find(|w| w.id == Some(id));
+        let Some(state) = self.source.as_ref().and_then(Source::current_samples) else {
+            return Ok(None);
+        };
+        // A replacement during encoding must not become a new baseline.
+        if state.grid.layout_changed_during_capture()
+            || self.pending.as_ref().is_none_or(|p| p.revision != revision)
+        {
+            return Ok(None);
+        }
+        self.confirm_pixels(&mut selected, &window, live, Some(&state))?;
+        drop(state);
+        self.content_pending = false;
+        Ok(Some((window, png, size, selected.requires_detail(), info)))
     }
 }

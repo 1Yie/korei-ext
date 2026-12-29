@@ -617,11 +617,12 @@ fn capture(
         #[cfg(target_os = "macos")]
         visual_focus,
         #[cfg(target_os = "macos")]
-        browser_document: image
-            .then(|| {
-                crate::appkit::hit::Focus::browser_document(name, pid, &state.window, visual_focus)
-            })
-            .flatten(),
+        browser_document: crate::appkit::hit::Focus::browser_document(
+            name,
+            pid,
+            &state.window,
+            visual_focus,
+        ),
         elements: state.elements.iter().map(Identity::from).collect(),
         image: state.screenshot.as_ref().map(|s| [s.width(), s.height()]),
         dynamic: false,
@@ -942,6 +943,68 @@ impl UiBackend for Native {
         }
         self.bind(binding);
         Ok(image)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn refresh_window(
+        &self,
+        app: &str,
+        repair: bool,
+        replace: bool,
+    ) -> Result<Option<(WindowImage, String)>> {
+        let name = app.to_owned();
+        let session = self.1.clone();
+        let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
+        let update = tokio::task::spawn_blocking(move || -> Result<_> {
+            let Some(mut watch) = session.update(repair)? else {
+                return Ok(None);
+            };
+            let pid = watch.source_pid();
+            let apps = computer()?.list_apps()?;
+            anyhow::ensure!(target(&apps, &name)? == pid, "observation owner changed");
+            let Some((window, png, size, dynamic, info)) =
+                watch.late_view(repair, replace, || lifetime.is_closed())?
+            else {
+                watch.finish();
+                return Ok(None);
+            };
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let image = WindowImage {
+                window_id: window.id,
+                snapshot_id: id,
+                png,
+                size,
+            };
+            let visual_focus = watch.observed_focus();
+            let binding = Binding {
+                id,
+                pid,
+                active: apps.iter().any(|a| a.pid == Some(pid) && a.is_active),
+                browser_document: crate::appkit::hit::Focus::browser_document(
+                    &name,
+                    pid,
+                    &window,
+                    visual_focus,
+                ),
+                name,
+                window,
+                visual_focus,
+                dynamic,
+                click_evidence: watch.evidence().map(Arc::new),
+                image: Some(size),
+                focused: None,
+                elements: Vec::new(),
+                truncated: false,
+            };
+            Ok(Some((binding, image, info, watch)))
+        })
+        .await??;
+        let Some((binding, image, info, watch)) = update else {
+            return Ok(None);
+        };
+        watch.park(Some(binding.id));
+        self.bind(binding);
+        Ok(Some((image, info)))
     }
 
     #[cfg(target_os = "macos")]

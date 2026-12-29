@@ -590,6 +590,7 @@ impl KeyboardTarget<'_> {
         &self,
         expected: Option<super::hit::Focus>,
         document: Option<usize>,
+        visual: bool,
     ) -> Result<()> {
         let pid = target_pid(self.input.app)? as u32;
         let window = target_window(self.input)?;
@@ -609,7 +610,9 @@ impl KeyboardTarget<'_> {
             .ok_or_else(|| {
                 computer_use::Error::Platform("The bound browser window moved or closed.".into())
             })?;
-        if live.title == window.title {
+        if live.title == window.title
+            || (!visual && super::hit::Focus::same_browser_title(pid, window))
+        {
             return Ok(());
         }
         // A page can change its title while the same editor stays focused.

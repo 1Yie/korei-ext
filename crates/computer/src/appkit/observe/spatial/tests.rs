@@ -119,6 +119,41 @@ fn exact_caret_and_partial_edge_tile_use_physical_pixels() {
 }
 
 #[test]
+fn idle_refresh_ignores_split_carets_specks_and_rounding() {
+    for tile in [8, 64] {
+        let mut s = Fixture::new(
+            256,
+            160,
+            Config {
+                tile,
+                ..Config::default()
+            },
+        );
+        assert!(!s.matrix.significant_dirty());
+        let cursor = rect(62, 56, 4, 72);
+        s.paint(cursor, 255);
+        s.sample(1, None);
+        assert!(s.matrix.dirty.indices().count() >= 4);
+        assert!(!s.matrix.significant_dirty());
+        s.paint(cursor, 0);
+        s.paint(rect(0, 0, 3, 3), 255);
+        s.paint(rect(253, 157, 3, 3), 255);
+        s.sample(2, None);
+        assert!(!s.matrix.significant_dirty());
+        s.paint(rect(0, 0, 256, 160), 1);
+        s.sample(3, None);
+        assert!(!s.matrix.significant_dirty());
+        s.paint(rect(0, 0, 256, 160), 0);
+        s.paint(rect(56, 56, 16, 16), 100);
+        s.sample(4, None);
+        assert!(s.matrix.significant_dirty());
+        s.paint(rect(56, 56, 16, 16), 0);
+        s.sample(5, None);
+        assert!(!s.matrix.significant_dirty());
+    }
+}
+
+#[test]
 fn identical_horizontal_runs_extend_vertically_without_static_tiles() {
     let mut s = Fixture::new(
         576,
@@ -357,12 +392,14 @@ fn old_encoder_cannot_acknowledge_new_pixels_even_if_they_reverted() {
         s.sample(52, None);
         assert_eq!(first.pixels[0], 220);
         assert!(s.matrix.commit(&first, s.at(53)));
+        assert!(s.matrix.significant_dirty());
         assert!(!s.matrix.commit(&first, s.at(54)));
         let second = s.plan(104);
         assert!(second.revision > first.revision);
         assert_eq!(second.pixels[0], next);
         assert_eq!(second.changed_pixels, 4096);
         assert!(s.matrix.commit(&second, s.at(105)));
+        assert!(!s.matrix.significant_dirty());
         assert!(s.matrix.deadline().is_none());
     }
 }

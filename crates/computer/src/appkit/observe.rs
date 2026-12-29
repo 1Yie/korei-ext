@@ -38,6 +38,9 @@ const POLL: Duration = Duration::from_millis(33);
 // 220 ms to deliver it. Bound startup independently of the action deadline.
 const STARTUP: Duration = Duration::from_millis(330);
 const DEADLINE: Duration = Duration::from_millis(1800);
+// Only a visibly incomplete response gets extra time. This absolute limit
+// belongs to the original input, even when more steps follow in its batch.
+const CONTENT_DEADLINE: Duration = Duration::from_millis(4500);
 const MIN_PANEL_TILES: usize = 12;
 // A single changing tile can be a caret or a window-server startup artifact.
 // Retain it for hit checks without paying for a PNG on every such change.
@@ -56,9 +59,13 @@ pub(crate) enum Expect {
 }
 
 impl Status {
+    fn placeholder(self) -> bool {
+        self.backdrop_only || self.presentation.blank
+    }
+
     fn response_ready(self, elapsed: u64, editor: bool) -> bool {
         let view = self.presentation;
-        if self.backdrop_only || view.blank {
+        if self.placeholder() {
             return false;
         }
         if editor && !view.content {
@@ -76,6 +83,17 @@ impl Status {
 }
 
 impl Expect {
+    // Follow-up keys and pointer motions may arrive before the first render.
+    // Keep its clock *and* comparison base until the response has settled.
+    fn carry_into(self, next: Self, elapsed: u64, status: Status, editor: bool) -> bool {
+        next == Self::Ordinary
+            && match self {
+                Self::Panel => !self.ready(elapsed, Some(status)),
+                Self::Response => !status.response_ready(elapsed, editor),
+                Self::Ordinary => false,
+            }
+    }
+
     fn ready(self, elapsed: u64, status: Option<Status>) -> bool {
         if elapsed < QUIET_MS
             || status.is_some_and(|s| s.moving && !(self == Self::Panel && s.largest_stable))
@@ -129,6 +147,9 @@ struct Samples {
     action_revision: u64,
     target: Option<spatial::Rect>,
     grid: Grid,
+    // A later click must be checked against a sample after the last input,
+    // even when an earlier layout transition still owns the grid epoch.
+    last_input: u64,
     epoch: u64,
     armed: bool,
     last: Option<u64>,
@@ -146,6 +167,7 @@ impl Samples {
             action_revision: 0,
             target: None,
             grid: Grid::new(w, h),
+            last_input: 0,
             epoch: stream::now(),
             armed: false,
             first: None,
@@ -181,7 +203,9 @@ impl Samples {
                 .recovered_largest
                 >= MIN_PANEL_TILES;
         self.action_revision = self.matrix.revision();
+        self.matrix.begin_input();
         self.armed = true;
+        self.last_input = tick;
         self.epoch = tick;
         self.grid.reset();
         recovered
@@ -275,6 +299,7 @@ pub(crate) struct Watch {
     resumed: bool,
     idle_change: bool,
     batch_change: bool,
+    pub(super) content_pending: bool,
     selected: Option<Candidate>,
     grant: Arc<Grant>,
     source: Option<Source>,
@@ -452,8 +477,6 @@ impl Watch {
 
     pub(crate) fn arm(&mut self, expect: Expect) -> Result<()> {
         self.grant.check()?;
-        self.expect = expect;
-        self.started = Instant::now();
         if let Some(s) = &self.source {
             let mut state = s.current_samples().ok_or_else(|| {
                 anyhow::anyhow!("stale_target: the window stream is behind. No input sent.")
@@ -465,7 +488,8 @@ impl Watch {
                 );
             }
             let tick = stream::now();
-            let status = state.grid.status(stream::elapsed_ms(state.epoch, tick));
+            let elapsed = stream::elapsed_ms(state.epoch, tick);
+            let status = state.grid.status(elapsed);
             if !self.resumed && !state.armed && !state.delivered {
                 state.matrix.baseline_before_input();
             }
@@ -475,9 +499,18 @@ impl Watch {
                 self.resumed = false;
             }
             self.batch_change |= state.armed && view_changed(status);
+            let editor = self.feedback.activity == Activity::Typing
+                && self.feedback.focus.is_some_and(|f| f.editable);
+            if state.armed && self.expect.carry_into(expect, elapsed, status, editor) {
+                state.last_input = tick;
+                state.target(&self.window, &self.feedback);
+                return Ok(());
+            }
             self.previous_recovery |= state.arm(tick);
             state.target(&self.window, &self.feedback);
         }
+        self.expect = expect;
+        self.started = Instant::now();
         Ok(())
     }
 
@@ -489,6 +522,11 @@ impl Watch {
     ) -> Result<bool> {
         let frame = self.window.frame;
         let selected = self.wait(original, before, stopped)?;
+        if self.content_pending {
+            // Keep the last committed mosaic. A placeholder cannot replace
+            // its pixels or authorize coordinates for a later action.
+            return Ok(false);
+        }
         self.incremental =
             !self.transition.restored && selected.id == original && selected.window.frame == frame;
         // A history refresh determines the shape of the next *needed*
@@ -539,7 +577,7 @@ impl Watch {
         let mut checked_focus = None;
         let mut editor = false;
         let mut since = Instant::now();
-        let until = self.started + DEADLINE;
+        let mut until = self.started + DEADLINE;
         loop {
             ensure!(!stopped(), "observation cancelled");
             self.grant.check()?;
@@ -587,6 +625,14 @@ impl Watch {
                 let status = stats.map(|(s, _, _)| s);
                 let changed_window = id != original;
                 let settling = changed_window || self.transition.restored;
+                let placeholder = !settling
+                    && self.expect == Expect::Response
+                    && status.is_some_and(Status::placeholder);
+                if placeholder {
+                    // Keep listening for the first settled document, even
+                    // when it begins drawing just before the soft deadline.
+                    until = self.started + CONTENT_DEADLINE;
+                }
                 let suspended = self.source.as_ref().is_some_and(|s| s.stream.suspended());
                 // A new panel must have stable geometry and time to draw
                 // its first frame. Its contents may animate indefinitely.
@@ -661,14 +707,18 @@ impl Watch {
                         "New window did not settle before the observation deadline. Inspect it again."
                     );
                     self.grant.check()?;
-                    let note = if self.previous_recovery
+                    self.content_pending = placeholder;
+                    let note = if placeholder {
+                        Some("content_pending: The response did not finish drawing before the deadline. This view is unconfirmed. Do not replay the input.".into())
+                    } else if self.previous_recovery
                         || (!changed_window
                             && status.is_some_and(|s| {
                                 s.recovered
                                     && (!s.changed
                                         || (s.recovered_largest >= MIN_PANEL_TILES
                                             && s.largest < MIN_PANEL_TILES))
-                            })) {
+                            }))
+                    {
                         Some("A visual change appeared and reverted. The image shows the current window only. Verify the result before retrying.".into())
                     } else if self.idle_change {
                         Some("The window changed between calls. Inspect its current state before attributing any change to this action.".into())
@@ -681,6 +731,7 @@ impl Watch {
                         elapsed_ms=elapsed, stream=stats.is_some(),
                         first_ms=?status.and_then(|s|s.first_ms),
                         largest=?status.map(|s|s.largest), ready,
+                        content_pending=self.content_pending,
                         "window observation"
                     );
                     if let Some(mut state) = self.source.as_ref().and_then(Source::ready_samples) {
@@ -861,6 +912,7 @@ mod tests {
             resumed: false,
             idle_change: false,
             batch_change: false,
+            content_pending: false,
             grant: Arc::new(Grant {
                 feedback: None,
                 cancel: None,
@@ -1128,6 +1180,49 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_steps_preserve_unfinished_responses_only() {
+        let blank = Status {
+            presentation: grid::Presentation {
+                blank: true,
+                changed_at: Some(60),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(Expect::Response.carry_into(Expect::Ordinary, 2000, blank, true));
+        assert!(Expect::Response.carry_into(Expect::Ordinary, 10, Status::default(), false));
+        assert!(!Expect::Response.carry_into(Expect::Panel, 2000, blank, false));
+        assert!(!Expect::Response.carry_into(Expect::Response, 2000, blank, false));
+        assert!(!Expect::Ordinary.carry_into(Expect::Ordinary, 20, blank, false));
+        assert!(Expect::Panel.carry_into(Expect::Ordinary, 100, Status::default(), false));
+        let drawn = Status {
+            presentation: grid::Presentation {
+                content: true,
+                changed_at: Some(2000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(Expect::Response.carry_into(Expect::Ordinary, 2050, drawn, false));
+        assert!(!Expect::Response.carry_into(Expect::Ordinary, 2150, drawn, false));
+        assert!(!Expect::Response.carry_into(Expect::Ordinary, 120, Status::default(), true));
+    }
+
+    #[test]
+    fn pending_content_is_neither_unchanged_nor_confirmed() -> Result<()> {
+        let window = WindowInfo::new(None, None, Rect::new(0., 0., 960., 540.));
+        let mut watch = test_watch(&window);
+        watch.content_pending = true;
+        let info = watch.status()?;
+        assert_eq!(info["content_pending"], true);
+        assert!(info.get("status").is_none());
+        assert!(info.get("snapshot_id").is_none());
+        watch.grant.revoked.store(true, Ordering::Release);
+        assert!(watch.status().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn stream_dimensions_cover_landscape_and_portrait_without_a_large_buffer() {
         for (w, h, expected) in [
             (1920., 1080., (256, 144)),
@@ -1241,7 +1336,10 @@ mod tests {
         let number = |key| std::env::var(key).unwrap().parse::<u64>().unwrap();
         assert_eq!(std::env::var("HUSK_TEST_PANEL_APP")?, "HuskTileFixture");
         let mode = std::env::var("HUSK_TEST_OBSERVE")?;
-        assert!(matches!(mode.as_str(), "auto" | "screenshot"));
+        assert!(matches!(
+            mode.as_str(),
+            "auto" | "screenshot" | "batch" | "pending" | "late" | "cancel"
+        ));
         let pid = number("HUSK_TEST_PID") as u32;
         let original = number("HUSK_TEST_PARENT_ID");
         let window = sheet::stack(pid)
@@ -1254,6 +1352,7 @@ mod tests {
         let mut first = start()?;
         first.prepare_first_view(|| false)?;
         let (_, size, _) = first.keyframe()?.expect("initial window image");
+        let reference = first.pending.as_ref().unwrap().reference();
         first.park(Some(1));
         session.acknowledge(1);
 
@@ -1275,27 +1374,102 @@ mod tests {
         // Only the fixture activates its tab. The first frame replaces the
         // viewport with a loading placeholder while showing a selected tab.
         std::fs::File::create_new(std::env::var("HUSK_TEST_TRIGGER")?)?;
-        if mode == "auto" {
+        if mode == "batch" {
+            // A later key must not erase the click's rendering history.
+            // Only re-arm the observer, never inject OS input.
+            let started = watch.started;
+            loop {
+                if watch
+                    .source
+                    .as_ref()
+                    .and_then(Source::stats)
+                    .is_some_and(|(s, _, _)| s.placeholder())
+                {
+                    break;
+                }
+                assert!(started.elapsed() < DEADLINE, "missing loading frame");
+                tokio::time::sleep(POLL).await;
+            }
+            watch.arm_action(Expect::Ordinary, &Action::Key("Shift".into()), None)?;
+            assert!(watch.expect == Expect::Response);
+            assert_eq!(watch.started, started);
+        }
+        if mode == "cancel" {
+            let started = watch.started;
+            let cancel_at = DEADLINE + Duration::from_millis(100);
+            let failure = watch
+                .select_changed(original, &before, || started.elapsed() >= cancel_at)
+                .unwrap_err();
+            assert!(failure.to_string().contains("cancelled"));
+            assert!(started.elapsed() < CONTENT_DEADLINE);
+            assert!(watch.pending.is_none());
+            before.check_background()?;
+            return Ok(());
+        }
+        if matches!(mode.as_str(), "pending" | "late") {
+            assert!(!watch.select_changed(original, &before, || false)?);
+            assert!(watch.started.elapsed() >= CONTENT_DEADLINE);
+            assert!(watch.started.elapsed() < CONTENT_DEADLINE + Duration::from_secs(1));
+            assert_eq!(watch.status()?["content_pending"], true);
+            assert!(!watch.can_reuse(pid, &window, &reference));
+            assert!(watch.pending.is_none() && watch.selected.is_none());
+            before.check_background()?;
+            if mode == "pending" {
+                return Ok(());
+            }
+        } else if mode != "screenshot" {
             assert!(watch.select_changed(original, &before, || false)?);
         }
+        let started = watch.started;
         let mut attempts = 0;
-        let (png, elapsed) = loop {
+        let (png, elapsed) = if mode == "late" {
+            // The content arrives after the original observation budget.
+            // The next request can still use this stream without another tool.
+            let same = Arc::downgrade(&watch.source.as_ref().unwrap().samples);
+            watch.finish();
+            let mut update = session.update(false)?.expect("pending observation");
+            assert!(Arc::ptr_eq(
+                &same.upgrade().unwrap(),
+                &update.source.as_ref().unwrap().samples
+            ));
+            let (view, png, grid, _, _) = update
+                .late_view(false, true, || false)?
+                .expect("request-time refresh after pending content");
+            assert_eq!(view.id, Some(original));
+            assert_eq!(grid, size);
+            assert!(!update.content_pending);
+            assert!(update.pending.as_ref().unwrap().keyframe);
             attempts += 1;
-            assert!(attempts <= 2, "repeated layout refresh");
-            let mut selected = watch.wait(original, &before, || false)?;
-            let elapsed = watch.started.elapsed();
-            assert_eq!(selected.id, original);
-            let (png, _, _) = watch.encode(&selected)?.expect("returned stream image");
-            let captured = selected.window.clone();
-            if watch.confirm(original, &before, &mut selected, &captured)? {
-                break (png, elapsed);
+            update.park(Some(2));
+            session.acknowledge(2);
+            if let Some(mut same) = session.update(false)? {
+                assert!(same.late_view(false, true, || false)?.is_none());
+            }
+            (png, started.elapsed())
+        } else {
+            loop {
+                attempts += 1;
+                assert!(attempts <= 2, "repeated layout refresh");
+                let mut selected = watch.wait(original, &before, || false)?;
+                let elapsed = watch.started.elapsed();
+                assert!(!selected.timed_out && !watch.content_pending);
+                assert!(
+                    elapsed >= Duration::from_millis(number("HUSK_TEST_DELAY_MS")),
+                    "{mode} selected the placeholder at {elapsed:?} before encoding"
+                );
+                assert_eq!(selected.id, original);
+                let (png, _, _) = watch.encode(&selected)?.expect("returned stream image");
+                let captured = selected.window.clone();
+                if watch.confirm(original, &before, &mut selected, &captured)? {
+                    break (png, elapsed);
+                }
             }
         };
         before.check_background()?;
         // Decode only the returned bytes. A fresh read here would hide a
         // placeholder selected before the document arrived during encoding.
         let output = image::load_from_memory(&png)?.into_rgb8();
-        if mode == "screenshot" {
+        if matches!(mode.as_str(), "screenshot" | "late") {
             assert_eq!(output.dimensions(), (size[0], size[1]));
         }
         let cells = output
@@ -1306,7 +1480,7 @@ mod tests {
             cells > 256,
             "{mode} returned a loading view after {elapsed:?}, missing completed document"
         );
-        println!("{mode} selected completed content at {elapsed:?}, confirmed after {:?}, encodes={attempts}",watch.started.elapsed());
+        println!("{mode} returned completed content at {elapsed:?}, confirmed after {:?}, encodes={attempts}",started.elapsed());
         Ok(())
     }
 

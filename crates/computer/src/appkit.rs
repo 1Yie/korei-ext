@@ -32,6 +32,7 @@ pub(crate) enum ClickEvidence {
 pub(crate) enum ClickCheck {
     Direct,
     Dynamic,
+    Batch,
     Detailed,
 }
 
@@ -488,8 +489,8 @@ impl Backend for GuiBackend {
         let target = pointer::keyboard_target(&self.focus, t)?;
         target.check_focus()?;
         let expected = *self.expected_focus.lock().unwrap();
-        if self.visual && self.background.is_some() && browser_window_command(chord) {
-            target.check_window_command(expected, self.browser_document)?;
+        if self.background.is_some() && browser_window_command(chord) {
+            target.check_window_command(expected, self.browser_document, self.visual)?;
         } else {
             target.check_visual_focus(expected)?;
         }

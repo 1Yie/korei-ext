@@ -114,6 +114,17 @@ pub trait UiBackend: Send + Sync {
     ) -> Result<WindowImage> {
         self.screenshot(app, window).await
     }
+    /// Project an outstanding change from a continuously authorized window.
+    /// Repair may re-emit an unchanged frame only to replace a missing base.
+    /// A backend without an active stream must not start a capture here.
+    async fn refresh_window(
+        &self,
+        _app: &str,
+        _repair: bool,
+        _replace: bool,
+    ) -> Result<Option<(WindowImage, String)>> {
+        Ok(None)
+    }
     /// Authorized automatic observation or an explicitly requested screenshot.
     /// Existing backends keep the ordinary batch path and its feedback gates.
     async fn perform_for_screenshot(

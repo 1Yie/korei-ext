@@ -283,6 +283,7 @@ impl Watch {
             || self.window != *window
             || self.idle_change
             || self.batch_change
+            || self.content_pending
             || self.previous_recovery
             || self.selected.is_some()
             || self.grant.check().is_err()
@@ -303,7 +304,10 @@ impl Watch {
         self.feedback.observed_focus = Focus::read(self.pid, &self.window);
         let mut info = self.information(self.feedback.observed_focus);
         append_scroll_hint(&mut info, self.feedback.activity);
-        if info["screen_changed"] == false
+        if self.content_pending {
+            info["content_pending"] = json!(true);
+            info["hint"] = json!("The response is still loading. The input's effect is unconfirmed. Do not replay it.");
+        } else if info["screen_changed"] == false
             && info["focus_changed"] != true
             && info["value_changed"] != true
             && info["target_changed"] != true
@@ -433,12 +437,22 @@ impl Samples {
         };
         // Commit identifies the pixels the model actually received. An
         // interrupted stream must still pass the original binding's local
-        // fingerprints. A delegated or post-mutation hit always needs detail.
+        // fingerprints. A later plain click may reuse the same stable
+        // neighbourhood once a post-input frame has actually arrived.
         let exact = match check {
             ClickCheck::Direct => self.matrix.stable_reference(view, &checked, None),
             ClickCheck::Dynamic => {
                 self.matrix
                     .stable_reference(view, &checked, Some(Duration::from_millis(QUIET_MS)))
+            }
+            ClickCheck::Batch => {
+                self.armed
+                    && self.last.is_some_and(|tick| tick > self.last_input)
+                    && self.matrix.stable_reference(
+                        view,
+                        &checked,
+                        Some(Duration::from_millis(QUIET_MS)),
+                    )
             }
             ClickCheck::Detailed => false,
         };
@@ -455,7 +469,6 @@ impl Samples {
 
     pub(super) fn target(&mut self, window: &WindowInfo, action: &ActionState) {
         self.target = action.bounds.and_then(|r| physical(window, self.size, r));
-        self.matrix.begin_input();
         self.matrix.target(self.target, action.activity);
     }
 }
@@ -627,6 +640,14 @@ mod tests {
             .matrix
             .settled_at_capture(&plan, Duration::from_millis(QUIET_MS)));
         assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Detailed));
+        // A later batch click needs a real sample captured after the
+        // previous dispatch, even if the old point is entirely flat.
+        s.arm(100);
+        s.last = Some(99);
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
+        s.last = Some(105);
+        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
+        s.checked.clear();
         let mut other = window.clone();
         other.id = Some(94);
         assert!(!s.verify_point(&map, &view, &other, point, ClickCheck::Dynamic));
@@ -639,9 +660,11 @@ mod tests {
         assert!(!s.matrix.still_matches(&checked));
         assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Direct));
         assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
         frame[(606 * 1710 + 797) * 4] = 255;
         assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
         assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
         s.matrix.invalidate();
         assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
         assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));

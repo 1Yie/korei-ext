@@ -97,9 +97,16 @@ impl Focus {
         if !is_chromium_browser(app) || pid == std::process::id() {
             return None;
         }
-        if let Some(focus) = focus {
-            return focus.document;
+        if let Some(doc) = focus.and_then(|focused| focused.document) {
+            return Some(doc);
         }
+        let focused = Self::browser_window(pid, window)?;
+        let doc = attribute(&focused, "AXDocument")?;
+        // SAFETY: The local wrapper retains the document during CFHash.
+        Some(unsafe { core_foundation::base::CFHash(doc.as_CFTypeRef()) as usize })
+    }
+
+    fn browser_window(pid: u32, window: &WindowInfo) -> Option<CFType> {
         let id = window.id?;
         let app = application(pid)?;
         // SAFETY: Timeout applies only to this local application object.
@@ -108,9 +115,19 @@ impl Focus {
         if window_id(&focused) != Some(id) {
             return None;
         }
-        let doc = attribute(&focused, "AXDocument")?;
-        // SAFETY: The local wrapper retains the document during CFHash.
-        Some(unsafe { core_foundation::base::CFHash(doc.as_CFTypeRef()) as usize })
+        Some(focused)
+    }
+
+    // The AX title may include a browser suffix absent in WindowServer.
+    // Only compare two AX titles for a control-tree binding.
+    pub(in crate::appkit) fn same_browser_title(pid: u32, window: &WindowInfo) -> bool {
+        let Some(title) = window.title.as_deref().filter(|t| !t.is_empty()) else {
+            return false;
+        };
+        Self::browser_window(pid, window)
+            .and_then(|focused| string(&focused, "AXTitle"))
+            .as_deref()
+            == Some(title)
     }
 
     pub(crate) fn same_element(self, other: Self) -> bool {

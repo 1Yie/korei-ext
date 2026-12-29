@@ -248,6 +248,29 @@ impl Matrix {
         })
     }
 
+    /// A frame can race PNG encoding and precede the idle grid's reset.
+    /// Use net differences from the acknowledged mosaic, regardless of tile
+    /// size. This filters idle refreshes only, never targeted input feedback.
+    pub(super) fn significant_dirty(&self) -> bool {
+        let mut pixels = 0;
+        let mut bounds = Rect::default();
+        for i in self.dirty.indices() {
+            let diff = self.tiles[i].diff;
+            // Ignore compositor rounding across an otherwise static window.
+            if diff.score < 4.0 / 255.0 {
+                continue;
+            }
+            pixels += diff.pixels;
+            bounds = bounds.union(diff.bounds);
+            // Count actual pixels, not a bounding box spanning distant specks.
+            // A vertical Retina caret can itself cross several tile borders.
+            if pixels >= 16 * 16 && (bounds.width > 4 || bounds.height > 96) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// A → B → A still advances the revision, but the receiver already
     /// has every current pixel. Only the precise acknowledged mosaic can
     /// be renewed, never a pending, invalidated or superseded image.
