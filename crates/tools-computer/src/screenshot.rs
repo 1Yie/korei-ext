@@ -140,7 +140,11 @@ async fn exec<C: WorkspaceCtx + DesktopCtx>(
         &check,
     )
     .await?;
-    if one_shot {
+    if observer.is_some() && cfg!(target_os = "macos") {
+        result.content.push_str(
+            "\nAutomatic feedback is authorized. Omit observe on app actions and batches. Use the returned changes and ID without a timed wait or another screenshot.",
+        );
+    } else if one_shot {
         result.content.push_str(
             "\nFor a pixel click or drag, use this snapshot_id with observe=\"screenshot\" to verify the target before input.",
         );
@@ -210,14 +214,20 @@ pub(crate) async fn capture<C: WorkspaceCtx + DesktopCtx>(
         }
         (dest, info)
     } else {
-        if let Ok(backend) = ctx.ui_backend() {
-            backend.clear();
+        // Suspend sampling immediately on a scope change, but a failed
+        // desktop capture cannot replace a valid window coordinate binding.
+        let backend = ctx.ui_backend().ok();
+        if let Some(ui) = &backend {
+            ui.stop_observing();
         }
         let desktop = ctx.desktop()?;
         let meta = desktop
             .screenshot(&dest)
             .await
             .map_err(|e| ToolError::Failed(format!("screenshot failed: {e}")))?;
+        if let Some(ui) = backend {
+            ui.clear();
+        }
         let [w, h] = meta.display;
         let [iw, ih] = meta.image;
         let mut info = format!("display: {w}x{h} (real screen)\nimage: {iw}x{ih} — use THESE coordinates for `computer` actions");
@@ -352,6 +362,40 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("screenshot failed"), "{msg}");
         assert!(msg.contains("$DISPLAY is not set"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn failed_desktop_capture_keeps_the_window_binding_but_stops_sampling() {
+        use agent_computer::ui::{UiApp, UiSnapshot};
+        #[derive(Default)]
+        struct Window(Mutex<Vec<&'static str>>);
+        #[async_trait::async_trait]
+        impl UiBackend for Window {
+            async fn apps(&self) -> anyhow::Result<Vec<UiApp>> {
+                unreachable!()
+            }
+            async fn snapshot(&self, _: &str) -> anyhow::Result<UiSnapshot> {
+                unreachable!()
+            }
+            fn stop_observing(&self) {
+                self.0.lock().unwrap().push("stop");
+            }
+            fn clear(&self) {
+                self.0.lock().unwrap().push("clear");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let window = Arc::new(Window::default());
+        let ctx = Arc::new(
+            TestCtx::with_desktop(
+                dir.path(),
+                Arc::new(agent_computer::NoneBackend::new("decode capture")),
+            )
+            .with_ui_backend(window.clone()),
+        );
+        let error = exec(serde_json::json!({}), ctx).await.unwrap_err();
+        assert!(error.to_string().contains("decode capture"));
+        assert_eq!(*window.0.lock().unwrap(), ["stop"]);
     }
 
     #[test]

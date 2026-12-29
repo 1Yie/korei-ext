@@ -91,8 +91,11 @@ struct ComputerArgs {
     /// window/PID change, or cancel. All targets, including drag endpoints,
     /// must use the same snapshot kind (elements or coordinates). `launch` is forbidden inside `actions`.
     actions: Option<Vec<ActionStep>>,
-    /// App input defaults to "auto" when screen access is already authorized.
-    /// Reuse automatic feedback. "screenshot" forces a full image, "snapshot" reads app controls, "none"
+    /// Omit for automatic feedback on authorized app input, including batches.
+    /// With a live grant, batches use changes even with "screenshot". For a
+    /// full view use screenshot(app) or a single action with "screenshot".
+    /// A one-time pixel press can request "screenshot" for verification.
+    /// "snapshot" reads controls, "none"
     /// disables observation. Global input defaults to "none". Omit for launch.
     observe: Option<String>,
     /// Exact application name. Omit only for global desktop operations.
@@ -141,6 +144,10 @@ enum ObserveMode {
 }
 
 impl ObserveMode {
+    fn live_batch(self, batch: bool, continuous: bool, watching: bool, completed: bool) -> bool {
+        self == Self::Screenshot && batch && continuous && watching && completed
+    }
+
     fn parse(raw: Option<&str>) -> Result<Self, ToolError> {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             None | Some("auto") => Ok(Self::Auto),
@@ -166,7 +173,7 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
              (start_element/start_coordinate → element/coordinate, optional duration_ms in 1..=10000), \
              or scroll (scroll_direction and either pages or scroll_amount, omit duration_ms). \
              For reading, scroll once by 0.5–0.8 pages to keep some overlap. For type/key, \
-             use app and snapshot_id to target the app's own focused control. \
+             send shortcuts to the bound background app. Verify the editor before entering text. \
              Use ui_snapshot only for ambiguity, precise properties, failure diagnosis or requested structure. \
              Use left_click for the primary action. invoke requires element and an exact secondary_action. \
              A numbered element supports set_value or select_text (text). \
@@ -175,13 +182,14 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
              Apply the reported mapping for cropped feedback. When the image shows the intended result, \
              continue without another lookup. Missing or truncated properties alone never warrant replay. \
              If reliable evidence conflicts, recheck just the target and avoid repeating side effects. \
-             Use observe=\"screenshot\" for a full image or observe=\"snapshot\" for control indexes. \
+             With ongoing screen access omit observe for both single actions and batches. \
+             Use automatic feedback without a timed wait or a follow-up screenshot. \
              Get a fresh observation if the result lacks the evidence or ID needed for the next action. \
              After opening a dropdown, inspect the result before choosing an item. If a popup is missing \
              from the original window, use ui_snapshot(app, list_windows=true) and inspect the matching \
              window_id before clicking. Do not toggle the opener again or switch foreground apps. \
              For short deterministic sequences (e.g. click input -> type -> key Return), pass `actions`. Execution stops on \
-             any error, window change, or cancel, and `observe` captures the resulting state. \
+             any error, window change, or cancel. Read changes before choosing the next action. \
              Keep working across calls until the requested result is verified or a concrete blocker prevents progress. \
              For repeated tasks track the requested total and verified items. Inspect ambiguous outcomes before \
              retrying, resume at the first unfinished item, and never ask to continue solely because a batch ended. \
@@ -207,7 +215,7 @@ pub fn spec<C: WorkspaceCtx + DesktopCtx>() -> ToolSpec<C> {
               confirmation. An ok step means dispatch. Check effect and observation before assuming success. \
               Never batch `screenshot` together with `computer` in one call: \
               the capture installs the coordinate scale the action reads — \
-              run the screenshot first, then click (or use `observe` for the follow-up capture).",
+              run the initial screenshot first, then click.",
         ),
         readonly: false,
         class: agent_tool::ToolClass::Process,
@@ -442,7 +450,7 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
 ) -> Result<ToolResult, ToolError> {
     validate_common(&args)?;
     let application = scoped(&args);
-    let auto = automatic_output(&args);
+    let mut auto = automatic_output(&args);
     let parsed: ComputerArgs =
         serde_json::from_value(args).map_err(|e| ToolError::Args(format!("computer args: {e}")))?;
     let mut observe = ObserveMode::parse(parsed.observe.as_deref())?;
@@ -639,6 +647,21 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
             };
             if cancelled() {
                 return Err(ToolError::Failed("observation cancelled".into()));
+            }
+            // Older tool instructions made models attach "screenshot" to
+            // every actions[] call. Under an ongoing grant, let the existing
+            // window watch choose the evidence. Keep the explicit review,
+            // one-shot, single-action and interrupted recovery paths intact.
+            if observe.live_batch(
+                is_batch,
+                feedback.as_ref().is_some_and(|f| f.automatic_observation()),
+                window_before
+                    .as_ref()
+                    .is_some_and(|w| w.observing_screenshot()),
+                failure.is_none(),
+            ) {
+                auto = Some(AutoOutput::Changes);
+                observe = ObserveMode::Auto;
             }
             let automatic_origin = window_id.filter(|_| observe == ObserveMode::Auto);
             let mut panel_only = false;
@@ -849,7 +872,7 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
             "observation": observation,
             "observationError": observation_error,
             "next": recovery.as_deref().unwrap_or(
-                "Only verified steps have a confirmed effect. Inspect unverified or unchanged results before continuing. Never replay a batch blindly."
+                "Use the returned evidence and latest ID. Dispatch alone cannot prove success. Never replay completed inputs blindly."
             )
         })
         .to_string();
@@ -2566,6 +2589,24 @@ mod tests {
         assert!(
             validate_common(&json!({"action":"wait","duration_ms":1,"observe":"invalid"})).is_err()
         );
+    }
+
+    #[test]
+    fn session_93_scoped_live_batches_choose_changes_without_bypassing_review() {
+        let args = json!({"app":"Google Chrome","snapshot_id":6,"observe":"screenshot",
+            "actions":[{"action":"left_click","coordinate":[35,147]}]});
+        assert_eq!(observe_of(&args), Some("screenshot"));
+        let mode = ObserveMode::parse(args["observe"].as_str()).unwrap();
+        assert!(mode.live_batch(is_batch_json(&args), true, true, true));
+        for i in 0..4 {
+            let mut flags = [true; 4];
+            flags[i] = false;
+            let [batch, continuous, watching, completed] = flags;
+            assert!(!mode.live_batch(batch, continuous, watching, completed));
+        }
+        for mode in [ObserveMode::None, ObserveMode::Snapshot, ObserveMode::Auto] {
+            assert!(!mode.live_batch(true, true, true, true));
+        }
     }
 
     #[tokio::test]
