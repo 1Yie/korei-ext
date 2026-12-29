@@ -197,6 +197,8 @@ struct Binding {
     click_evidence: Option<Arc<crate::appkit::ClickEvidence>>,
     #[cfg(target_os = "macos")]
     visual_focus: Option<crate::appkit::hit::Focus>,
+    #[cfg(target_os = "macos")]
+    browser_document: Option<usize>,
     focused: Option<usize>,
     image: Option<[u32; 2]>,
     // Content moved while this screenshot was being captured. The first
@@ -591,6 +593,10 @@ fn capture(
     {
         return Err(stale());
     }
+    #[cfg(target_os = "macos")]
+    let visual_focus = image
+        .then(|| crate::appkit::hit::Focus::read(pid, &state.window))
+        .flatten();
     Ok(Binding {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         pid,
@@ -603,8 +609,12 @@ fn capture(
         #[cfg(target_os = "macos")]
         click_evidence: computer.backend().take_evidence(),
         #[cfg(target_os = "macos")]
-        visual_focus: image
-            .then(|| crate::appkit::hit::Focus::read(pid, &state.window))
+        visual_focus,
+        #[cfg(target_os = "macos")]
+        browser_document: image
+            .then(|| {
+                crate::appkit::hit::Focus::browser_document(name, pid, &state.window, visual_focus)
+            })
             .flatten(),
         elements: state.elements.iter().map(Identity::from).collect(),
         image: state.screenshot.as_ref().map(|s| [s.width(), s.height()]),
@@ -892,6 +902,12 @@ impl UiBackend for Native {
                     let b = Binding {
                         id,
                         pid,
+                        browser_document: crate::appkit::hit::Focus::browser_document(
+                            &name,
+                            pid,
+                            &surface,
+                            watch.observed_focus(),
+                        ),
                         name,
                         window: surface,
                         image: Some(size),
@@ -944,9 +960,9 @@ impl UiBackend for Native {
                     && target(&computer()?.list_apps()?, &name)? == before.pid,
                 "application or window changed before observation"
             );
-            // One opening and one dismissal can each invalidate a pending
-            // image. Only retry observation within the original deadline.
-            for _ in 0..3 {
+            // One layout replacement, one opening and one dismissal can
+            // each supersede a pending image. Never repeat the input.
+            for _ in 0..4 {
                 let mut selected = watch.wait(original, &before, || lifetime.is_closed())?;
                 anyhow::ensure!(!lifetime.is_closed(), "observation cancelled");
                 before.check_background()?;
@@ -955,6 +971,9 @@ impl UiBackend for Native {
                     let active = computer()?.list_apps()?.into_iter().any(|a| a.pid == Some(before.pid) && a.is_active);
                     let b = Binding {
                         id, pid:before.pid,name:name.clone(),window:selected.window.clone(),
+                        browser_document: crate::appkit::hit::Focus::browser_document(
+                            &name, before.pid, &selected.window, watch.observed_focus(),
+                        ),
                         active, image:Some(size),visual_focus:watch.observed_focus(),
                         focused:None, elements:Vec::new(),truncated:false, click_evidence:None,dynamic:false,
                     };
@@ -1124,6 +1143,7 @@ impl Native {
                     .unwrap_or_default();
                 let mut backend = Platform::with_focus(focus, cancel.clone(), lifetime.clone());
                 backend.background = background;
+                backend.browser_document = b.browser_document;
                 backend.visual = b.image.is_some();
                 // Chromium establishes key-window state before reading the
                 // tree. Do not synthesize focus again after validating a hit.
@@ -1314,16 +1334,8 @@ impl Native {
                                 &lifetime,
                                 cancel.as_ref(),
                             );
-                            #[cfg(target_os = "macos")]
-                            if effect == Effect::Verified {
-                                if let Some(watch) = report
-                                    .window_before
-                                    .as_mut()
-                                    .and_then(|base| base.watch.as_mut())
-                                {
-                                    watch.verified();
-                                }
-                            }
+                            // An AX selection can precede the content of
+                            // a new tab. Keep its visual watch armed.
                             c = Some(worker);
                             ActionEvidence { delivery, effect }
                         })
@@ -1367,7 +1379,7 @@ impl Native {
             }
             #[cfg(target_os = "macos")]
             if original_binding.image.is_some() && original_binding.elements.is_empty()
-                && original_binding.click_evidence.is_some() && !original_binding.dynamic {
+                && original_binding.click_evidence.is_some() {
                 if let Some(before) = report.window_before.as_mut().filter(|b|b.watch.is_some()) {
                     before.previous = Some(PreviousImage{slot:image_slot,image:original_binding});
                 }
@@ -1602,6 +1614,14 @@ fn expectation(b: &Binding, action: &Action) -> crate::appkit::observe::Expect {
         {
             return Expect::Panel
         }
+        Action::Key(k)
+            if k.parse::<KeyChord>().is_ok_and(|k| {
+                k.key == Key::Return
+                    || (k.key == Key::Tab && k.modifiers.contains(Modifiers::CONTROL))
+            }) =>
+        {
+            return Expect::Response
+        }
         _ => return Expect::Ordinary,
     };
     let control = index.and_then(|i| b.elements.get(i));
@@ -1675,9 +1695,24 @@ fn run_app_action(
         if lifetime.is_closed() || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
             bail!("desktop control stopped before input");
         }
-        b.check_window(state, guard.mutated)?;
+        guard.check_window(b, state, &action)?;
         #[cfg(target_os = "macos")]
         crate::appkit::sheet::check_unblocked(b.pid, b.window.id)?;
+        #[cfg(target_os = "macos")]
+        if background.is_none()
+            && b.image.is_some()
+            && b.elements.is_empty()
+            && matches!(action, Action::Type(_) | Action::Key(_))
+            && !state.app.is_active
+            && state.window.id.is_some()
+        {
+            // AppKit can withhold the background app's AX keyboard target
+            // until its existing window is made key within that process.
+            // Establish that lease before verifying the intended editor.
+            focus.select(Some(b.pid));
+            focus.before_press(&state.app, &state.window)?;
+            crate::appkit::sheet::check_unblocked(b.pid, b.window.id)?;
+        }
         #[cfg(target_os = "macos")]
         let validation = if background.is_some()
             && b.image.is_none()
@@ -2103,6 +2138,8 @@ fn binding_is_scoped_and_single_use() {
         click_evidence: None,
         #[cfg(target_os = "macos")]
         visual_focus: None,
+        #[cfg(target_os = "macos")]
+        browser_document: None,
         elements: vec![],
         image: Some([400, 300]),
         dynamic: false,
@@ -2386,6 +2423,8 @@ pub(crate) mod targeting_tests {
             click_evidence: None,
             #[cfg(target_os = "macos")]
             visual_focus: None,
+            #[cfg(target_os = "macos")]
+            browser_document: None,
             elements: state.elements.iter().map(Identity::from).collect(),
             focused: None,
             image: None,
@@ -2459,6 +2498,9 @@ pub(crate) mod targeting_tests {
             }
         }
         assert!(expectation(&b, &Action::Key("cmd+shift+n".into())) == Expect::Panel);
+        assert!(expectation(&b, &Action::Key("Return".into())) == Expect::Response);
+        assert!(expectation(&b, &Action::Key("ctrl+Tab".into())) == Expect::Response);
+        assert!(expectation(&b, &Action::Key("Tab".into())) == Expect::Ordinary);
         b.elements[2].title = Some("Continue".into());
         assert!(expectation(&b, &click(Location::Element(2))) == Expect::Response);
         b.elements[2].role = "textbox".into();

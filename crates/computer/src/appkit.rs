@@ -25,7 +25,14 @@ pub(crate) use pointer::{drag, hover};
 pub(crate) enum ClickEvidence {
     Still(patch::PixelMap),
     Stream(observe::TileMap),
-    Physical(patch::PixelMap),
+    Physical(patch::PixelMap, observe::Reference),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClickCheck {
+    Direct,
+    Dynamic,
+    Detailed,
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -67,6 +74,7 @@ pub(crate) fn on_main<T: Send + 'static>(
 pub(crate) struct GuiBackend {
     native: MacBackend,
     pub(crate) expected_focus: std::sync::Mutex<Option<hit::Focus>>,
+    pub(crate) browser_document: Option<usize>,
     pub(crate) focus: Arc<BackgroundFocus>,
     pub(crate) background: Option<background::Target>,
     // Keep the same window metadata source for the entire input batch,
@@ -96,6 +104,7 @@ impl GuiBackend {
         Self {
             native: MacBackend::default(),
             expected_focus: Default::default(),
+            browser_document: None,
             focus,
             background: None,
             visual: false,
@@ -457,7 +466,7 @@ impl Backend for GuiBackend {
     // PID and could write into a sibling window before we can check focus.
     fn type_text(&self, t: InputTarget<'_>, text: &str) -> Result<()> {
         self.check_running()?;
-        let target = pointer::keyboard_target(&self.focus, t, false)?;
+        let target = pointer::keyboard_target(&self.focus, t)?;
         // Match the native UTF-16 event size. A Tab/Return can change focus,
         // so check it again before sending any following text.
         type_chunks(text, |chunk| {
@@ -476,15 +485,35 @@ impl Backend for GuiBackend {
             .contains(computer_use::keys::Modifiers::META)
             && matches!(chord.key, computer_use::keys::Key::Char(_));
         // Chromium already holds a verified key-window lease for this step.
-        let target =
-            pointer::keyboard_target(&self.focus, t, menu_shortcut && self.background.is_none())?;
+        let target = pointer::keyboard_target(&self.focus, t)?;
         target.check_focus()?;
-        target.check_visual_focus(*self.expected_focus.lock().unwrap())?;
+        let expected = *self.expected_focus.lock().unwrap();
+        if self.visual && self.background.is_some() && browser_window_command(chord) {
+            target.check_window_command(expected, self.browser_document)?;
+        } else {
+            target.check_visual_focus(expected)?;
+        }
         self.check_running()?;
-        self.native
+        let result = self
+            .native
             .press_key(target.input, chord)
-            .map_err(keyboard_error)
+            .map_err(keyboard_error);
+        if menu_shortcut {
+            self.focus.menu_finished(target.input);
+        }
+        result
     }
+}
+
+// Chromium's zoom and Find commands belong to a browser window. They
+// work even on a canvas that exposes no AXFocusedUIElement. Selection,
+// clipboard, submission and arbitrary key chords remain control-specific.
+pub(crate) fn browser_window_command(chord: &KeyChord) -> bool {
+    use computer_use::keys::{Key, Modifiers};
+    (chord.modifiers == Modifiers::META
+        && matches!(chord.key, Key::Char('-' | '=' | '+' | '0' | 'f' | 'g')))
+        || (chord.modifiers == (Modifiers::META | Modifiers::SHIFT)
+            && matches!(chord.key, Key::Char('=' | '+' | 'g')))
 }
 
 // The native sender can fail between key-down and key-up, even on the

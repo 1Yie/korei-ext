@@ -255,7 +255,7 @@ impl BatchGuard {
         action: &Action,
         watch: Option<&crate::appkit::observe::Watch>,
     ) -> Result<()> {
-        use crate::appkit::hit;
+        use crate::appkit::{hit, ClickCheck};
         let visual = b.image.is_some() && b.elements.is_empty();
         *backend.expected_focus.lock().unwrap() =
             if visual && matches!(action, Action::Type(_) | Action::Key(_)) {
@@ -290,9 +290,73 @@ impl BatchGuard {
                 &b.window,
                 &points,
                 watch,
-                self.mutated || b.dynamic,
+                match (self.mutated, b.dynamic, action) {
+                    (false, true, Action::Click(_, crate::MouseButton::Left, 1)) => {
+                        ClickCheck::Dynamic
+                    }
+                    (false, false, _) => ClickCheck::Direct,
+                    _ => ClickCheck::Detailed,
+                },
             )?;
         }
+        Ok(())
+    }
+
+    // An editor can update the browser title while typing. The visual
+    // keyboard check below still requires its original identity if so.
+    pub(super) fn check_window(&self, b: &Binding, live: &AppState, action: &Action) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let keyboard = b.image.is_some()
+            && b.elements.is_empty()
+            && self.visual_focus.is_some()
+            && matches!(action, Action::Type(_) | Action::Key(_));
+        #[cfg(not(target_os = "macos"))]
+        let keyboard = {
+            let _ = action;
+            false
+        };
+        b.check_window(live, self.mutated || keyboard)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_visual_keyboard(
+        &mut self,
+        b: &Binding,
+        live: &AppState,
+        action: &Action,
+        key_window: Option<u64>,
+        read_focus: impl FnOnce() -> Option<crate::appkit::hit::Focus>,
+    ) -> Result<()> {
+        use crate::appkit::{browser_window_command, is_chromium_browser};
+        anyhow::ensure!(
+            b.window.id.is_some() && key_window == b.window.id,
+            "The target window no longer owns keyboard focus."
+        );
+        // The app-local key window is established by chromium::prepare.
+        // A window command can never authorize a different text destination.
+        if let Action::Key(key) = action {
+            if is_chromium_browser(&b.name)
+                && b.window == live.window
+                && browser_window_command(&key.parse()?)
+            {
+                if self.clicked.take().is_some() {
+                    self.visual_focus = None;
+                }
+                return Ok(());
+            }
+        }
+        let clicked = self.clicked.and_then(|at| b.point(at));
+        let focus = read_focus().ok_or_else(stale)?;
+        anyhow::ensure!(
+            focus.accepts(
+                self.visual_focus,
+                clicked,
+                matches!(action, Action::Type(_))
+            ),
+            "Cannot verify the intended keyboard target. Inspect the focused control."
+        );
+        self.visual_focus = Some(focus);
+        self.clicked = None;
         Ok(())
     }
 
@@ -307,22 +371,13 @@ impl BatchGuard {
                 "stale_target: no visual evidence for a moving target"
             );
             if matches!(action, Action::Type(_) | Action::Key(_)) {
-                anyhow::ensure!(
-                    b.window.id.is_some() && crate::appkit::focused_window_id(b.pid) == b.window.id,
-                    "The target window no longer owns keyboard focus."
-                );
-                let clicked = self.clicked.and_then(|at| b.point(at));
-                let focus = crate::appkit::hit::Focus::read(b.pid, &b.window).ok_or_else(stale)?;
-                anyhow::ensure!(
-                    focus.accepts(
-                        self.visual_focus,
-                        clicked,
-                        matches!(action, Action::Type(_))
-                    ),
-                    "Cannot verify the intended keyboard target. Inspect the focused control."
-                );
-                self.visual_focus = Some(focus);
-                self.clicked = None;
+                self.check_visual_keyboard(
+                    b,
+                    live,
+                    action,
+                    crate::appkit::focused_window_id(b.pid),
+                    || crate::appkit::hit::Focus::read(b.pid, &b.window),
+                )?;
             }
             return Ok(());
         }
@@ -563,6 +618,109 @@ fn inside(state: &AppState, node: &Element, area: usize) -> bool {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use crate::appkit::hit::Focus;
+
+    fn background_tab() -> (AppState, Binding) {
+        let (c, mut b) = targeting_tests::fixture(false, true);
+        let mut live = c.state("Editor").unwrap().clone();
+        b.name = "Google Chrome".into();
+        b.window.title = Some("Test tab".into());
+        b.image = Some([800, 600]);
+        b.elements.clear();
+        live.app = AppInfo::new(&b.name).with_pid(b.pid).with_active(false);
+        live.window = b.window.clone();
+        live.elements.clear();
+        (live, b)
+    }
+
+    #[test]
+    fn session_93_background_zoom_and_find_do_not_need_an_ax_leaf() {
+        let (mut live, b) = background_tab();
+        let mut guard = BatchGuard::new(&b);
+        for key in [
+            "cmd+-",
+            "cmd+-",
+            "cmd+-",
+            "cmd+-",
+            "cmd+equal",
+            "cmd+plus",
+            "cmd+0",
+            "cmd+f",
+            "cmd+g",
+            "cmd+shift+g",
+        ] {
+            let action = Action::Key(key.into());
+            guard.check_window(&b, &live, &action).unwrap();
+            guard
+                .check_visual_keyboard(&b, &live, &action, b.window.id, || {
+                    panic!("unexpected AX read")
+                })
+                .unwrap();
+            guard.record(&b, &action);
+        }
+        for key in [
+            "cmd+a",
+            "cmd+c",
+            "cmd+v",
+            "cmd+w",
+            "cmd+shift+f",
+            "Return",
+            "a",
+        ] {
+            let action = Action::Key(key.into());
+            assert!(guard
+                .check_visual_keyboard(&b, &live, &action, b.window.id, || None)
+                .is_err());
+        }
+        let zoom = Action::Key("cmd+-".into());
+        for key_window in [None, Some(99)] {
+            assert!(guard
+                .check_visual_keyboard(&b, &live, &zoom, key_window, || None)
+                .is_err());
+        }
+        live.window.title = Some("Another tab".into());
+        assert!(guard
+            .check_visual_keyboard(&b, &live, &zoom, b.window.id, || None)
+            .is_err());
+        live.window.id = Some(99);
+        assert!(guard.check_window(&b, &live, &zoom).is_err());
+    }
+
+    #[test]
+    fn session_93_selection_typing_return_keep_the_bound_editor_after_reflow() {
+        let (mut live, mut b) = background_tab();
+        let frame = Rect::new(120., 280., 190., 40.);
+        b.visual_focus = Some(Focus::editor_fixture(frame));
+        live.window.title = Some("Updated test tab".into());
+        let mut guard = BatchGuard::new(&b);
+        for (i, action) in [
+            Action::Key("cmd+a".into()),
+            Action::Type("test".into()),
+            Action::Key("Return".into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            guard.check_window(&b, &live, &action).unwrap();
+            let focus = Focus::editor_fixture(frame.offset(0., i as f64 * 25.));
+            guard
+                .check_visual_keyboard(&b, &live, &action, b.window.id, || Some(focus))
+                .unwrap();
+            guard.record(&b, &action);
+        }
+        let send = Action::Key("Return".into());
+        assert!(guard
+            .check_visual_keyboard(&b, &live, &send, b.window.id, || None)
+            .is_err());
+        assert!(guard
+            .check_visual_keyboard(&b, &live, &send, Some(99), || Some(Focus::editor_fixture(
+                frame
+            )))
+            .is_err());
+        live.app.pid = Some(99);
+        assert!(guard.check_window(&b, &live, &send).is_err());
+        assert!(BatchGuard::new(&b).check_window(&b, &live, &send).is_err());
+    }
 
     #[test]
     fn session_89_scroll_does_not_require_a_stationary_ax_leaf() {
@@ -592,6 +750,20 @@ mod tests {
             ScrollAmount::Steps(2),
         );
         assert!(b.visual_points(&outside, stale_leaf).is_err());
+    }
+
+    #[test]
+    fn session_93_pixels_use_the_window_grid_on_a_secondary_display() {
+        let (_, mut b) = targeting_tests::fixture(false, true);
+        b.window.frame = Rect::new(-900., 25., 855., 506.);
+        b.image = Some([1072, 634]);
+        b.elements.clear();
+        let click = Action::Click(Location::Pixel([500, 380]), crate::MouseButton::Left, 1);
+        let points = b.visual_points(&click, |_, _| unreachable!()).unwrap();
+        assert_eq!(points.len(), 1);
+        let point = points[0];
+        assert_eq!(((point.x + 900.) * 2.) as usize, 797);
+        assert_eq!(((point.y - 25.) * 2.) as usize, 606);
     }
 
     #[test]

@@ -30,7 +30,25 @@ pub(crate) struct Plan {
     serial: u64,
 }
 
+/// Enough to identify exactly the acknowledged receiver mosaic without
+/// retaining its full pixel buffer in every screenshot binding.
+pub(crate) struct Reference {
+    generation: Arc<()>,
+    serial: u64,
+    revision: u64,
+    captured_at: Instant,
+}
+
 impl Plan {
+    pub(super) fn reference(&self) -> Reference {
+        Reference {
+            generation: self.generation.clone(),
+            serial: self.serial,
+            revision: self.revision,
+            captured_at: self.captured_at,
+        }
+    }
+
     /// Build click evidence from the same mosaic as the receiver. Normal
     /// plans have no deferred pixels and can borrow the actual frame.
     pub(super) fn observed_pixels(&self) -> std::borrow::Cow<'_, [u8]> {
@@ -222,10 +240,38 @@ impl Matrix {
 
     pub(super) fn pending_at(&self, area: Rect) -> bool {
         area.intersection(self.frame).is_some_and(|clip| {
-            clip.indices(self.cols, self.config.tile).any(|i| {
-                self.dirty.contains(i) && self.tiles[i].diff.bounds.intersection(clip).is_some()
-            })
+            let pitch = self.frame.width * 4;
+            self.sampled_at.is_some()
+                && clip.rows().any(|y| {
+                    clip.line(&self.latest, pitch, y) != clip.line(&self.committed, pitch, y)
+                })
         })
+    }
+
+    /// A remote animation may have marked the entire observation dynamic.
+    /// Require the same delivered frame and local stability before relying
+    /// on a flat button or canvas without contrast at the press point.
+    pub(super) fn stable_reference(
+        &self,
+        view: &Reference,
+        checked: &CheckedPoint,
+        quiet: Option<std::time::Duration>,
+    ) -> bool {
+        self.last_commit == view.serial
+            && Arc::ptr_eq(&self.generation, &view.generation)
+            && Arc::ptr_eq(&self.generation, &checked.generation)
+            && checked
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| p[3] >= 128)
+            && quiet.is_none_or(|quiet| {
+                checked.area.indices(self.cols, self.config.tile).all(|i| {
+                    let tile = &self.tiles[i];
+                    tile.revision <= view.revision && tile.timing.settled(view.captured_at, quiet)
+                })
+            })
     }
 
     pub(super) fn checked_point(&self, area: Rect) -> Option<CheckedPoint> {

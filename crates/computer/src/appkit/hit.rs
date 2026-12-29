@@ -562,14 +562,14 @@ impl super::ClickEvidence {
         window: &WindowInfo,
         points: &[Point],
         watch: &super::observe::Watch,
-        require_detail: bool,
+        check: super::ClickCheck,
     ) -> anyhow::Result<()> {
         backend.check_running()?;
         watch.check_window(window)?;
         match self {
-            Self::Physical(map) => {
+            Self::Physical(map, view) => {
                 for &point in points {
-                    watch.check_bgra(map, window, point, require_detail)?;
+                    watch.check_bgra(map, view, window, point, check)?;
                 }
             }
             Self::Stream(tiles) => {
@@ -586,7 +586,7 @@ impl super::ClickEvidence {
                 watch.check_window(&live.window)?;
                 anyhow::ensure!(
                     live.screenshot.as_ref().is_some_and(|raw| points.iter().all(|&p|
-                        map.unchanged(window, p, raw, require_detail))),
+                        map.unchanged(window, p, raw, check != super::ClickCheck::Direct))),
                     "The target pixels changed or could not be verified. Inspect a fresh app screenshot."
                 );
             }
@@ -619,7 +619,14 @@ pub(crate) fn resolve(
     // its own bounded ancestor chain, never a newly enumerated window tree.
     let stable_pixels = wrapper(&expected.platform_role) && evidence.is_some();
     if let Some((map, watch)) = evidence.filter(|_| stable_pixels) {
-        map.check(backend, app, window, &[point], watch, true)?;
+        map.check(
+            backend,
+            app,
+            window,
+            &[point],
+            watch,
+            super::ClickCheck::Detailed,
+        )?;
     }
     let mut element = local::local_hit(pid, window, point)?
         .ok_or_else(|| anyhow::anyhow!("The original target is no longer exposed."))?;

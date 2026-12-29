@@ -6,6 +6,7 @@ mod output;
 mod spatial;
 mod worker;
 use super::hit::{Events, Focus};
+pub(crate) use spatial::Reference;
 use spatial::{Activity, Matrix, Plan};
 use worker::Worker;
 
@@ -54,6 +55,26 @@ pub(crate) enum Expect {
     Ordinary,
 }
 
+impl Status {
+    fn response_ready(self, elapsed: u64, editor: bool) -> bool {
+        let view = self.presentation;
+        if self.backdrop_only || view.blank {
+            return false;
+        }
+        if editor && !view.content {
+            return elapsed >= 80;
+        }
+        // A focus notification or a highlight by itself says nothing about
+        // a document being ready. Keep watching for a distributed redraw.
+        // With no such evidence, bound the wait for a small local action.
+        if !view.content {
+            return elapsed >= 1350 && !self.moving;
+        }
+        view.changed_at
+            .is_some_and(|at| elapsed.saturating_sub(at) >= QUIET_MS)
+    }
+}
+
 impl Expect {
     fn ready(self, elapsed: u64, status: Option<Status>) -> bool {
         if elapsed < QUIET_MS
@@ -66,11 +87,7 @@ impl Expect {
                 let [cols, rows] = s.largest_span;
                 !s.backdrop_only && s.largest >= MIN_PANEL_TILES && cols >= 4 && rows >= 3
             }),
-            Self::Response => {
-                elapsed >= 300
-                    && (elapsed >= 1350
-                        || status.is_some_and(|s| !s.backdrop_only && s.largest >= MIN_VIEW_TILES))
-            }
+            Self::Response => status.map_or(elapsed >= 1350, |s| s.response_ready(elapsed, false)),
             Self::Ordinary => elapsed >= 300 || status.is_some_and(|s| s.changed),
         }
     }
@@ -270,6 +287,7 @@ pub(crate) struct Watch {
     feedback: ActionState,
     pending: Option<Plan>,
     incremental: bool,
+    refreshed_layout: bool,
 }
 
 #[derive(Default)]
@@ -463,12 +481,6 @@ impl Watch {
         Ok(())
     }
 
-    pub(crate) fn verified(&mut self) {
-        if self.expect == Expect::Response {
-            self.expect = Expect::Ordinary;
-        }
-    }
-
     pub(crate) fn select_changed(
         &mut self,
         original: u64,
@@ -479,14 +491,16 @@ impl Watch {
         let selected = self.wait(original, before, stopped)?;
         self.incremental =
             !self.transition.restored && selected.id == original && selected.window.frame == frame;
+        // A history refresh determines the shape of the next *needed*
+        // image. It must never manufacture a change on a static window.
         let changed = !self.incremental
-            || self.force_keyframe()
             || self
                 .source
                 .as_ref()
                 .and_then(Source::current_samples)
                 .is_none_or(|mut s| {
-                    s.matrix.ready(Instant::now())
+                    !s.delivered
+                        || s.matrix.ready(Instant::now())
                         || (self.expect == Expect::Panel
                             && s.matrix.recovered_since(s.action_revision))
                 });
@@ -522,6 +536,8 @@ impl Watch {
             }
         }
         let mut previous = None;
+        let mut checked_focus = None;
+        let mut editor = false;
         let mut since = Instant::now();
         let until = self.started + DEADLINE;
         loop {
@@ -583,6 +599,20 @@ impl Watch {
                                 || self.source.is_none()
                                 || since.elapsed() >= STARTUP)));
                 let moving = status.is_some_and(|s| s.moving);
+                if self.expect == Expect::Response && !settling && elapsed >= 80 {
+                    if let Some(src) = &self.source {
+                        let revision = src.events.revision();
+                        if src.events.focus_changed_since(self.feedback.cursor)
+                            && checked_focus != Some(revision)
+                        {
+                            checked_focus = Some(revision);
+                            editor = Focus::read(self.pid, &win).is_some_and(|f| {
+                                f.editable
+                                    && self.feedback.focus.is_none_or(|old| !old.same_element(f))
+                            });
+                        }
+                    }
+                }
                 let progress = self.source.as_ref().and_then(|src| {
                     let mut s = src.ready_samples()?;
                     let relevant = s.matrix.changed_since(s.action_revision, s.target);
@@ -597,7 +627,7 @@ impl Watch {
                         s.matrix.recovered_since(s.action_revision),
                         relevant
                             && s.target.map_or_else(
-                                || s.matrix.deadline().is_some(),
+                                || !ready && s.matrix.deadline().is_some(),
                                 |area| s.matrix.needs_context(area),
                             ),
                     ))
@@ -613,16 +643,15 @@ impl Watch {
                                     && s.largest < MIN_VIEW_TILES
                             })
                     } else if let Some((due, event, recovered, pending)) = progress {
-                        due || (event && elapsed >= 80 && !pending)
-                            || (recovered && elapsed >= QUIET_MS && !pending)
-                            || elapsed
-                                >= if pending {
-                                    1050
-                                } else if self.expect == Expect::Response {
-                                    500
-                                } else {
-                                    300
-                                }
+                        if self.expect == Expect::Response {
+                            status.is_some_and(|s| s.response_ready(elapsed, editor))
+                                && !pending
+                                && (due || event || recovered || elapsed >= 1350)
+                        } else {
+                            due || (event && elapsed >= 80 && !pending)
+                                || (recovered && elapsed >= QUIET_MS && !pending)
+                                || elapsed >= if pending { 1050 } else { 300 }
+                        }
                     } else {
                         self.expect.ready(elapsed, status)
                     };
@@ -753,8 +782,27 @@ impl Watch {
         if retry {
             return Ok(false);
         }
-        let mut state = self.source.as_ref().and_then(Source::ready_samples);
+        let mut state = self
+            .source
+            .as_ref()
+            .and_then(|src| src.current_samples().or_else(|| src.ready_samples()));
         self.confirm_pixels(selected, captured, current.as_ref(), state.as_deref())?;
+        // Resize/PNG encoding runs concurrently with the diff worker. If a
+        // new layout replaced the chosen one, discard the uncommitted PNG
+        // once. Reuse the original deadline, baseline and input receipt.
+        if !self.refreshed_layout
+            && self.pending.is_some()
+            && selected.id == original
+            && !self.transition.restored
+            && self.expect == Expect::Response
+            && state
+                .as_ref()
+                .is_some_and(|s| s.grid.layout_changed_during_capture())
+        {
+            self.refreshed_layout = true;
+            self.pending = None;
+            return Ok(false);
+        }
         // The coarse grid includes deferred areas. Only the delivered
         // mosaic may authorize points in a partial image.
         if self.pending.as_ref().is_none_or(|plan| plan.keyframe) {
@@ -828,6 +876,7 @@ mod tests {
             feedback: Default::default(),
             pending: None,
             incremental: false,
+            refreshed_layout: false,
         }
     }
 
@@ -1183,6 +1232,82 @@ mod tests {
         async fn before_observe(&self, _: bool) -> Result<Box<dyn Send>> {
             unreachable!()
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[ignore = "requires the isolated HuskTileFixture and Screen Recording"]
+    async fn live_tab_loading() -> Result<()> {
+        use crate::ui::{Action, Location};
+        let number = |key| std::env::var(key).unwrap().parse::<u64>().unwrap();
+        assert_eq!(std::env::var("HUSK_TEST_PANEL_APP")?, "HuskTileFixture");
+        let mode = std::env::var("HUSK_TEST_OBSERVE")?;
+        assert!(matches!(mode.as_str(), "auto" | "screenshot"));
+        let pid = number("HUSK_TEST_PID") as u32;
+        let original = number("HUSK_TEST_PARENT_ID");
+        let window = sheet::stack(pid)
+            .into_iter()
+            .find(|w| w.id == Some(original))
+            .unwrap();
+        assert_eq!(window.title.as_deref(), Some("Husk Observer Test"));
+        let session = Arc::new(Session::default());
+        let start = || session.start(pid, &window, Some(Arc::new(Approved)), None, None);
+        let mut first = start()?;
+        first.prepare_first_view(|| false)?;
+        let (_, size, _) = first.keyframe()?.expect("initial window image");
+        first.park(Some(1));
+        session.acknowledge(1);
+
+        let mut before = sheet::baseline(pid, original).unwrap();
+        before.background = Some(crate::appkit::background::Target::begin(pid, original)?);
+        let mut watch = start()?;
+        watch.prepare(|| false)?;
+        assert!(watch.resumed);
+        let x = number("HUSK_TEST_CLICK_X") as f64 / 10_000.;
+        let y = number("HUSK_TEST_CLICK_Y") as f64 / 10_000.;
+        let frame = window.frame;
+        let at = Point::new(
+            frame.min_x() + x * frame.size.width,
+            frame.min_y() + y * frame.size.height,
+        );
+        let pixel = [(x * size[0] as f64) as i32, (y * size[1] as f64) as i32];
+        let action = Action::Click(Location::Pixel(pixel), crate::MouseButton::Left, 1);
+        watch.arm_action(Expect::Response, &action, Some(at))?;
+        // Only the fixture activates its tab. The first frame replaces the
+        // viewport with a loading placeholder while showing a selected tab.
+        std::fs::File::create_new(std::env::var("HUSK_TEST_TRIGGER")?)?;
+        if mode == "auto" {
+            assert!(watch.select_changed(original, &before, || false)?);
+        }
+        let mut attempts = 0;
+        let (png, elapsed) = loop {
+            attempts += 1;
+            assert!(attempts <= 2, "repeated layout refresh");
+            let mut selected = watch.wait(original, &before, || false)?;
+            let elapsed = watch.started.elapsed();
+            assert_eq!(selected.id, original);
+            let (png, _, _) = watch.encode(&selected)?.expect("returned stream image");
+            let captured = selected.window.clone();
+            if watch.confirm(original, &before, &mut selected, &captured)? {
+                break (png, elapsed);
+            }
+        };
+        before.check_background()?;
+        // Decode only the returned bytes. A fresh read here would hide a
+        // placeholder selected before the document arrived during encoding.
+        let output = image::load_from_memory(&png)?.into_rgb8();
+        if mode == "screenshot" {
+            assert_eq!(output.dimensions(), (size[0], size[1]));
+        }
+        let cells = output
+            .pixels()
+            .filter(|p| p[0] < 60 && p[1] > 130 && p[2] < 115)
+            .count();
+        assert!(
+            cells > 256,
+            "{mode} returned a loading view after {elapsed:?}, missing completed document"
+        );
+        println!("{mode} selected completed content at {elapsed:?}, confirmed after {:?}, encodes={attempts}",watch.started.elapsed());
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

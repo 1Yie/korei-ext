@@ -168,7 +168,9 @@ impl SkyLight {
         }
         if let Some(current) = state.current.as_mut() {
             if current.pid == pid && current.psn == psn {
-                if current.window_id != window_id || refocus {
+                if current.needs_activation {
+                    current.activate(window_id)?;
+                } else if current.window_id != window_id || refocus {
                     // A separately observed popup can have its own window ID.
                     // Change the key window without deactivating the whole app.
                     current.key_window(window_id)?;
@@ -180,14 +182,13 @@ impl SkyLight {
         let mut guard = FocusGuard {
             post_record: post,
             relinquished: false,
+            needs_activation: false,
             front_process: self.front_process,
             pid,
             psn,
             window_id,
         };
-        guard.post(&activation_record(window_id, true))?;
-        thread::sleep(FOCUS_SETTLE);
-        guard.key_window(window_id)?;
+        guard.activate(window_id)?;
         state.current = Some(guard);
         Ok(())
     }
@@ -239,6 +240,21 @@ struct FocusState {
 }
 
 impl BackgroundFocus {
+    // computer-use-rs can open its own focus interval for a Command
+    // shortcut. Its guard deactivates the process on drop even if AX still
+    // names the same window. Reestablish our lease on the next approved
+    // press, after the window is verified, never by replaying the key.
+    pub(super) fn menu_finished(&self, input: InputTarget<'_>) {
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(current) = &mut state.current {
+            if input.app.pid == Some(current.pid as u32)
+                && input.window.and_then(|w| w.id) == Some(u64::from(current.window_id))
+            {
+                current.needs_activation = true;
+            }
+        }
+    }
+
     /// Stop and turn teardown may race. Neither may reactivate an old turn.
     pub fn finish(&self) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -291,6 +307,7 @@ impl BackgroundFocus {
 struct FocusGuard {
     post_record: PostEventRecord,
     relinquished: bool,
+    needs_activation: bool,
     front_process: Option<FrontProcess>,
     pid: i32,
     psn: Psn,
@@ -298,6 +315,14 @@ struct FocusGuard {
 }
 
 impl FocusGuard {
+    fn activate(&mut self, id: u32) -> Result<()> {
+        self.post(&activation_record(id, true))?;
+        thread::sleep(FOCUS_SETTLE);
+        self.key_window(id)?;
+        self.needs_activation = false;
+        Ok(())
+    }
+
     fn key_window(&mut self, id: u32) -> Result<()> {
         for record in key_window_records(id) {
             self.post(&record)?;
@@ -551,14 +576,50 @@ impl KeyboardTarget<'_> {
         };
         let pid = target_pid(self.input.app)? as u32;
         let window = target_window(self.input)?;
-        if super::hit::Focus::read(pid, window) != Some(expected)
-            || !expected.unobscured(pid, window)
+        if !super::hit::Focus::read(pid, window)
+            .is_some_and(|live| live.same_destination(expected) && live.unobscured(pid, window))
         {
             return Err(computer_use::Error::Platform(
                 "The focused control changed. Input stopped.".into(),
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn check_window_command(
+        &self,
+        expected: Option<super::hit::Focus>,
+        document: Option<usize>,
+    ) -> Result<()> {
+        let pid = target_pid(self.input.app)? as u32;
+        let window = target_window(self.input)?;
+        if let Some(bound) = document {
+            let current =
+                super::hit::Focus::browser_document(&self.input.app.name, pid, window, None);
+            if current.is_some_and(|doc| doc != bound) {
+                return Err(computer_use::Error::Platform(
+                    "The bound browser document changed. Shortcut stopped.".into(),
+                ));
+            }
+        }
+        let stack = super::sheet::stack(pid);
+        let live = stack
+            .iter()
+            .find(|w| w.id == window.id && w.frame == window.frame)
+            .ok_or_else(|| {
+                computer_use::Error::Platform("The bound browser window moved or closed.".into())
+            })?;
+        if live.title == window.title {
+            return Ok(());
+        }
+        // A page can change its title while the same editor stays focused.
+        // Without a stable control, a changed title may mean another tab.
+        if expected.is_some() {
+            return self.check_visual_focus(expected);
+        }
+        Err(computer_use::Error::Platform(
+            "The bound browser window changed before the shortcut. Input stopped.".into(),
+        ))
     }
 
     pub(super) fn check_focus(&self) -> Result<()> {
@@ -580,7 +641,6 @@ impl KeyboardTarget<'_> {
 pub(super) fn keyboard_target<'a>(
     scope: &BackgroundFocus,
     mut target: InputTarget<'a>,
-    menu_shortcut: bool,
 ) -> Result<KeyboardTarget<'a>> {
     let (window, foreground) = if target.delivery == Delivery::Global {
         let counts = hardware_input();
@@ -599,9 +659,7 @@ pub(super) fn keyboard_target<'a>(
     } else {
         (u64::from(target_window_id(target_window(target)?)?), None)
     };
-    if menu_shortcut {
-        scope.select(None);
-    } else if target.delivery == Delivery::FocusedBackground {
+    if target.delivery == Delivery::FocusedBackground {
         scope.before_press(target.app, target_window(target)?)?;
     }
     // Even in global mode direct keys to the verified foreground PID. The
@@ -1095,6 +1153,51 @@ mod tests {
     }
 
     #[test]
+    fn a_background_menu_shortcut_invalidates_only_its_own_lease() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static POSTED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn lookup(_: i32, _: *mut Psn) -> i32 {
+            0
+        }
+        unsafe extern "C" fn post(_: *const u8, _: *const u8) -> i32 {
+            POSTED.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        let sky = SkyLight {
+            post_event_record: Some(post),
+            process_for_pid: Some(lookup),
+            set_window_location: None,
+            front_process: None,
+        };
+        let turn = BackgroundFocus::default();
+        let app = AppInfo::new("Google Chrome").with_pid(42);
+        let menu = |id| {
+            turn.menu_finished(InputTarget {
+                app: &app,
+                window: Some(&WindowInfo::new(
+                    Some(id),
+                    None,
+                    Rect::new(10., 20., 300., 200.),
+                )),
+                delivery: Delivery::Background,
+            })
+        };
+        sky.focus(&turn, 42, 99, false).unwrap();
+        menu(100);
+        sky.focus(&turn, 42, 99, false).unwrap();
+        assert_eq!(POSTED.load(Ordering::SeqCst), 3);
+        menu(99);
+        assert_eq!(POSTED.load(Ordering::SeqCst), 3);
+        sky.focus(&turn, 42, 99, false).unwrap();
+        sky.focus(&turn, 42, 99, false).unwrap();
+        assert_eq!(POSTED.load(Ordering::SeqCst), 6);
+        turn.finish();
+        menu(99);
+        assert!(sky.focus(&turn, 42, 99, false).is_err());
+        assert_eq!(POSTED.load(Ordering::SeqCst), 7);
+    }
+
+    #[test]
     fn relinquishing_focus_never_deactivates_a_user_owned_window() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static POSTED: AtomicUsize = AtomicUsize::new(0);
@@ -1109,6 +1212,7 @@ mod tests {
         let guard = |psn| FocusGuard {
             post_record: post,
             relinquished: false,
+            needs_activation: false,
             front_process: Some(front),
             pid: 42,
             psn,

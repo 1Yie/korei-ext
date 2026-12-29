@@ -263,6 +263,22 @@ fn a_ready_sidebar_cannot_hide_a_pending_control() {
 }
 
 #[test]
+fn session_93_unrelated_changes_in_one_tile_do_not_cover_the_click() {
+    let mut s = Fixture::new(128, 64, Config::default());
+    let area = rect(24, 24, 14, 14);
+    s.paint(rect(15, 26, 4, 4), 96);
+    s.paint(rect(43, 26, 4, 4), 96);
+    s.sample(1, None);
+    // The union of these changes crosses the point, but the entire press
+    // neighbourhood still exactly matches what the receiver saw.
+    let checked = s.matrix.checked_point(area).expect("unchanged target");
+    s.paint(rect(30, 26, 1, 1), 96);
+    s.sample(2, None);
+    assert!(s.matrix.checked_point(area).is_none());
+    assert!(!s.matrix.still_matches(&checked));
+}
+
+#[test]
 fn target_evidence_is_local_and_expires_on_change_or_stream_reset() {
     let mut s = Fixture::new(512, 128, Config::default());
     let area = rect(18, 20, 14, 14);

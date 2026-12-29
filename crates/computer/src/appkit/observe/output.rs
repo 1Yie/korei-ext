@@ -120,7 +120,7 @@ fn paint(plan: &Plan, info: &mut serde_json::Value) -> Result<Vec<u8>> {
 impl Watch {
     pub(crate) fn arm_action(
         &mut self,
-        expect: Expect,
+        mut expect: Expect,
         action: &crate::ui::Action,
         point: Option<Point>,
     ) -> Result<()> {
@@ -142,7 +142,15 @@ impl Watch {
                 if activity == Activity::Scroll {
                     area
                 } else {
-                    super::super::hit::bounds_at(self.pid, &self.window, p).unwrap_or(area)
+                    match super::super::hit::bounds_at(self.pid, &self.window, p) {
+                        Some((bounds, local)) => {
+                            if local && expect == Expect::Response {
+                                expect = Expect::Ordinary;
+                            }
+                            bounds
+                        }
+                        None => area,
+                    }
                 }
             })
         };
@@ -205,42 +213,31 @@ impl Watch {
             &plan.observed_pixels(),
             [plan.width, plan.height],
         )?;
-        Some(super::super::ClickEvidence::Physical(map))
+        Some(super::super::ClickEvidence::Physical(map, plan.reference()))
     }
 
     pub(crate) fn check_bgra(
         &self,
         map: &super::super::patch::PixelMap,
+        view: &Reference,
         window: &WindowInfo,
         point: Point,
-        require_detail: bool,
+        check: super::super::ClickCheck,
     ) -> Result<()> {
         self.check_window(window)?;
-        let valid =
-            self.source
-                .as_ref()
-                .and_then(Source::current_samples)
-                .is_some_and(|mut s| {
-                    let area = physical(
-                        window,
-                        s.size,
-                        computer_use::Rect::new(point.x - 7., point.y - 7., 14., 14.),
-                    );
-                    let Some(checked) = area.and_then(|r| s.matrix.checked_point(r)) else {
-                        return false;
-                    };
-                    if !s.matrix.pixels().is_some_and(|p| {
-                        map.matches_bgra(window, point, &p, s.size, require_detail)
-                    }) {
-                        return false;
-                    }
-                    s.checked.push(checked);
-                    true
-                });
+        let valid = self
+            .source
+            .as_ref()
+            .and_then(Source::current_samples)
+            .map(|mut s| s.verify_point(map, view, window, point, check));
         self.grant.check()?;
         ensure!(
-            valid,
-            "stale_target: visual target changed or is obscured. No input sent."
+            valid.is_some(),
+            "stale_target: no current window frame to verify the press. No input sent."
+        );
+        ensure!(
+            valid == Some(true),
+            "stale_target: the press area changed or lacks visible evidence. No input sent."
         );
         Ok(())
     }
@@ -297,6 +294,7 @@ impl Watch {
                 && !source.events.invalidated_since(self.feedback.cursor)
                 && source.current_samples().is_some_and(|s| {
                     s.armed
+                        && s.delivered
                         && s.matrix.revision() == s.action_revision
                         && s.matrix.deadline().is_none()
                 })
@@ -416,6 +414,48 @@ impl Source {
 }
 
 impl Samples {
+    fn verify_point(
+        &mut self,
+        map: &super::super::patch::PixelMap,
+        view: &Reference,
+        window: &WindowInfo,
+        point: Point,
+        check: super::super::ClickCheck,
+    ) -> bool {
+        use super::super::ClickCheck;
+        if !map.covers(window, point, self.size) {
+            return false;
+        }
+        let area = physical(
+            window,
+            self.size,
+            computer_use::Rect::new(point.x - 7., point.y - 7., 14., 14.),
+        );
+        let Some(checked) = area.and_then(|r| self.matrix.checked_point(r)) else {
+            return false;
+        };
+        // Commit identifies the pixels the model actually received. An
+        // interrupted stream must still pass the original binding's local
+        // fingerprints. A delegated or post-mutation hit always needs detail.
+        let exact = match check {
+            ClickCheck::Direct => self.matrix.stable_reference(view, &checked, None),
+            ClickCheck::Dynamic => {
+                self.matrix
+                    .stable_reference(view, &checked, Some(Duration::from_millis(QUIET_MS)))
+            }
+            ClickCheck::Detailed => false,
+        };
+        if !exact
+            && !self.matrix.pixels().is_some_and(|p| {
+                map.matches_bgra(window, point, &p, self.size, check != ClickCheck::Direct)
+            })
+        {
+            return false;
+        }
+        self.checked.push(checked);
+        true
+    }
+
     pub(super) fn target(&mut self, window: &WindowInfo, action: &ActionState) {
         self.target = action.bounds.and_then(|r| physical(window, self.size, r));
         self.matrix.begin_input();
@@ -453,6 +493,162 @@ fn append_focus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Replay only synthetic AppKit views. This exercises the real preview,
+    // diff, selection and PNG paths even on a locked test machine.
+    #[test]
+    #[ignore = "scripts/check-window-observer.py --render-loading"]
+    fn rendered_tab_loading() -> Result<()> {
+        let dir = std::path::PathBuf::from(std::env::var("HUSK_TEST_RENDER_DIR")?);
+        let load = |name: &str| -> Result<_> {
+            let mut image = image::load_from_memory(&std::fs::read(dir.join(name))?)?.into_rgba8();
+            for pixel in image.pixels_mut() {
+                pixel.0.swap(0, 2);
+            }
+            Ok(image)
+        };
+        let initial = load("initial.png")?;
+        let loading = load("loading.png")?;
+        let presented = load("presented.png")?;
+        let size = [initial.width() as usize, initial.height() as usize];
+        assert_eq!(initial.dimensions(), loading.dimensions());
+        assert_eq!(initial.dimensions(), presented.dimensions());
+        let frame = computer_use::Rect::new(0., 0., 960., 540.);
+        let window = WindowInfo::new(Some(93), None, frame);
+        let (w, h) = dimensions(&window);
+        let mut preview = vec![0; w * h * 4];
+        let at = Instant::now();
+        let mut grid = Grid::new(w, h);
+        let mut matrix = Matrix::new(size[0], size[1], spatial::Config::default());
+        let sample =
+            |grid: &mut Grid, matrix: &mut Matrix, ms, image: &RgbaImage, preview: &mut [u8]| {
+                assert!(matrix.sample(image, size[0] * 4, None, at + Duration::from_millis(ms)));
+                worker::summarize(image, size[0] * 4, size, [w, h], preview);
+                grid.sample(preview, w * 4, ms);
+            };
+        sample(&mut grid, &mut matrix, 0, &initial, &mut preview);
+        let base = matrix.plan(at, true, None).unwrap();
+        assert!(matrix.commit(&base, at));
+        grid.reset();
+        matrix.begin_input();
+        sample(&mut grid, &mut matrix, 20, &loading, &mut preview);
+        assert!(matrix.response_ready(at + Duration::from_millis(97)));
+        for ms in [97, 300, 749] {
+            let status = grid.status(ms);
+            assert!(
+                !status.response_ready(ms, false),
+                "loading frame: {status:?}"
+            );
+        }
+        grid.begin_capture(93, frame, 97);
+        sample(&mut grid, &mut matrix, 750, &presented, &mut preview);
+        assert!(grid.layout_changed_during_capture());
+        let ready = 750 + QUIET_MS;
+        let status = grid.status(ready);
+        assert!(
+            status.response_ready(ready, false),
+            "completed frame: {status:?}"
+        );
+        let due = at + Duration::from_millis(ready);
+        assert!(matrix.response_ready(due));
+        for full in [false, true] {
+            let plan = matrix.plan(due, full, None).unwrap();
+            let mut info = json!({});
+            let png = paint(&plan, &mut info)?;
+            let out = image::load_from_memory(&png)?.into_rgb8();
+            assert!(
+                out.pixels()
+                    .filter(|p| p[0] < 60 && p[1] > 130 && p[2] < 115)
+                    .count()
+                    > 256
+            );
+            println!(
+                "full_requested={full}, selected_at={ready}ms (simulated), bytes={}, view={}",
+                png.len(),
+                info["view"]
+            );
+            if full {
+                assert!(matrix.commit(&plan, due));
+            }
+        }
+        // A no-op after the large tab replacement emits nothing. A small
+        // edit in the new document should now be just one crop.
+        let later = due + Duration::from_millis(200);
+        assert!(matrix.sample(&presented, size[0] * 4, None, later));
+        assert!(matrix.plan(later, false, None).is_none());
+        matrix.begin_input();
+        let mut edit = presented.clone();
+        for row in 100..130 {
+            for column in 300..348 {
+                edit.get_pixel_mut(column, row).0 = [220, 60, 15, 255];
+            }
+        }
+        assert!(matrix.sample(&edit, size[0] * 4, None, later));
+        let end = later + Duration::from_millis(150);
+        for full in [false, true] {
+            let plan = matrix.plan(end, full, None).unwrap();
+            assert_eq!(plan.keyframe, full);
+            assert_eq!(plan.regions.len(), 1);
+            let mut info = json!({});
+            let png = paint(&plan, &mut info)?;
+            println!(
+                "local change: view={}, bytes={}, changed_pixels={}",
+                info["view"],
+                png.len(),
+                plan.changed_pixels
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_93_dynamic_window_can_have_a_stable_canvas_point() {
+        use crate::appkit::{patch::PixelMap, ClickCheck};
+        let window = WindowInfo::new(
+            Some(93),
+            None,
+            computer_use::Rect::new(-900., 25., 855., 506.),
+        );
+        // The model addresses the scaled full-window PNG, including for a
+        // packed delta. The stream uses 2x pixels on a secondary display.
+        let point = Point::new(-900. + 500. * 855. / 1072., 25. + 380. * 506. / 634.);
+        let mut s = Samples::new(256, 152);
+        s.size = [1710, 1012];
+        s.matrix = Matrix::new(1710, 1012, spatial::Config::default());
+        let mut frame = vec![255; 1710 * 1012 * 4];
+        let start = Instant::now();
+        let quiet = start + Duration::from_millis(250);
+        assert!(s.matrix.sample(&frame, 1710 * 4, None, start));
+        let plan = s.matrix.plan(start, true, None).unwrap();
+        let view = plan.reference();
+        let map = PixelMap::from_bgra(&window, &plan.pixels, s.size).unwrap();
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
+        assert!(s.matrix.commit(&plan, start));
+        frame[0] = 0;
+        assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
+        assert!(!s
+            .matrix
+            .settled_at_capture(&plan, Duration::from_millis(QUIET_MS)));
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Detailed));
+        let mut other = window.clone();
+        other.id = Some(94);
+        assert!(!s.verify_point(&map, &view, &other, point, ClickCheck::Dynamic));
+        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
+        let checked = s.checked.pop().unwrap();
+        assert!(s.matrix.still_matches(&checked));
+        // One physical pixel at this very point changes before dispatch.
+        frame[(606 * 1710 + 797) * 4] = 0;
+        assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
+        assert!(!s.matrix.still_matches(&checked));
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Direct));
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
+        frame[(606 * 1710 + 797) * 4] = 255;
+        assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
+        s.matrix.invalidate();
+        assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
+    }
 
     #[test]
     fn only_a_scroll_with_observed_unchanged_pixels_gets_a_hint() {

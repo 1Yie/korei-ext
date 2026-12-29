@@ -122,6 +122,7 @@ fn rebind_click(binding: &mut Arc<Binding>, state: &AppState, action: &mut Actio
         dynamic: binding.dynamic,
         click_evidence: binding.click_evidence.clone(),
         visual_focus: binding.visual_focus,
+        browser_document: binding.browser_document,
         truncated: false,
     });
     Ok(())
@@ -151,7 +152,7 @@ pub(super) fn prepare(
     let app = format!("pid:{}", b.pid);
     c.get_app_state(&app, &window_options(b).include_tree(false))?;
     let state = c.state(&app).ok_or_else(stale)?;
-    b.check_window(state, guard.mutated)?;
+    guard.check_window(b, state, action)?;
     crate::appkit::sheet::check_unblocked(b.pid, b.window.id)?;
     c.backend().check_running()?;
     let focus = &c.backend().focus;

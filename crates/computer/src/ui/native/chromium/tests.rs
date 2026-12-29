@@ -45,6 +45,7 @@ fn bind(state: &AppState, pixel: bool) -> Arc<Binding> {
         truncated: state.truncated,
         click_evidence: None,
         visual_focus: None,
+        browser_document: None,
         elements: state.elements.iter().map(Identity::from).collect(),
     })
 }

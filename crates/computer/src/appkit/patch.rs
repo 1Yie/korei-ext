@@ -142,6 +142,15 @@ impl PixelMap {
             .is_some_and(|image| self.compare(window, point, image, require_detail))
     }
 
+    pub(super) fn covers(&self, window: &WindowInfo, point: Point, size: [usize; 2]) -> bool {
+        window.id == Some(self.id)
+            && window.frame == self.frame
+            && self.frame.contains(point)
+            && point.x < self.frame.max_x()
+            && point.y < self.frame.max_y()
+            && size == self.size
+    }
+
     fn compare(
         &self,
         window: &WindowInfo,
@@ -149,12 +158,7 @@ impl PixelMap {
         image: Pixels<'_>,
         require_detail: bool,
     ) -> bool {
-        if window.id != Some(self.id)
-            || window.frame != self.frame
-            || !self.frame.contains(point)
-            || image.size != self.size
-            || image.layout != self.layout
-        {
+        if !self.covers(window, point, image.size) || image.layout != self.layout {
             return false;
         }
         let [w, h] = self.size;

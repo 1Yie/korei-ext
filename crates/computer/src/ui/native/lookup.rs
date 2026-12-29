@@ -113,6 +113,8 @@ pub(super) fn resolve<B: computer_use::Backend>(
                     click_evidence: None,
                     #[cfg(target_os = "macos")]
                     visual_focus: None,
+                    #[cfg(target_os = "macos")]
+                    browser_document: None,
                     elements: state.elements.iter().map(Identity::from).collect(),
                     image: None,
                     dynamic: false,

@@ -20,6 +20,24 @@ pub(super) struct Worker {
     task: Option<std::thread::JoinHandle<()>>,
 }
 
+// One shared, bounded preview for transition detection and local checks.
+pub(super) fn summarize(
+    bgra: &[u8],
+    stride: usize,
+    [width, height]: [usize; 2],
+    [w, h]: [usize; 2],
+    preview: &mut [u8],
+) {
+    for y in 0..h {
+        let line = (2 * y + 1) * height / (2 * h) * stride;
+        for x in 0..w {
+            let i = line + (2 * x + 1) * width / (2 * w) * 4;
+            let j = (y * w + x) * 4;
+            preview[j..j + 4].copy_from_slice(&bgra[i..i + 4]);
+        }
+    }
+}
+
 impl Worker {
     pub(super) fn start(
         shared: &Arc<Shared>,
@@ -111,16 +129,7 @@ impl Worker {
                                 state.last = Some(frame.tick);
                                 return;
                             }
-                            // Retain the existing small signature for scrim detection
-                            // and revalidation of anonymous click targets only.
-                            for y in 0..h {
-                                let line = (2 * y + 1) * height / (2 * h) * stride;
-                                for x in 0..w {
-                                    let i = line + (2 * x + 1) * width / (2 * w) * 4;
-                                    let j = (y * w + x) * 4;
-                                    preview[j..j + 4].copy_from_slice(&bgra[i..i + 4]);
-                                }
-                            }
+                            summarize(bgra, stride, [width, height], [w, h], &mut preview);
                             state.sample(&preview, w * 4, frame.tick);
                         }) {
                             state.matrix.invalidate();
@@ -174,9 +183,14 @@ impl Worker {
             if slot.closed {
                 return false;
             }
-            // Dirty metadata is relative to the preceding delivered frame.
-            // Losing it invalidates outstanding output and forces a keyframe.
-            frame.reset |= slot.pending.is_some();
+            // Dirty hints are relative to the previous native sample.
+            // Coalescing drops hints, not the acknowledged window. Rescan
+            // all physical tiles against the live matrix. Only an actual
+            // source reset invalidates the generation and delivery baseline.
+            if let Some(previous) = &slot.pending {
+                frame.dirty.clear();
+                frame.reset |= previous.reset;
+            }
             slot.submitted = Some(frame.tick);
             slot.pending = Some(frame);
             queue.1.notify_one();
@@ -213,7 +227,14 @@ mod tests {
         let send = worker.sender();
         let marker = Arc::new(());
         for tick in 1..=1024 {
-            assert!(send(stream::tracked_sample(tick, marker.clone())));
+            let mut frame = stream::tracked_sample(tick, marker.clone());
+            frame.dirty.push(spatial::Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            });
+            assert!(send(frame));
             assert_eq!(Arc::strong_count(&marker), 2);
         }
         {
@@ -221,12 +242,31 @@ mod tests {
             let last = queue.pending.as_ref().unwrap();
             assert_eq!(last.tick, 1024);
             assert!(
-                last.reset,
-                "skipping dirty hints must force resynchronization"
+                last.dirty.is_empty(),
+                "skipped hints require a full comparison"
+            );
+            assert!(
+                !last.reset,
+                "coalescing must preserve the delivered reference"
             );
         }
+        let mut reset = stream::tracked_sample(1025, marker.clone());
+        reset.reset = true;
+        assert!(send(reset));
+        assert!(send(stream::tracked_sample(1026, marker.clone())));
+        assert!(
+            worker
+                .queue
+                .0
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .reset
+        );
         drop(worker);
-        assert!(!send(stream::tracked_sample(1025, marker.clone())));
+        assert!(!send(stream::tracked_sample(1027, marker.clone())));
         assert_eq!(Arc::strong_count(&marker), 1);
     }
 

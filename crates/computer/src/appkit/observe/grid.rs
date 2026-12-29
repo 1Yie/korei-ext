@@ -182,6 +182,17 @@ pub(super) struct Status {
     /// Bounding box of the current largest component, in columns and rows.
     pub(super) largest_span: [usize; 2],
     pub(super) first_ms: Option<u64>,
+    pub(super) presentation: Presentation,
+}
+
+/// A pressed control and an empty viewport can both settle long before the
+/// response is drawn. Use the existing coarse features, independent of the
+/// per-tile delivery clocks. This is a readiness hint, never success evidence.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Presentation {
+    pub(super) blank: bool,
+    pub(super) content: bool,
+    pub(super) changed_at: Option<u64>,
 }
 
 // The most recent recoveries also identify tiny recurring regions whose
@@ -253,6 +264,8 @@ pub(super) struct Grid {
     cols: usize,
     tiles: Vec<Tile>,
     pending: Option<TileMap>,
+    presentation: Presentation,
+    captured_layout: Option<u64>,
     queue: Vec<u16>,
     details: Vec<Detail>,
     recoveries: VecDeque<Recovery>,
@@ -278,6 +291,8 @@ impl Grid {
             cols,
             tiles: vec![Tile::default(); len],
             pending: None,
+            presentation: Presentation::default(),
+            captured_layout: None,
             queue: Vec::with_capacity(len),
             details: Vec::with_capacity(DETAIL_LIMIT),
             recoveries: VecDeque::with_capacity(HISTORY),
@@ -299,6 +314,8 @@ impl Grid {
             *tile = Tile::new(tile.previous);
         }
         self.pending = None;
+        self.presentation = Presentation::default();
+        self.captured_layout = None;
         self.sampled_at = None;
         self.first_ms = None;
         self.last_move = None;
@@ -318,6 +335,7 @@ impl Grid {
     }
 
     pub(super) fn begin_capture(&mut self, id: u64, frame: Rect, ms: u64) {
+        self.captured_layout = self.presentation.changed_at;
         self.pending = self.initialized.then(|| TileMap {
             id,
             frame,
@@ -332,6 +350,10 @@ impl Grid {
                 })
                 .collect(),
         });
+    }
+
+    pub(super) fn layout_changed_during_capture(&self) -> bool {
+        self.pending.is_some() && self.captured_layout != self.presentation.changed_at
     }
 
     pub(super) fn finish_capture(&mut self) -> Option<TileMap> {
@@ -353,6 +375,7 @@ impl Grid {
             largest: self.largest,
             largest_span: self.largest_span,
             first_ms: self.first_ms,
+            presentation: self.presentation,
         }
     }
 
@@ -433,8 +456,20 @@ impl Grid {
         let mut moving = false;
         let mut largest_cycle = 0;
         let mut largest_moving = false;
+        let mut changed = 0;
+        let mut moved = 0;
+        let mut textured = 0;
+        let mut rows = [0u8; 32];
         for start in 0..self.tiles.len() {
             let tile = &self.tiles[start];
+            moved += usize::from(tile.moved);
+            if tile.changed {
+                changed += 1;
+                if tile.previous.0[7] >= ACTIVITY {
+                    textured += 1;
+                    rows[start / self.cols] += 1;
+                }
+            }
             if tile.visited || !(tile.changed || tile.moved) {
                 continue;
             }
@@ -484,6 +519,23 @@ impl Grid {
                 moving = true;
             }
         }
+        // Ignore a small spinner, focus ring or caret even on a large
+        // uniform fill. Text or controls distributed across the changed
+        // surface can settle independently of such animation.
+        let threshold = (self.tiles.len() / 48).max(8);
+        // A single rectangular border crossing many rows and columns
+        // cannot substitute for detail inside the viewport.
+        let content = textured >= threshold && rows.iter().filter(|&&n| n >= 3).count() >= 3;
+        let blank = changed * 6 >= self.tiles.len() && (!content || textured * 16 < changed);
+        if moved >= threshold
+            || self.presentation.content != content
+            || self.presentation.blank != blank
+        {
+            self.presentation.changed_at = Some(ms);
+        }
+        self.presentation.content = content;
+        self.presentation.blank = blank;
+
         // A separate video or pulse must not reset a settled panel's timer.
         if largest == 0 {
             self.largest_move = None;
@@ -609,6 +661,44 @@ mod tests {
 
     fn gray(c: u8) -> Vec<u8> {
         draw(1, 1, |_, _| c)
+    }
+
+    #[test]
+    fn session_93_response_ignores_highlight_and_loading_then_accepts_stable_text() {
+        let mut grid = Grid::new(128, 96);
+        let draw_page = |phase, pulse| {
+            draw(16, 12, |x, y| match (x, y) {
+                (0..=12, 0..=7) if phase > 0 => 20,
+                (20..=119, 10..=95) if phase == 2 => 255,
+                (20..=119, 10..=95) if phase == 3 => {
+                    if y % 6 == 0 {
+                        10
+                    } else {
+                        255
+                    }
+                }
+                (120..=127, 64..=71) => pulse,
+                _ => 140,
+            })
+        };
+        grid.sample(&draw_page(0, 0), 512, 0);
+        grid.reset();
+        grid.sample(&draw_page(1, 0), 512, 15);
+        assert!(!grid.status(300).response_ready(300, false));
+        assert!(grid.status(100).response_ready(100, true));
+        grid.sample(&draw_page(2, 0), 512, 70);
+        assert!(!grid.status(1500).response_ready(1500, true));
+        grid.begin_capture(93, Rect::new(0., 0., 128., 96.), 200);
+        grid.sample(&draw_page(2, 180), 512, 330);
+        assert!(!grid.layout_changed_during_capture());
+        grid.sample(&draw_page(3, 180), 512, 750);
+        assert!(grid.layout_changed_during_capture());
+        assert!(!grid.status(800).response_ready(800, false));
+        grid.sample(&draw_page(3, 90), 512, 890);
+        assert!(grid.status(900).response_ready(900, false));
+        grid.reset();
+        grid.sample(&draw_page(2, 90), 512, 20);
+        assert!(!grid.status(1490).response_ready(1490, false));
     }
 
     #[test]

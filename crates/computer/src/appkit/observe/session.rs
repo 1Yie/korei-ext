@@ -170,6 +170,7 @@ impl Session {
             feedback: Default::default(),
             pending: None,
             incremental: false,
+            refreshed_layout: false,
         })
     }
 

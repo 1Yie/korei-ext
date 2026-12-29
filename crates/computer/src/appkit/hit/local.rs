@@ -81,20 +81,56 @@ fn role_name(role: &str) -> &'static str {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Focus {
     identity: (usize, Option<usize>),
+    document: Option<usize>,
     pub(crate) role: &'static str,
     pub(crate) editable: bool,
     pub(crate) bounds: Option<Rect>,
 }
 
 impl Focus {
+    pub(crate) fn browser_document(
+        app: &str,
+        pid: u32,
+        window: &WindowInfo,
+        focus: Option<Self>,
+    ) -> Option<usize> {
+        if !is_chromium_browser(app) || pid == std::process::id() {
+            return None;
+        }
+        if let Some(focus) = focus {
+            return focus.document;
+        }
+        let id = window.id?;
+        let app = application(pid)?;
+        // SAFETY: Timeout applies only to this local application object.
+        unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.04) };
+        let focused = element_attribute(&app, "AXFocusedWindow")?;
+        if window_id(&focused) != Some(id) {
+            return None;
+        }
+        let doc = attribute(&focused, "AXDocument")?;
+        // SAFETY: The local wrapper retains the document during CFHash.
+        Some(unsafe { core_foundation::base::CFHash(doc.as_CFTypeRef()) as usize })
+    }
+
     pub(crate) fn same_element(self, other: Self) -> bool {
         self.identity == other.identity && self.role == other.role
+    }
+
+    // Zoom and text insertion can reflow an editor between keys or even
+    // between UTF-16 chunks. Its live frame is for visibility, not identity.
+    pub(crate) fn same_destination(self, other: Self) -> bool {
+        self.same_element(other)
+            && self.document == other.document
+            && self.editable == other.editable
+            && self.bounds.is_some() == other.bounds.is_some()
     }
 
     #[cfg(test)]
     pub(crate) fn editor_fixture(bounds: Rect) -> Self {
         Self {
             identity: (8, Some(19)),
+            document: Some(23),
             role: "text_field",
             editable: true,
             bounds: Some(bounds),
@@ -126,11 +162,18 @@ impl Focus {
             // SAFETY: Both CF objects are held by retaining wrappers here.
             let hash =
                 |v: &CFType| unsafe { core_foundation::base::CFHash(v.as_CFTypeRef()) as usize };
+            // Native browser controls can survive a tab switch. Compare
+            // the window's document when exposed, without retaining its URL.
+            let document = element_attribute(&hit, "AXWindow")
+                .and_then(|w| attribute(&w, "AXDocument"))
+                .as_ref()
+                .map(hash);
             Some(Self {
                 identity: (
                     hash(&hit),
                     attribute(&hit, "AXIdentifier").as_ref().map(hash),
                 ),
+                document,
                 role: role_name(&role),
                 editable: editable(&hit, &role),
                 bounds,
@@ -163,7 +206,7 @@ impl Focus {
         }
         match clicked {
             Some(point) => self.bounds.is_some_and(|r| r.contains(point)),
-            None => expected == Some(self),
+            None => expected.is_some_and(|old| self.same_destination(old)),
         }
     }
 }
@@ -334,7 +377,9 @@ pub(crate) fn scroll_viewport(
 
 /// Return only the context of a matching control; no app/window-sized
 /// container for an arbitrary leaf.
-pub(crate) fn bounds_at(pid: u32, window: &WindowInfo, point: Point) -> Option<Rect> {
+/// Reuse the local hit for both crop bounds and the expected response.
+/// A known editor or switch needs just its own feedback, unlike a tab.
+pub(crate) fn bounds_at(pid: u32, window: &WindowInfo, point: Point) -> Option<(Rect, bool)> {
     if pid == std::process::id() {
         return None;
     }
@@ -345,7 +390,10 @@ pub(crate) fn bounds_at(pid: u32, window: &WindowInfo, point: Point) -> Option<R
             || editor(&role)
             || matches!(role.as_str(), "AXMenu" | "AXSheet" | "AXDialog")
         {
-            return valid(&hit, point).ok()??.intersection(&window.frame);
+            let bounds = valid(&hit, point).ok()??.intersection(&window.frame)?;
+            let local =
+                editor(&role) || matches!(role.as_str(), "AXCheckBox" | "AXSlider" | "AXSwitch");
+            return Some((bounds, local));
         }
         if !wrapper(&role) && role != "AXMenuItem" {
             break;
@@ -580,6 +628,52 @@ mod tests {
             Some(computer_use::Error::ActionFailed(_))
         ));
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn keyboard_identity_survives_reflow_but_not_a_tab_switch_or_replacement() {
+        let old = Focus::editor_fixture(Rect::new(110., 100., 260., 42.));
+        let live = Focus {
+            bounds: Some(Rect::new(150., 180., 190., 31.)),
+            ..old
+        };
+        assert!(live.accepts(Some(old), None, true));
+        assert!(live.accepts(Some(old), None, false));
+        assert!(!live.accepts(Some(old), Some(old.bounds.unwrap().center()), true));
+        for other in [
+            Focus {
+                document: Some(24),
+                ..live
+            },
+            Focus {
+                document: None,
+                ..live
+            },
+            Focus {
+                identity: (9, Some(19)),
+                ..live
+            },
+            Focus {
+                identity: (8, Some(20)),
+                ..live
+            },
+            Focus {
+                role: "button",
+                ..live
+            },
+            Focus {
+                editable: false,
+                ..live
+            },
+            Focus {
+                bounds: None,
+                ..live
+            },
+        ] {
+            assert!(!other.same_destination(old));
+            assert!(!other.accepts(Some(old), None, false));
+            assert!(!other.accepts(Some(old), None, true));
+        }
     }
 
     #[test]
