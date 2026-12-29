@@ -71,6 +71,31 @@ fn static_samples_and_row_padding_do_not_emit() {
 }
 
 #[test]
+fn session_93_press_flash_renews_only_the_confirmed_unchanged_view() {
+    let mut s = Fixture::new(129, 67, Config::default());
+    let base = s.matrix.plan(s.at(1), true, None).unwrap();
+    let old = base.reference();
+    assert!(!s.matrix.matches_delivery(&old));
+    assert!(s.matrix.commit(&base, s.at(2)));
+    let button = rect(12, 12, 60, 24);
+    s.matrix.begin_input();
+    s.paint(button, 255);
+    s.sample(10, Some(&[button]));
+    assert!(!s.matrix.matches_delivery(&old));
+    s.paint(button, 0);
+    s.sample(85, Some(&[button]));
+    assert!(s.matrix.recovered_since(base.revision));
+    assert!(s.matrix.plan(s.at(300), false, None).is_none());
+    assert!(s.matrix.matches_delivery(&old));
+    let fresh = s.matrix.plan(s.at(301), true, None).unwrap();
+    assert!(s.matrix.commit(&fresh, s.at(302)));
+    assert!(!s.matrix.matches_delivery(&old));
+    assert!(s.matrix.matches_delivery(&fresh.reference()));
+    s.matrix.invalidate();
+    assert!(!s.matrix.matches_delivery(&fresh.reference()));
+}
+
+#[test]
 fn exact_caret_and_partial_edge_tile_use_physical_pixels() {
     let mut s = Fixture::new(257, 131, Config::default());
     let caret = rect(69, 67, 2, 20);

@@ -1359,6 +1359,7 @@ mod tests {
             let (image, _, _) = watch.keyframe()?.expect("stream keyframe");
             assert!(image.starts_with(b"\x89PNG"));
             assert!(watch.evidence().is_some());
+            let reference = watch.pending.as_ref().unwrap().reference();
             watch.park(Some(42));
             session.acknowledge(41);
             assert!(session.stamp(pid, &window).is_none());
@@ -1380,8 +1381,8 @@ mod tests {
             watch.arm(Expect::Ordinary)?;
             assert!(!watch.select_changed(original, &before, || false)?);
             assert_eq!(watch.status()?["status"], "unchanged");
-            assert!(watch.can_reuse(pid, &window));
-            assert!(!watch.can_reuse(pid + 1, &window));
+            assert!(watch.can_reuse(pid, &window, &reference));
+            assert!(!watch.can_reuse(pid + 1, &window, &reference));
         } else {
             watch.arm(Expect::Panel)?;
         }

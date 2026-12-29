@@ -165,11 +165,17 @@ pub(crate) struct PreviousImage {
 
 #[cfg(target_os = "macos")]
 impl PreviousImage {
-    pub(super) fn renew(self, watch: &crate::appkit::observe::Watch) -> Option<u64> {
-        if !watch.can_reuse(self.image.pid, &self.image.window) {
+    pub(super) fn renew(self, watch: &crate::appkit::observe::Watch, moved: bool) -> Option<u64> {
+        let crate::appkit::ClickEvidence::Physical(_, reference) =
+            self.image.click_evidence.as_deref()?
+        else {
+            return None;
+        };
+        if !watch.can_reuse(self.image.pid, &self.image.window, reference) {
             return None;
         }
         let mut image = Arc::unwrap_or_clone(self.image);
+        image.dynamic |= moved;
         image.visual_focus = watch.observed_focus();
         let slot = self.slot.upgrade()?;
         let mut current = slot.lock().ok()?;

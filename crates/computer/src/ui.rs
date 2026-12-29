@@ -286,8 +286,12 @@ impl WindowBaseline {
             let previous = self.previous.take();
             let (watch, info) = tokio::task::spawn_blocking(move || {
                 let mut info = watch.status()?;
-                if info["screen_changed"] == false && info["target_changed"] != true {
-                    if let Some(id) = previous.and_then(|p| p.renew(&watch)) {
+                // A short press animation may have fully reverted. Report
+                // the transient event while reusing the exact delivered view.
+                if info["screen_changed"].is_boolean() && info["target_changed"] != true {
+                    if let Some(id) =
+                        previous.and_then(|p| p.renew(&watch, info["screen_changed"] == true))
+                    {
                         info["snapshot_id"] = serde_json::json!(id);
                     }
                 }

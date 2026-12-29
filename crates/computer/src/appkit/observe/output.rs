@@ -278,7 +278,7 @@ impl Watch {
         info
     }
 
-    pub(crate) fn can_reuse(&self, pid: u32, window: &WindowInfo) -> bool {
+    pub(crate) fn can_reuse(&self, pid: u32, window: &WindowInfo, view: &Reference) -> bool {
         if self.pid != pid
             || self.window != *window
             || self.idle_change
@@ -292,12 +292,9 @@ impl Watch {
         self.source.as_ref().is_some_and(|source| {
             source.stream.fresh()
                 && !source.events.invalidated_since(self.feedback.cursor)
-                && source.current_samples().is_some_and(|s| {
-                    s.armed
-                        && s.delivered
-                        && s.matrix.revision() == s.action_revision
-                        && s.matrix.deadline().is_none()
-                })
+                && source
+                    .current_samples()
+                    .is_some_and(|s| s.armed && s.delivered && s.matrix.matches_delivery(view))
         })
     }
 

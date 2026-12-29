@@ -248,6 +248,17 @@ impl Matrix {
         })
     }
 
+    /// A → B → A still advances the revision, but the receiver already
+    /// has every current pixel. Only the precise acknowledged mosaic can
+    /// be renewed, never a pending, invalidated or superseded image.
+    pub(super) fn matches_delivery(&self, view: &Reference) -> bool {
+        self.last_commit == view.serial
+            && Arc::ptr_eq(&self.generation, &view.generation)
+            && self.sampled_at.is_some()
+            && !self.needs_keyframe
+            && self.dirty.indices().next().is_none()
+    }
+
     /// A remote animation may have marked the entire observation dynamic.
     /// Require the same delivered frame and local stability before relying
     /// on a flat button or canvas without contrast at the press point.
