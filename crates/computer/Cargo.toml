@@ -1,16 +1,17 @@
 [package]
 name = "agent-computer"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Desktop-control backends for computer-use tools: screenshot capture + synthetic input"
 license = "MIT"
 
 [dependencies]
 tokio.workspace = true
+serde_json.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 async-trait.workspace = true
-# Pure-Rust codecs only (png → flate2/miniz_oxide): the workspace never links C.
+# Pure-Rust image codecs (png → flate2/miniz_oxide).
 image.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
@@ -50,11 +51,15 @@ foreign-types = "0.5"
 libc.workspace = true
 core-foundation = "0.10"
 
+[target.'cfg(target_os = "macos")'.build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 x11rb = { version = "0.13", features = ["xtest"] }
 tempfile = "3"
 
 [features]
+metrics = []
 # Compile the macOS backend off-target against a pure-Rust `core-graphics`
 # stub — `cargo check -p agent-computer --features check-macos` typechecks
 # `macos.rs` on Linux/CI without the CoreGraphics framework. Never enable

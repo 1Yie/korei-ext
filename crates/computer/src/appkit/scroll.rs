@@ -32,7 +32,10 @@ pub(super) fn send(
     dy: f64,
     stopped: impl Fn() -> bool,
 ) -> Result<()> {
-    let check = || super::pointer::check_target(target, stopped());
+    let check = || {
+        super::pointer::check_target(target, stopped())?;
+        crate::macos::input_access().map_err(|e| Error::Platform(e.to_string()))
+    };
     check()?;
     let pid = target
         .app
@@ -66,7 +69,14 @@ pub(super) fn send(
                 .ok_or_else(|| Error::Platform("missing scroll target window".into()))?,
         )
     };
-    send_steps(dx, dy, check, |x, y| {
+    let check_wheel = || {
+        check()?;
+        if let Some(window) = window {
+            check_viewport(&super::sheet::stack(pid as u32), window, point)?;
+        }
+        Ok(())
+    };
+    send_steps(dx, dy, check_wheel, |x, y| {
         let event = wheel(&source, window, point, x, y)?;
         if global {
             event.post(CGEventTapLocation::HID);
@@ -76,6 +86,15 @@ pub(super) fn send(
         std::thread::sleep(Duration::from_millis(12));
         Ok(())
     })
+}
+
+fn check_viewport(windows: &[WindowInfo], window: &WindowInfo, point: Point) -> Result<()> {
+    if !super::hit::visible_at(windows, window, point) {
+        return Err(Error::Platform(
+            "stale_target: scroll window moved or the point is covered. Inspect a fresh app screenshot.".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn send_steps(
@@ -90,9 +109,17 @@ fn send_steps(
     let steps = wheel_event_count(dx, dy, MAX_WHEEL_EVENTS);
     let delta = |d: f64, i: u32| (d * f64::from(i) / f64::from(steps)).round() as i32;
     for i in 1..=steps {
-        check()?;
         let step = |d| delta(d, i) - delta(d, i - 1);
-        emit(step(dx), step(dy))?;
+        if let Err(err) = check().and_then(|()| emit(step(dx), step(dy))) {
+            if i == 1 {
+                return Err(err);
+            }
+            // A partial wheel must never be replayed as an untouched request.
+            return Err(Error::ActionFailed(format!(
+                "Scroll interrupted after {} of {steps} wheel events. Check the visible result before continuing. {err}",
+                i - 1
+            )));
+        }
     }
     Ok(())
 }
@@ -190,4 +217,72 @@ fn background_wheel_targets_the_snapshot_window() {
     );
     assert_eq!(wheel_event_count(0., 300., 40.), 3);
     assert_eq!(wheel_event_count(0., 30_000., 40.), 40);
+}
+
+#[test]
+fn session_89_stop_after_a_partial_wheel_is_not_a_safe_retry() {
+    use std::cell::Cell;
+    for after in [0, 1] {
+        let sent = Cell::new(0);
+        let result = send_steps(
+            0.,
+            567.,
+            || {
+                if sent.get() == after {
+                    Err(Error::Platform("window covered".into()))
+                } else {
+                    Ok(())
+                }
+            },
+            |_, _| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(sent.get(), after);
+        assert_eq!(
+            matches!(result.unwrap_err(), Error::ActionFailed(_)),
+            after > 0
+        );
+    }
+}
+
+#[test]
+fn session_89_wheel_checks_the_viewport_even_during_delivery() {
+    use computer_use::Rect;
+    use std::cell::Cell;
+    let frame = Rect::new(0., 25., 1710., 1012.);
+    let point = Point::new(500. * 1710. / 1072., 25. + 400. * 1012. / 634.);
+    let window = WindowInfo::new(Some(89), None, frame);
+    let sibling = WindowInfo::new(Some(90), None, frame);
+    let moved = WindowInfo::new(Some(89), None, frame.offset(1., 0.));
+    let uncovered = [window.clone(), sibling.clone()];
+    let covered = [sibling, window.clone()];
+    assert!(check_viewport(&uncovered, &window, point).is_ok());
+    for stack in [&covered[..], &[moved][..], &[]] {
+        assert!(check_viewport(stack, &window, point).is_err());
+    }
+    let sent = Cell::new(0);
+    let err = send_steps(
+        0.,
+        567.,
+        || {
+            check_viewport(
+                if sent.get() == 0 {
+                    &uncovered
+                } else {
+                    &covered
+                },
+                &window,
+                point,
+            )
+        },
+        |_, _| {
+            sent.set(sent.get() + 1);
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::ActionFailed(_)));
+    assert_eq!(sent.get(), 1);
 }

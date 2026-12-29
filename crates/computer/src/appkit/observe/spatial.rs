@@ -1,0 +1,641 @@
+//! One matrix belongs to exactly one authorized surface and coordinate system.
+//! The only long-lived pixel buffers are current and committed. A plan pins
+//! the frame it describes while cropping and encoding run outside the lock.
+mod config;
+mod merge;
+mod schedule;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use config::Config;
+pub(crate) use merge::{Rect, Region};
+pub(crate) use schedule::Activity;
+use schedule::Timing;
+use std::{collections::VecDeque, sync::Arc, time::Instant};
+
+pub(crate) struct Plan {
+    pub(crate) pixels: Arc<Vec<u8>>,
+    // Pin the prior confirmed surface only when this plan defers dirty
+    // pixels outside its transmitted regions.
+    base: Option<Arc<Vec<u8>>>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) revision: u64,
+    pub(crate) regions: Vec<Region>,
+    pub(crate) keyframe: bool,
+    pub(crate) tile_count: usize,
+    pub(crate) changed_pixels: usize,
+    generation: Arc<()>,
+    captured_at: Instant,
+    serial: u64,
+}
+
+impl Plan {
+    /// Build click evidence from the same mosaic as the receiver. Normal
+    /// plans have no deferred pixels and can borrow the actual frame.
+    pub(super) fn observed_pixels(&self) -> std::borrow::Cow<'_, [u8]> {
+        let Some(base) = &self.base else {
+            return std::borrow::Cow::Borrowed(&self.pixels);
+        };
+        let mut pixels = base.as_ref().clone();
+        let pitch = self.width * 4;
+        for region in &self.regions {
+            region
+                .context_bounds
+                .copy(&self.pixels, pitch, &mut pixels, pitch);
+        }
+        std::borrow::Cow::Owned(pixels)
+    }
+}
+
+/// Snapshot only the checked neighbourhood. A focus lookup can race a
+/// render between hit resolution and dispatch.
+pub(super) struct CheckedPoint {
+    generation: Arc<()>,
+    area: Rect,
+    pixels: Vec<u8>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Diff {
+    bounds: Rect,
+    pixels: usize,
+    score: f32,
+}
+
+#[derive(Default)]
+struct Tile {
+    revision: u64,
+    timing: Timing,
+    diff: Diff,
+}
+
+#[derive(Clone, Default)]
+struct Bitmap(Vec<u64>);
+
+impl Bitmap {
+    fn new(count: usize) -> Self {
+        Self(vec![0; count.div_ceil(64)])
+    }
+
+    fn mark(&mut self, i: usize, on: bool) {
+        let bit = 1 << (i % 64);
+        if on {
+            self.0[i / 64] |= bit;
+        } else {
+            self.0[i / 64] &= !bit;
+        }
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.0[i / 64] & (1 << (i % 64)) != 0
+    }
+
+    fn indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut pending = bits;
+            std::iter::from_fn(move || {
+                if pending == 0 {
+                    return None;
+                }
+                let offset = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                Some(word * 64 + offset)
+            })
+        })
+    }
+}
+
+const HISTORY: usize = 16;
+
+// Keep geometry and timing of brief messages or obstructions, never old
+// screenshots. Coalesce all restorations in one sample into a single event.
+struct Recovery {
+    revision: u64,
+    bounds: Rect,
+    pixels: usize,
+    targeted: bool,
+}
+
+pub(crate) struct Matrix {
+    config: Config,
+    frame: Rect,
+    cols: usize,
+    tiles: Vec<Tile>,
+    candidates: Bitmap,
+    dirty: Bitmap,
+    ready: Bitmap,
+    urgent: Bitmap,
+    latest: Arc<Vec<u8>>,
+    committed: Arc<Vec<u8>>,
+    sampled_at: Option<Instant>,
+    revision: u64,
+    generation: Arc<()>,
+    next_plan: u64,
+    input_revision: Option<u64>,
+    last_commit: u64,
+    needs_keyframe: bool,
+    keyframe_ready: bool,
+    activity: Activity,
+    target: Option<Rect>,
+    recoveries: VecDeque<Recovery>,
+}
+
+impl Matrix {
+    pub(crate) fn new(width: usize, height: usize, mut config: Config) -> Self {
+        config.tile = config.tile.max(1);
+        let cols = width.div_ceil(config.tile);
+        let count = cols * height.div_ceil(config.tile);
+        Self {
+            config,
+            frame: Rect {
+                width,
+                height,
+                ..Rect::default()
+            },
+            cols,
+            tiles: (0..count).map(|_| Tile::default()).collect(),
+            candidates: Bitmap::new(count),
+            dirty: Bitmap::new(count),
+            ready: Bitmap::new(count),
+            urgent: Bitmap::new(count),
+            latest: Arc::default(),
+            committed: Arc::default(),
+            sampled_at: None,
+            revision: 0,
+            generation: Arc::new(()),
+            next_plan: 0,
+            input_revision: None,
+            last_commit: 0,
+            needs_keyframe: false,
+            keyframe_ready: false,
+            activity: Activity::Ordinary,
+            target: None,
+            recoveries: VecDeque::with_capacity(HISTORY),
+        }
+    }
+
+    /// Never let an outstanding encoder confirm a replacement surface.
+    pub(crate) fn invalidate(&mut self) {
+        self.generation = Arc::new(());
+        self.latest = Arc::default();
+        self.committed = Arc::default();
+        self.sampled_at = None;
+        self.needs_keyframe = true;
+        self.keyframe_ready = false;
+        self.tiles.fill_with(Tile::default);
+        self.dirty.0.fill(0);
+        self.ready.0.fill(0);
+        self.urgent.0.fill(0);
+        self.recoveries.clear();
+        self.target(None, Activity::Ordinary);
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(crate) fn pixels(&self) -> Option<Arc<Vec<u8>>> {
+        self.sampled_at.map(|_| self.latest.clone())
+    }
+
+    /// Startup frames are pre-input history only. This operation never
+    /// acknowledges an in-flight image or a parked session's dirty tiles.
+    pub(super) fn baseline_before_input(&mut self) {
+        if self.last_commit != 0 || self.sampled_at.is_none() {
+            return;
+        }
+        self.committed = self.latest.clone();
+        self.dirty.0.fill(0);
+        self.ready.0.fill(0);
+        self.urgent.0.fill(0);
+        self.recoveries.clear();
+        for tile in &mut self.tiles {
+            tile.diff = Diff::default();
+            tile.timing = Timing::default();
+        }
+    }
+
+    pub(super) fn begin_input(&mut self) {
+        self.input_revision = Some(self.revision);
+    }
+
+    pub(super) fn pending_at(&self, area: Rect) -> bool {
+        area.intersection(self.frame).is_some_and(|clip| {
+            clip.indices(self.cols, self.config.tile).any(|i| {
+                self.dirty.contains(i) && self.tiles[i].diff.bounds.intersection(clip).is_some()
+            })
+        })
+    }
+
+    pub(super) fn checked_point(&self, area: Rect) -> Option<CheckedPoint> {
+        let area = area.intersection(self.frame)?;
+        if self.sampled_at.is_none() || self.pending_at(area) {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(area.area() * 4);
+        for row in area.rows() {
+            pixels.extend_from_slice(area.line(&self.latest, self.frame.width * 4, row));
+        }
+        Some(CheckedPoint {
+            generation: self.generation.clone(),
+            area,
+            pixels,
+        })
+    }
+
+    pub(super) fn still_matches(&self, checked: &CheckedPoint) -> bool {
+        let area = checked.area;
+        Arc::ptr_eq(&checked.generation, &self.generation)
+            && area
+                .rows()
+                .zip(checked.pixels.chunks_exact(area.width * 4))
+                .all(|(y, row)| area.line(&self.latest, self.frame.width * 4, y) == row)
+    }
+
+    pub(crate) fn target(&mut self, bounds: Option<Rect>, activity: Activity) {
+        self.target = bounds.and_then(|b| b.intersection(self.frame));
+        self.activity = activity;
+    }
+
+    pub(crate) fn changed_since(&self, revision: u64, rect: Option<Rect>) -> bool {
+        self.sampled_at.is_some()
+            && self.revision > revision
+            && match rect {
+                None => true,
+                Some(bounds) => bounds.intersection(self.frame).is_some_and(|area| {
+                    area.indices(self.cols, self.config.tile)
+                        .any(|i| self.tiles[i].revision > revision)
+                }),
+            }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recovered(&self) -> bool {
+        self.recovered_since(0)
+    }
+
+    pub(crate) fn recovered_since(&self, revision: u64) -> bool {
+        self.recoveries
+            .iter()
+            .any(|event| event.revision > revision && (event.targeted || event.pixels >= 64))
+    }
+
+    fn baseline(&mut self, bgra: &[u8], stride: usize, now: Instant) {
+        let width = self.frame.width * 4;
+        let mut packed = Vec::with_capacity(width * self.frame.height);
+        for y in 0..self.frame.height {
+            packed.extend_from_slice(&bgra[y * stride..][..width]);
+        }
+        self.latest = Arc::new(packed);
+        self.committed = self.latest.clone();
+        self.sampled_at = Some(now);
+        self.revision += 1;
+        for tile in &mut self.tiles {
+            tile.revision = self.revision;
+        }
+    }
+
+    /// Dirty rectangles are conservative hints in *physical buffer* pixels.
+    /// Missing or invalid hints mean compare every tile against the live frame.
+    pub(crate) fn sample(
+        &mut self,
+        bgra: &[u8],
+        stride: usize,
+        dirty: Option<&[Rect]>,
+        now: Instant,
+    ) -> bool {
+        if self.sampled_at.is_some_and(|at| now < at) {
+            return false;
+        }
+        if self.frame.width == 0
+            || self.frame.height == 0
+            || stride / 4 < self.frame.width
+            || bgra.len() / stride < self.frame.height
+        {
+            self.invalidate();
+            return false;
+        }
+        if self.sampled_at.is_none() {
+            self.baseline(bgra, stride, now);
+            return true;
+        }
+        self.sampled_at = Some(now);
+        let side = self.config.tile;
+        self.candidates.0.fill(0);
+        if let Some(rects) =
+            dirty.filter(|rects| rects.iter().all(|&r| r.intersection(self.frame) == Some(r)))
+        {
+            for r in rects {
+                for i in r.indices(self.cols, side) {
+                    self.candidates.mark(i, true);
+                }
+            }
+        } else {
+            self.candidates.0.fill(!0);
+        }
+        // A first response just after input is not evidence of a periodic
+        // animation across separate actions. Never move an existing deadline.
+        let first_response = self.input_revision == Some(self.revision);
+        let next = self.revision + 1;
+        let mut recovered = Recovery {
+            revision: next,
+            bounds: Rect::default(),
+            pixels: 0,
+            targeted: false,
+        };
+        let count = self.tiles.len();
+        for i in self.candidates.indices().take_while(|&i| i < count) {
+            let area = self.frame.tile(i, self.cols, side);
+            let tile = &mut self.tiles[i];
+            let pitch = self.frame.width * 4;
+            // Whole-row comparisons skip static tiles, excluding row padding.
+            // Clone the shared surface only on the first actual write.
+            if area
+                .rows()
+                .all(|y| area.line(&self.latest, pitch, y) == area.line(bgra, stride, y))
+            {
+                continue;
+            }
+            let latest = Arc::make_mut(&mut self.latest);
+            let diff = compare(area, bgra, stride, &self.committed, pitch);
+            area.copy(bgra, stride, latest, pitch);
+            tile.revision = next;
+            self.revision = next;
+            let changed = diff.pixels != 0;
+            let affected = if changed {
+                diff.bounds
+            } else {
+                tile.diff.bounds
+            };
+            let targeted = self
+                .target
+                .is_some_and(|t| t.intersection(affected).is_some());
+            let activity = if targeted || self.target.is_none() {
+                self.activity
+            } else {
+                Activity::Ordinary
+            };
+            if !changed && tile.diff.pixels != 0 {
+                recovered.bounds = recovered.bounds.union(tile.diff.bounds);
+                recovered.pixels += tile.diff.pixels;
+                recovered.targeted |= targeted || activity == Activity::Panel;
+            }
+            tile.diff = diff;
+            if first_response && !self.dirty.contains(i) && activity == Activity::Ordinary {
+                tile.timing.response();
+            }
+            tile.timing.change(now, activity, diff);
+            self.dirty.mark(i, changed);
+            self.urgent.mark(i, changed && activity == Activity::Panel);
+            self.ready.mark(i, false);
+        }
+        if recovered.pixels > 0 {
+            if self.recoveries.len() == HISTORY {
+                self.recoveries.pop_front();
+            }
+            self.recoveries.push_back(recovered);
+        }
+        true
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if self.needs_keyframe {
+            return self.sampled_at;
+        }
+        self.dirty
+            .indices()
+            .filter_map(|i| self.tiles[i].timing.deadline())
+            .min()
+    }
+
+    /// Already-ready tiles can remain pending until the next tool response.
+    /// Only wake a parked stream when *more* evidence becomes available.
+    pub(crate) fn next_wakeup(&self, now: Instant) -> Option<Instant> {
+        if self.needs_keyframe && !self.keyframe_ready {
+            return self.sampled_at.map(|_| now);
+        }
+        self.dirty
+            .indices()
+            .filter(|&i| !self.ready.contains(i))
+            .filter_map(|i| self.tiles[i].timing.deadline())
+            .min()
+            .map(|at| at.max(now))
+    }
+
+    pub(crate) fn ready(&mut self, now: Instant) -> bool {
+        self.keyframe_ready = self.needs_keyframe && self.sampled_at.is_some();
+        let mut any = self.keyframe_ready;
+        self.ready.0.fill(0);
+        for i in self.dirty.indices() {
+            if self.urgent.contains(i)
+                || self.tiles[i].timing.deadline().is_some_and(|at| now >= at)
+            {
+                self.ready.mark(i, true);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Other tiles keep their own deadlines. A ready sidebar cannot
+    /// stand in for the pending response of a click, editor or viewport.
+    pub(super) fn response_ready(&mut self, now: Instant) -> bool {
+        if !self.ready(now) {
+            return false;
+        }
+        self.keyframe_ready || self.target.is_none_or(|area| !self.needs_context(area))
+    }
+
+    // Call after ready(). A newly focused field can differ from the opener.
+    pub(super) fn needs_context(&self, area: Rect) -> bool {
+        let (Some(area), Some(start)) = (area.intersection(self.frame), self.input_revision) else {
+            return false;
+        };
+        let mut pending = false;
+        for i in area.indices(self.cols, self.config.tile) {
+            let tile = &self.tiles[i];
+            if tile.revision > start
+                && self.dirty.contains(i)
+                && tile.diff.bounds.intersection(area).is_some()
+            {
+                if self.ready.contains(i) {
+                    return false;
+                }
+                pending = true;
+            }
+        }
+        pending
+    }
+
+    pub(crate) fn plan(
+        &mut self,
+        now: Instant,
+        force_full: bool,
+        context: Option<Rect>,
+    ) -> Option<Plan> {
+        let pixels = self.pixels()?;
+        if !self.ready(now) && !force_full {
+            return None;
+        }
+        let mut keyframe = force_full || self.needs_keyframe;
+        let mut regions = Vec::new();
+        if !keyframe {
+            regions = self.merge(context.and_then(|c| c.intersection(self.frame)));
+            let cost: u64 = regions
+                .iter()
+                .map(|r| self.config.cost(r.context_bounds))
+                .fold(0, u64::saturating_add);
+            let changed: usize = regions.iter().map(|r| r.changed_pixels).sum();
+            keyframe = cost >= self.config.cost(self.frame) || changed >= self.frame.area() * 3 / 4;
+        }
+        if keyframe {
+            let mut full = Region::default();
+            for i in self.dirty.indices() {
+                full.add(i, &self.tiles[i]);
+            }
+            if full.tile_ids.is_empty() {
+                full.dirty_bounds = self.frame;
+            }
+            full.context_bounds = self.frame;
+            full.revision = self.revision;
+            regions = vec![full];
+        }
+        self.next_plan += 1;
+        let tile_count = regions.iter().map(|r| r.tile_ids.len()).sum();
+        let base = (!keyframe && tile_count < self.dirty.indices().count())
+            .then(|| self.committed.clone());
+        Some(Plan {
+            pixels,
+            base,
+            width: self.frame.width,
+            height: self.frame.height,
+            revision: self.revision,
+            tile_count,
+            changed_pixels: regions.iter().map(|r| r.changed_pixels).sum(),
+            regions,
+            keyframe,
+            generation: self.generation.clone(),
+            captured_at: now,
+            serial: self.next_plan,
+        })
+    }
+
+    /// Evaluate the exact frozen frame, not the time at which encoding
+    /// completed. A newer generation can reuse the same revision number.
+    pub(super) fn settled_at_capture(&self, plan: &Plan, quiet: std::time::Duration) -> bool {
+        !self.needs_keyframe
+            && Arc::ptr_eq(&self.generation, &plan.generation)
+            && self.revision == plan.revision
+            && self
+                .tiles
+                .iter()
+                .all(|t| t.timing.settled(plan.captured_at, quiet))
+    }
+
+    /// Acknowledge only transmitted pixels. Padding may have exposed part of
+    /// a deferred tile. Rebase that tile and any racing revision against what
+    /// the receiver actually saw, retaining the original waiting deadline.
+    pub(crate) fn commit(&mut self, plan: &Plan, now: Instant) -> bool {
+        if !Arc::ptr_eq(&self.generation, &plan.generation) || plan.serial <= self.last_commit {
+            return false;
+        }
+        self.last_commit = plan.serial;
+        self.needs_keyframe = false;
+        self.keyframe_ready = false;
+        self.recoveries
+            .retain(|event| event.revision > plan.revision);
+        let pitch = self.frame.width * 4;
+        self.candidates.0.fill(0);
+        self.ready.0.fill(0);
+        if plan.keyframe {
+            self.committed = plan.pixels.clone();
+            self.candidates.0.fill(!0);
+        } else {
+            let committed = Arc::make_mut(&mut self.committed);
+            for region in &plan.regions {
+                for &i in &region.tile_ids {
+                    self.ready.mark(i, true);
+                }
+                let bounds = region.context_bounds;
+                bounds.copy(&plan.pixels, pitch, committed, pitch);
+                for i in bounds.indices(self.cols, self.config.tile) {
+                    self.candidates.mark(i, true);
+                }
+            }
+        }
+        let count = self.tiles.len();
+        for i in self.candidates.indices().take_while(|&i| i < count) {
+            let tile = &mut self.tiles[i];
+            let current = tile.revision <= plan.revision;
+            if current && !self.dirty.contains(i) {
+                continue;
+            }
+            tile.diff = if current && (plan.keyframe || self.ready.contains(i)) {
+                Diff::default()
+            } else {
+                let area = self.frame.tile(i, self.cols, self.config.tile);
+                compare(area, &self.latest, pitch, &self.committed, pitch)
+            };
+            let pending = tile.diff.pixels != 0;
+            tile.timing.committed(now, pending);
+            self.dirty.mark(i, pending);
+            self.ready.mark(i, false);
+            if !pending {
+                self.urgent.mark(i, false);
+            }
+        }
+        true
+    }
+}
+
+fn compare(area: Rect, source: &[u8], stride: usize, base: &[u8], pitch: usize) -> Diff {
+    let mut x0 = area.x + area.width;
+    let mut x1 = 0;
+    let mut y0 = area.y + area.height;
+    let mut y1 = 0;
+    let mut pixels = 0;
+    let mut intensity = 0u64;
+    for y in area.rows() {
+        let now = area.line(source, stride, y);
+        let old = area.line(base, pitch, y);
+        if now == old {
+            continue;
+        }
+        for (x, (a, b)) in now
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(old.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a == b {
+                continue;
+            }
+            pixels += 1;
+            intensity += u64::from(
+                a[0].abs_diff(b[0])
+                    .max(a[1].abs_diff(b[1]))
+                    .max(a[2].abs_diff(b[2]))
+                    .max(a[3].abs_diff(b[3])),
+            );
+            x0 = x0.min(area.x + x);
+            x1 = x1.max(area.x + x + 1);
+        }
+        y0 = y0.min(y);
+        y1 = y + 1;
+    }
+    if pixels == 0 {
+        return Diff::default();
+    }
+    Diff {
+        bounds: Rect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+        },
+        pixels,
+        score: intensity as f32 / (pixels as f32 * 255.0),
+    }
+}

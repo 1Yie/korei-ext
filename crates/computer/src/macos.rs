@@ -230,7 +230,7 @@ pub(crate) fn input_access() -> Result<()> {
     Ok(())
 }
 
-fn screen_capture_access() -> Result<()> {
+pub fn screen_capture_access() -> Result<()> {
     if !unsafe { CGPreflightScreenCaptureAccess() } {
         bail!("Enable Screen Recording for this app in System Settings → Privacy & Security, then restart the app");
     }

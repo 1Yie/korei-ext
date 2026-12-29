@@ -1,4 +1,9 @@
 use super::*;
+#[cfg(target_os = "macos")]
+mod chromium;
+mod lookup;
+#[cfg(target_os = "macos")]
+mod observation;
 mod verification;
 use computer_use::{AppInfo, CaptureOptions, Computer};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,10 +102,86 @@ use computer_use::{
 };
 use std::sync::Mutex;
 
-// Keep only the latest binding in this parent session. Re-capture before
-// dispatch rather than replaying stale OS handles or retaining text values.
+// A read-only control lookup supplements the last image of this window.
+// Either view may address the next batch, never two separate batches.
 #[derive(Default)]
-pub(super) struct Native(Mutex<Option<Binding>>);
+struct Bindings {
+    image: Option<Binding>,
+    tree: Option<Binding>,
+    consumed: Option<u64>,
+}
+
+impl Bindings {
+    fn replace(&mut self, binding: Binding) {
+        self.consumed = None;
+        if binding.image.is_some() {
+            self.image = Some(binding);
+            self.tree = None;
+        } else {
+            // AX and WindowServer can give one window different titles.
+            // Each view's own title and live target are checked at dispatch.
+            self.image = self.image.take().filter(|image| {
+                binding.window.id.is_some()
+                    && image.name == binding.name
+                    && image.pid == binding.pid
+                    && image.window.id == binding.window.id
+                    && image.window.frame == binding.window.frame
+            });
+            self.tree = Some(binding);
+        }
+    }
+
+    fn get(&self, app: &str, id: u64) -> Option<&Binding> {
+        self.image
+            .iter()
+            .chain(&self.tree)
+            .find(|b| b.matches(app, id))
+    }
+
+    fn consume(&mut self, id: u64) -> Option<Binding> {
+        let image = self.image.take();
+        let tree = self.tree.take();
+        self.consumed = Some(id);
+        image
+            .filter(|b| b.id == id)
+            .or_else(|| tree.filter(|b| b.id == id))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Native(
+    Arc<Mutex<Bindings>>,
+    #[cfg(target_os = "macos")] Arc<crate::appkit::observe::Session>,
+    #[cfg(target_os = "macos")] Mutex<observation::Queries>,
+);
+
+/// Allow a new single-use token for an unchanged, already seen image only.
+/// A late reply must never overwrite another observation or revive its owner.
+#[cfg(target_os = "macos")]
+pub(crate) struct PreviousImage {
+    slot: std::sync::Weak<Mutex<Bindings>>,
+    image: Arc<Binding>,
+}
+
+#[cfg(target_os = "macos")]
+impl PreviousImage {
+    pub(super) fn renew(self, watch: &crate::appkit::observe::Watch) -> Option<u64> {
+        if !watch.can_reuse(self.image.pid, &self.image.window) {
+            return None;
+        }
+        let mut image = Arc::unwrap_or_clone(self.image);
+        image.visual_focus = watch.observed_focus();
+        let slot = self.slot.upgrade()?;
+        let mut current = slot.lock().ok()?;
+        if current.consumed != Some(image.id) {
+            return None;
+        }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        image.id = id;
+        current.replace(image);
+        Some(id)
+    }
+}
 
 #[derive(Clone)]
 struct Binding {
@@ -110,8 +191,17 @@ struct Binding {
     window: WindowInfo,
     active: bool,
     elements: Vec<Identity>,
+    #[cfg(target_os = "macos")]
+    truncated: bool,
+    #[cfg(target_os = "macos")]
+    click_evidence: Option<Arc<crate::appkit::ClickEvidence>>,
+    #[cfg(target_os = "macos")]
+    visual_focus: Option<crate::appkit::hit::Focus>,
     focused: Option<usize>,
     image: Option<[u32; 2]>,
+    // Content moved while this screenshot was being captured. The first
+    // click or drag must have a verifiable live target even in a fresh batch.
+    dynamic: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -144,6 +234,21 @@ impl From<&Element> for Identity {
 }
 
 impl Binding {
+    fn check_window(&self, state: &AppState, mutated: bool) -> Result<()> {
+        let reason = if state.app.name != self.name || state.app.pid != Some(self.pid) {
+            "application changed"
+        } else if state.window.id != self.window.id {
+            "window ID changed"
+        } else if state.window.frame != self.window.frame {
+            "window moved or resized"
+        } else if !same_window(&state.window, &self.window, mutated) {
+            "window title changed"
+        } else {
+            return Ok(());
+        };
+        bail!("stale_target: {reason} before input; inspect the current app screenshot")
+    }
+
     fn matches(&self, app: &str, id: u64) -> bool {
         self.id == id && self.name == app
     }
@@ -231,6 +336,42 @@ impl Binding {
         })
     }
 
+    // A visual capture deliberately omits the tree. scroll_at() then uses
+    // the entire window for one page. Keep its delivery path, but scale the
+    // requested distance to the innermost viewport at the screenshot point.
+    #[cfg(target_os = "macos")]
+    fn adjust_visual_pages(
+        &self,
+        state: &AppState,
+        action: &mut Action,
+        viewport: impl FnOnce(u32, &WindowInfo, Point, crate::ScrollDir) -> Option<Rect>,
+    ) -> Result<()> {
+        let Action::Scroll(at @ Location::Pixel(_), dir, ScrollAmount::Pages(pages)) = action
+        else {
+            return Ok(());
+        };
+        if !state.elements.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(*pages > 0. && *pages <= 100., "invalid scroll distance");
+        let point = self.point(*at).ok_or_else(stale)?;
+        let frame = state.window.frame;
+        if let Some(area) = viewport(self.pid, &state.window, point, *dir)
+            .and_then(|r| r.intersection(&frame))
+            .filter(|r| r.contains(point) && !r.is_empty())
+        {
+            let page = |r: Rect| {
+                let axis = match *dir {
+                    crate::ScrollDir::Up | crate::ScrollDir::Down => r.size.height,
+                    crate::ScrollDir::Left | crate::ScrollDir::Right => r.size.width,
+                };
+                (axis * 0.8).max(40.)
+            };
+            *pages *= (page(area) / page(frame)).min(1.);
+        }
+        Ok(())
+    }
+
     #[cfg(any(target_os = "macos", test))]
     fn element_needs_pointer(&self, live: &AppState, index: usize) -> Result<bool> {
         self.checked(live, Location::Element(index))?;
@@ -315,8 +456,20 @@ fn scroll_pages<B: computer_use::Backend>(
     anyhow::ensure!(pages > 0. && pages <= 100., "invalid scroll distance");
     if matches!(target, ClickTarget::Element(_)) && pages.fract() == 0. {
         for delivered in 0..pages as u32 {
-            anyhow::ensure!(!stopped(), "scroll cancelled after {delivered} pages");
-            c.scroll_at(app, target, direction, 1.)?;
+            let result = if stopped() {
+                Err(computer_use::Error::Platform("scroll cancelled".into()))
+            } else {
+                c.scroll_at(app, target, direction, 1.)
+            };
+            if let Err(error) = result {
+                if delivered == 0 {
+                    return Err(error.into());
+                }
+                return Err(computer_use::Error::ActionFailed(format!(
+                    "Scroll interrupted after {delivered} of {pages} pages. Check the visible result before continuing."
+                ))
+                .into());
+            }
         }
         Ok("accessibility")
     } else {
@@ -341,8 +494,39 @@ fn click_options(
 
 fn stale() -> anyhow::Error {
     anyhow::anyhow!(
-        "missing or stale application target; take a fresh ui_snapshot or app screenshot"
+        "stale_target: missing or stale application target; inspect the current app screenshot"
     )
+}
+
+fn window_image(
+    name: &str,
+    window: Option<u64>,
+    expected_pid: Option<u32>,
+) -> Result<(Binding, WindowImage)> {
+    // Preserve local visual evidence even if a lost stream required
+    // falling back to a one-shot window capture.
+    #[cfg(target_os = "macos")]
+    let mut c = Computer::with_backend(Platform::for_screenshot())
+        .delivery(computer_use::Delivery::FocusedBackground);
+    #[cfg(not(target_os = "macos"))]
+    let mut c = computer()?;
+    let b = capture(&mut c, name, window, true, expected_pid)?;
+    let state = c.state(&format!("pid:{}", b.pid)).ok_or_else(stale)?;
+    let shot = state.screenshot.as_ref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "window capture unavailable: {}. Use screenshot without app for desktop pixels",
+            state.notes.join(" ")
+        )
+    })?;
+    let image = WindowImage {
+        window_id: b.window.id,
+        snapshot_id: b.id,
+        png: shot.png().to_vec(),
+        size: [shot.width(), shot.height()],
+    };
+    #[cfg(all(target_os = "macos", feature = "metrics"))]
+    crate::metrics::still_encoded();
+    Ok((b, image))
 }
 
 fn capture(
@@ -350,8 +534,13 @@ fn capture(
     name: &str,
     id: Option<u64>,
     image: bool,
+    expected_pid: Option<u32>,
 ) -> Result<Binding> {
     let pid = target(&computer.list_apps()?, name)?;
+    anyhow::ensure!(
+        expected_pid.is_none_or(|expected| pid == expected),
+        "application changed before capture"
+    );
     let mut opts = options()
         .include_screenshot(image)
         // A square image must also fit the host's pixel budget.
@@ -359,10 +548,12 @@ fn capture(
     if let Some(id) = id {
         opts = opts.window(WindowSelector::Id(id));
     }
-    // Resolve Chromium's AX content before either kind of binding. Enabling
-    // it on first click would change the tree under the captured coordinates.
+    // Denser AX reads are opt-in. A visual binding has no node indexes.
     #[cfg(target_os = "macos")]
-    let enabled = crate::appkit::is_chromium_browser(name)
+    let opts = opts.include_tree(!image);
+    #[cfg(target_os = "macos")]
+    let enabled = !image
+        && crate::appkit::is_chromium_browser(name)
         && crate::appkit::ensure_chromium_accessibility(pid);
     #[cfg(target_os = "macos")]
     if enabled {
@@ -379,6 +570,20 @@ fn capture(
         std::thread::sleep(std::time::Duration::from_millis(300));
         computer.get_app_state(&app, &opts)?;
     }
+    #[cfg(target_os = "macos")]
+    let id = if id.is_none() {
+        let state = computer.state(&app).ok_or_else(stale)?;
+        let panel = state
+            .window
+            .id
+            .and_then(|parent| crate::appkit::sheet::covering(pid, parent));
+        if let Some(panel) = panel {
+            computer.get_app_state(&app, &opts.window(WindowSelector::Id(panel)))?;
+        }
+        panel
+    } else {
+        id
+    };
     let state = computer.state(&app).ok_or_else(stale)?;
     if state.app.name != name
         || state.app.pid != Some(pid)
@@ -393,18 +598,72 @@ fn capture(
         window: state.window.clone(),
         active: state.app.is_active,
         focused: state.focused,
+        #[cfg(target_os = "macos")]
+        truncated: state.truncated,
+        #[cfg(target_os = "macos")]
+        click_evidence: computer.backend().take_evidence(),
+        #[cfg(target_os = "macos")]
+        visual_focus: image
+            .then(|| crate::appkit::hit::Focus::read(pid, &state.window))
+            .flatten(),
         elements: state.elements.iter().map(Identity::from).collect(),
         image: state.screenshot.as_ref().map(|s| [s.width(), s.height()]),
+        dynamic: false,
     })
 }
 
 impl Native {
-    fn take(&self, app: &str, id: u64) -> Result<Binding> {
-        self.0
-            .lock()
-            .unwrap()
-            .take_if(|b| b.matches(app, id))
-            .ok_or_else(stale)
+    fn bind(&self, binding: Binding) {
+        #[cfg(target_os = "macos")]
+        self.1.retain_target(binding.pid, &binding.window);
+        self.0.lock().unwrap().replace(binding);
+    }
+
+    #[cfg(test)]
+    fn take(&self, requests: &[Request], progress: Option<&BatchFeedback>) -> Result<Binding> {
+        self.take_for_input(requests, progress, true)
+    }
+
+    fn take_for_input(
+        &self,
+        requests: &[Request],
+        progress: Option<&BatchFeedback>,
+        _visual: bool,
+    ) -> Result<Binding> {
+        let first = requests.first().ok_or_else(stale)?;
+        // Parameter errors cannot dispatch input. Validate the whole batch
+        // and consume its single-use token atomically, before any OS work.
+        let mut slot = self.0.lock().unwrap();
+        let id = first.snapshot_id;
+        let Some(b) = slot.get(&first.app, id) else {
+            if slot.consumed == Some(id) {
+                bail!("stale_target: snapshot_id={id} was used by an earlier batch. No input sent. Check its result and take a fresh screenshot(app) before continuing.");
+            }
+            bail!("stale_target: snapshot_id={id} is no longer current for this app. No input sent. Inspect the latest observation or take a fresh screenshot(app).");
+        };
+        let mut dynamic = false;
+        for (idx, request) in requests.iter().enumerate() {
+            if matches!(request.action, Action::ClickNamed(..) | Action::WaitFor(..)) {
+                anyhow::ensure!(b.window.id.is_some(), "live lookup requires a window id");
+                dynamic = true;
+            } else if dynamic
+                && verification::locations(&request.action)
+                    .iter()
+                    .any(Option::is_some)
+            {
+                bail!("static target after live lookup")
+            }
+            #[cfg(target_os = "macos")]
+            anyhow::ensure!(
+                _visual || !b.requires_visual_verification(&request.action),
+                "Visual verification requires screen access. No input sent, snapshot_id unchanged. Use this ID with observe=\"screenshot\" for review, or inspect a control with ui_snapshot."
+            );
+            b.preflight(&request.action).map_err(|err| {
+                let step = progress.map_or(idx, |p| p.ends.partition_point(|&end| end <= idx));
+                anyhow::anyhow!("step {}: {err}; no actions dispatched", step + 1)
+            })?;
+        }
+        slot.consume(id).ok_or_else(stale)
     }
 }
 
@@ -490,16 +749,44 @@ impl UiBackend for Native {
         self.snapshot_window(app, None).await
     }
 
+    #[cfg(target_os = "macos")]
+    async fn inspect_at(
+        &self,
+        app: &str,
+        id: u64,
+        at: [i32; 2],
+        force: bool,
+    ) -> Result<Option<UiNode>> {
+        self.local(app, id, at, force).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn snapshot_query(
+        &self,
+        app: &str,
+        window: Option<u64>,
+        query: Option<&str>,
+        role: Option<&str>,
+        force: bool,
+    ) -> Result<(UiSnapshot, bool)> {
+        self.tree_query(app, window, query, role, force).await
+    }
+
     async fn snapshot_window(&self, app: &str, window: Option<u64>) -> Result<UiSnapshot> {
         let name = app.to_owned();
         let (binding, tree) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut c = computer()?;
             #[cfg(target_os = "macos")]
             let browser = crate::appkit::is_chromium_browser(&name);
-            let b = capture(&mut c, &name, window, false)?;
+            let b = capture(&mut c, &name, window, false, None)?;
             let state = c.state(&format!("pid:{}", b.pid)).ok_or_else(stale)?;
-            #[cfg_attr(not(target_os="macos"),allow(unused_mut))]
             let mut notes = Vec::new();
+            if let Some(id) = b.window.id {
+                notes.push(format!("window_id=\"{id}\""));
+                if state.elements.is_empty() {
+                    notes.push(format!("No controls exposed for this window. Inspect screenshot(app, window_id=\"{id}\") before using window pixels."));
+                }
+            }
             #[cfg(target_os = "macos")]
             if browser && !state.elements.iter().any(|e| e.platform_role == "AXWebArea") {
                 notes.push(
@@ -534,37 +821,176 @@ impl UiBackend for Native {
             Ok((b, tree))
         })
         .await??;
-        self.0.lock().unwrap().replace(binding);
+        self.bind(binding);
         Ok(tree)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn observation_window(
+        &self,
+        app: &str,
+        original: u64,
+        before: Option<WindowBaseline>,
+    ) -> Result<u64> {
+        let name = app.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let pid = target(&computer()?.list_apps()?, &name)?;
+            if let Some(before) = before {
+                let id = crate::appkit::sheet::after_input(pid, original, &before)?;
+                before.check_background()?;
+                return Ok(id);
+            }
+            Ok(crate::appkit::sheet::covering(pid, original).unwrap_or(original))
+        })
+        .await?
     }
 
     async fn screenshot(&self, app: &str, window: Option<u64>) -> Result<WindowImage> {
         let name = app.to_owned();
-        let (b, image) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let mut c = computer()?;
-            let b = capture(&mut c, &name, window, true)?;
-            let state = c.state(&format!("pid:{}", b.pid)).ok_or_else(stale)?;
-            let shot = state.screenshot.as_ref().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "window capture unavailable: {}. Use screenshot without app for desktop pixels",
-                    state.notes.join(" ")
-                )
-            })?;
-            let image = WindowImage {
-                snapshot_id: b.id,
-                png: shot.png().to_vec(),
-                size: [shot.width(), shot.height()],
-            };
-            Ok((b, image))
+        let (b, image) =
+            tokio::task::spawn_blocking(move || window_image(&name, window, None)).await??;
+        // An explicit screenshot replaces the model's reference image.
+        // Old deltas would be relative to a different committed surface.
+        self.stop_observing();
+        self.bind(b);
+        Ok(image)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn observe_window(
+        &self,
+        app: &str,
+        window: Option<u64>,
+        feedback: Arc<dyn Feedback>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<WindowImage> {
+        if !feedback.automatic_observation() {
+            return self.screenshot(app, window).await;
+        }
+        feedback.check_observe()?;
+        let session = self.1.clone();
+        let name = app.to_owned();
+        let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
+        let grant = feedback.clone();
+        let (binding, image, watch) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let apps = computer()?.list_apps()?;
+            let pid = target(&apps, &name)?;
+            let surface = crate::appkit::sheet::stack(pid)
+                .into_iter()
+                .find(|w| window.is_none() || w.id == window);
+            if let Some(surface) = surface {
+                let mut watch = session.start(pid, &surface, Some(grant.clone()), cancel, None)?;
+                watch.prepare_first_view(|| lifetime.is_closed())?;
+                if let Some((png, size, dynamic)) = watch.keyframe()? {
+                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let image = WindowImage {
+                        window_id: surface.id,
+                        snapshot_id: id,
+                        png,
+                        size,
+                    };
+                    let b = Binding {
+                        id,
+                        pid,
+                        name,
+                        window: surface,
+                        image: Some(size),
+                        dynamic,
+                        active: apps.iter().any(|a| a.pid == Some(pid) && a.is_active),
+                        focused: None,
+                        elements: Vec::new(),
+                        truncated: false,
+                        visual_focus: watch.observed_focus(),
+                        click_evidence: watch.evidence().map(Arc::new),
+                    };
+                    return Ok((b, image, Some(watch)));
+                }
+            }
+            // Never carry an old committed grid across the static fallback.
+            session.stop();
+            grant.check_observe()?;
+            anyhow::ensure!(!lifetime.is_closed(), "observation cancelled");
+            let (b, image) = window_image(&name, window, Some(pid))?;
+            Ok((b, image, None))
         })
         .await??;
-        self.0.lock().unwrap().replace(b);
+        feedback.check_observe()?;
+        if let Some(watch) = watch {
+            watch.park(Some(binding.id));
+        }
+        self.bind(binding);
         Ok(image)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn screenshot_after_input(
+        &self,
+        app: &str,
+        original: u64,
+        mut before: WindowBaseline,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<(WindowImage, Option<String>)> {
+        let Some(mut watch) = before.watch.take() else {
+            let id = self.observation_window(app, original, Some(before)).await?;
+            check()?;
+            return Ok((self.screenshot(app, Some(id)).await?, None));
+        };
+        check()?;
+        let name = app.to_owned();
+        let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
+        let (binding, image, note, watch) = tokio::task::spawn_blocking(move || -> Result<_> {
+            anyhow::ensure!(
+                before.ids.contains(&original)
+                    && target(&computer()?.list_apps()?, &name)? == before.pid,
+                "application or window changed before observation"
+            );
+            // One opening and one dismissal can each invalidate a pending
+            // image. Only retry observation within the original deadline.
+            for _ in 0..3 {
+                let mut selected = watch.wait(original, &before, || lifetime.is_closed())?;
+                anyhow::ensure!(!lifetime.is_closed(), "observation cancelled");
+                before.check_background()?;
+                let (mut b, image, view) = if let Some((png,size,info)) = watch.encode(&selected)? {
+                    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                    let active = computer()?.list_apps()?.into_iter().any(|a| a.pid == Some(before.pid) && a.is_active);
+                    let b = Binding {
+                        id, pid:before.pid,name:name.clone(),window:selected.window.clone(),
+                        active, image:Some(size),visual_focus:watch.observed_focus(),
+                        focused:None, elements:Vec::new(),truncated:false, click_evidence:None,dynamic:false,
+                    };
+                    let shot = WindowImage { window_id:Some(selected.id),snapshot_id:id,png,size };
+                    (b,shot,Some(info))
+                } else {
+                    match window_image(&name, Some(selected.id), Some(before.pid)) {
+                        Ok((b, image)) => (b, image, None),
+                        Err(_) if watch.retry_transition(original, &before, selected.id)? => continue,
+                        Err(err) => return Err(err),
+                    }
+                };
+                if watch.confirm(original, &before, &mut selected, &b.window)? {
+                    before.check_background()?;
+                    b.dynamic = selected.requires_detail();
+                    b.click_evidence = watch.evidence().map(Arc::new).or(b.click_evidence).or_else(||
+                        selected.take_tiles().map(|map| Arc::new(crate::appkit::ClickEvidence::Stream(map))));
+                    let note = match (view,selected.into_note()) {
+                        (Some(view),Some(note)) => Some(format!("{view}\n{note}")),
+                        (a,b) => a.or(b),
+                    };
+                    return Ok((b, image, note, watch));
+                }
+            }
+            bail!("Window changed repeatedly during capture. Inspect the current window before continuing.")
+        })
+        .await??;
+        check()?;
+        watch.park(Some(binding.id));
+        self.bind(binding);
+        Ok((image, note))
     }
 
     fn screen_point(&self, app: &str, id: u64, at: Location) -> Option<ScreenPoint> {
         let slot = self.0.lock().ok()?;
-        let binding = slot.as_ref().filter(|b| b.matches(app, id))?;
+        let binding = slot.get(app, id)?;
         if binding.image.is_some() && matches!(at, Location::Element(_)) {
             return None;
         }
@@ -578,8 +1004,22 @@ impl UiBackend for Native {
         })
     }
 
+    #[cfg(target_os = "macos")]
+    fn acknowledge_image(&self, snapshot: u64) {
+        self.1.acknowledge(snapshot);
+    }
+
+    fn stop_observing(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.1.stop();
+            *self.2.lock().unwrap() = Default::default();
+        }
+    }
+
     fn clear(&self) {
-        self.0.lock().unwrap().take();
+        self.stop_observing();
+        *self.0.lock().unwrap() = Bindings::default();
     }
 
     async fn perform(
@@ -594,12 +1034,22 @@ impl UiBackend for Native {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    async fn perform_for_screenshot(
+        &self,
+        requests: Vec<Request>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        progress: Option<BatchFeedback>,
+    ) -> Result<BatchResult> {
+        self.run_batch(requests, cancel, progress, true).await
+    }
+
     async fn perform_batch(
         &self,
         requests: Vec<Request>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<BatchResult> {
-        self.run_batch(requests, cancel, None).await
+        self.run_batch(requests, cancel, None, false).await
     }
     async fn perform_with_feedback(
         &self,
@@ -607,7 +1057,8 @@ impl UiBackend for Native {
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         progress: BatchFeedback,
     ) -> Result<BatchResult> {
-        self.run_batch(requests, cancel, Some(progress)).await
+        self.run_batch(requests, cancel, Some(progress), false)
+            .await
     }
 }
 
@@ -617,9 +1068,11 @@ impl Native {
         requests: Vec<Request>,
         cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
         progress: Option<BatchFeedback>,
+        _visual: bool,
     ) -> Result<BatchResult> {
         let Some(first) = requests.first() else {
             return Ok(BatchResult {
+                window_before: None,
                 completed: 0,
                 evidence: Vec::new(),
                 window_id: None,
@@ -640,41 +1093,53 @@ impl Native {
                 bail!("invalid step boundaries")
             }
         }
-        let b = Arc::new(self.take(&first.app, first.snapshot_id)?);
-        for (idx, request) in requests.iter().enumerate() {
-            b.preflight(&request.action).map_err(|err| {
-                let step = progress
-                    .as_ref()
-                    .map_or(idx, |p| p.ends.partition_point(|&end| end <= idx));
-                anyhow::anyhow!("step {}: {err}; no actions dispatched", step + 1)
-            })?;
-        }
+        let mut b = Arc::new(self.take_for_input(&requests, progress.as_ref(), _visual)?);
+        #[cfg(target_os = "macos")]
+        let session = self.1.clone();
+        #[cfg(target_os = "macos")]
+        let image_slot = Arc::downgrade(&self.0);
         let window_id = b.window.id;
+        let consumed = b.id;
         let runtime = tokio::runtime::Handle::current();
         // Losing the caller while resolving the target must not deliver input.
         let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
         tokio::task::spawn_blocking(move || {
             let lifetime = Arc::new(lifetime);
             #[cfg(target_os = "macos")]
+            let background = if is_chromium_browser(&b.name) {
+                let window = window_id.ok_or_else(|| {
+                    anyhow::anyhow!("Browser input requires a verified window ID")
+                })?;
+                Some(crate::appkit::background::Target::begin(b.pid, window)?)
+            } else {
+                None
+            };
+            #[cfg(target_os = "macos")]
+            let original_binding = b.clone();
+            #[cfg(target_os = "macos")]
             let mut c = {
                 let focus = progress
                     .as_ref()
                     .and_then(|p| p.sink.background_focus())
                     .unwrap_or_default();
-                Some(
-                    Computer::with_backend(Platform::with_focus(
-                        focus,
-                        cancel.clone(),
-                        lifetime.clone(),
-                    ))
-                    .delivery(computer_use::Delivery::FocusedBackground),
-                )
+                let mut backend = Platform::with_focus(focus, cancel.clone(), lifetime.clone());
+                backend.background = background;
+                backend.visual = b.image.is_some();
+                // Chromium establishes key-window state before reading the
+                // tree. Do not synthesize focus again after validating a hit.
+                let delivery = if background.is_some() {
+                    computer_use::Delivery::Background
+                } else {
+                    computer_use::Delivery::FocusedBackground
+                };
+                Some(Computer::with_backend(backend).delivery(delivery))
             };
             #[cfg(not(target_os = "macos"))]
             let mut c = Some(computer()?);
             let app = format!("pid:{}", b.pid);
             let total = requests.len();
             let mut report = BatchResult {
+                window_before: None,
                 completed: 0,
                 evidence: Vec::with_capacity(total),
                 window_id,
@@ -692,7 +1157,7 @@ impl Native {
                             bail!("desktop control stopped");
                         }
                         if let Err(e) = runtime.block_on(p.sink.before(logical)) {
-                            report.error = Some(e.to_string());
+                            report.error = Some(BatchFailure::Rejected(e.to_string()));
                             return Ok(report);
                         }
                     }
@@ -704,55 +1169,280 @@ impl Native {
                         }
                     }
                 };
-                let outcome = if let Action::Wait(ms) = request.action {
-                    sleep_blocking(ms, &lifetime, cancel.as_ref(), "wait").map(|()| {
-                        ActionEvidence {
-                            delivery: "wait",
-                            effect: Effect::Verified,
+                let dispatch = |requested: Action| -> Result<ActionEvidence> {
+                    #[cfg(target_os = "macos")]
+                    if let Some(background) = background {
+                        if verification::locations(&requested).iter().any(Option::is_some) {
+                            // A preceding click may have been renumbered. A later
+                            // static index still addresses the caller's snapshot.
+                            b = original_binding.clone();
                         }
-                    })
-                } else {
-                    run_app_action(
-                        c.take().unwrap(),
-                        b.clone(),
-                        app.clone(),
-                        request.action,
-                        &mut guard,
-                        lifetime.clone(),
-                        cancel.clone(),
-                    )
-                    .map(|(mut worker, probe, delivery)| {
-                        // The backend has accepted the input. A late observation
-                        // failure cannot undo delivery or justify a second click.
-                        let effect = observe_effect(
-                            &mut worker,
-                            &b,
-                            &app,
-                            probe,
-                            idx + 1 < total,
-                            &lifetime,
-                            cancel.as_ref(),
-                        );
-                        c = Some(worker);
-                        ActionEvidence { delivery, effect }
-                    })
+                        let original = window_id.ok_or_else(stale)?;
+                        if let Some(before) = &report.window_before {
+                            crate::appkit::sheet::check_transition(b.pid, original, &before.ids)?;
+                        } else if !matches!(requested, Action::WaitFor(..)) {
+                            // A key-window notification can itself open a popup.
+                            // Record the original windows before sending it.
+                            let mut before = crate::appkit::sheet::baseline(b.pid, original)
+                                .ok_or_else(|| anyhow::anyhow!("stale_target: window missing before input observation"))?;
+                            before.background = Some(background);
+                            report.window_before = Some(before);
+                        }
+                        chromium::prepare(c.as_mut().unwrap(), &b, &guard, &requested)?;
+                    }
+                    let mut named = false;
+                    let action = match requested {
+                        Action::ClickNamed(name, ms) => {
+                            let (fresh, i) = lookup::resolve(
+                                c.as_mut().unwrap(),
+                                &b,
+                                &guard,
+                                &ControlTarget::Named(name),
+                                ms,
+                                &lifetime,
+                                cancel.as_ref(),
+                            )?;
+                            let at = Location::Element(i);
+                            let point = fresh.point(at).ok_or_else(stale)?;
+                            let r = fresh.window.frame;
+                            if let Some(p) = &progress {
+                                runtime.block_on(p.sink.before_resolved(
+                                    logical,
+                                    ScreenPoint {
+                                        position: [point.x, point.y],
+                                        window: fresh.window.id,
+                                        bounds: [r.min_x(), r.min_y(), r.size.width, r.size.height],
+                                        active: fresh.active,
+                                    },
+                                ))?;
+                            }
+                            b = Arc::new(fresh);
+                            named = true;
+                            Action::Click(at, crate::MouseButton::Left, 1)
+                        }
+                        Action::WaitFor(target, ms) => {
+                            let (fresh, _) = lookup::resolve(
+                                c.as_mut().unwrap(),
+                                &b,
+                                &guard,
+                                &target,
+                                ms,
+                                &lifetime,
+                                cancel.as_ref(),
+                            )?;
+                            if matches!(target, ControlTarget::FocusedEditor) {
+                                b = Arc::new(fresh);
+                                guard = BatchGuard::new(&b);
+                            }
+                            Action::Wait(0)
+                        }
+                        other => other,
+                    };
+                    #[cfg(target_os = "macos")]
+                    if let Some(original) = window_id {
+                        if let Some(before) = &report.window_before {
+                            crate::appkit::sheet::check_transition(b.pid, original, &before.ids)?;
+                        } else if matches!(
+                            action,
+                            Action::Click(..) | Action::Invoke(..) | Action::Key(..)
+                        ) || (_visual && !matches!(action, Action::Wait(_)))
+                        {
+                            report.window_before = crate::appkit::sheet::baseline(b.pid, original);
+                        }
+                        if _visual {
+                            if let Some(before) = report.window_before.as_mut()
+                                .filter(|b| b.watch.is_none())
+                            {
+                                let feedback = progress.as_ref().map(|p| p.sink.clone());
+                                let restore = feedback
+                                    .as_ref()
+                                    .map(|f| runtime.block_on(f.before_observe(true)))
+                                    .transpose()?;
+                                let mut watch = session.start(
+                                    b.pid,
+                                    &b.window,
+                                    feedback,
+                                    cancel.clone(),
+                                    restore,
+                                )?;
+                                watch.prepare(|| lifetime.is_closed())?;
+                                // A panel may have opened while acquiring the first frame.
+                                // Treat it just like a transition between batch steps.
+                                crate::appkit::sheet::check_transition(
+                                    b.pid,
+                                    original,
+                                    &before.ids,
+                                )?;
+                                before.watch = Some(watch);
+                            }
+                        }
+                    }
+                    if let Action::Wait(ms) = action {
+                        sleep_blocking(ms, &lifetime, cancel.as_ref(), "wait").map(|()| {
+                            ActionEvidence {
+                                delivery: "wait",
+                                effect: Effect::Verified,
+                            }
+                        })
+                    } else {
+                        run_app_action(
+                            c.take().unwrap(),
+                            &mut b,
+                            action,
+                            named,
+                            &mut guard,
+                            Dispatch {
+                                #[cfg(target_os = "macos")]
+                                watch: report
+                                    .window_before
+                                    .as_mut()
+                                    .and_then(|base| base.watch.as_mut()),
+                                lifetime: &lifetime,
+                                cancel: cancel.clone(),
+                            },
+                        )
+                        .map_err(classify_action_error)
+                        .map(|(mut worker, probe, delivery)| {
+                            // The backend has accepted the input. A late observation
+                            // failure cannot undo delivery or justify a second click.
+                            let effect = observe_effect(
+                                &mut worker,
+                                &b,
+                                &app,
+                                probe,
+                                idx + 1 < total,
+                                &lifetime,
+                                cancel.as_ref(),
+                            );
+                            #[cfg(target_os = "macos")]
+                            if effect == Effect::Verified {
+                                if let Some(watch) = report
+                                    .window_before
+                                    .as_mut()
+                                    .and_then(|base| base.watch.as_mut())
+                                {
+                                    watch.verified();
+                                }
+                            }
+                            c = Some(worker);
+                            ActionEvidence { delivery, effect }
+                        })
+                    }
                 };
+                let outcome = run_step(request.action, &lifetime, cancel.as_ref(), dispatch);
                 finish(outcome.is_ok());
                 match outcome {
                     Ok(evidence) => {
                         report.completed += 1;
                         report.evidence.push(evidence);
+                        #[cfg(target_os = "macos")]
+                        if let Some(background) = background {
+                            if let Err(err) = background.check_after() {
+                                // Preserve the evidence for an accepted press.
+                                // Replaying it could duplicate a side effect.
+                                report.error = Some(BatchFailure::Rejected(format!(
+                                    "{err}. Step {} was already dispatched. Inspect the result before continuing. Do not repeat it.",
+                                    logical + 1
+                                )));
+                                return Ok(report);
+                            }
+                        }
                     }
                     Err(err) => {
-                        report.error = Some(err.to_string());
+                        let failure = err.downcast::<BatchFailure>()
+                            .unwrap_or_else(|err| BatchFailure::Rejected(err.to_string()));
+                        #[cfg(target_os = "macos")]
+                        if let (Some(background), BatchFailure::ActionFailed(reason)) = (background, &failure) {
+                            if let Err(change) = background.check_after() {
+                                report.error = Some(BatchFailure::ActionFailed(format!(
+                                    "{reason}. {change}. Input may have been delivered. Inspect the result before continuing."
+                                )));
+                                return Ok(report);
+                            }
+                        }
+                        report.error = Some(failure);
                         return Ok(report);
                     }
                 }
             }
+            #[cfg(target_os = "macos")]
+            if original_binding.image.is_some() && original_binding.elements.is_empty()
+                && original_binding.click_evidence.is_some() && !original_binding.dynamic {
+                if let Some(before) = report.window_before.as_mut().filter(|b|b.watch.is_some()) {
+                    before.previous = Some(PreviousImage{slot:image_slot,image:original_binding});
+                }
+            }
             Ok(report)
         })
-        .await?
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|result| result)
+        .map_err(|err| anyhow::anyhow!("{err}. snapshot_id={consumed} consumed. Inspect a fresh observation before continuing."))
     }
+}
+
+// A native AX operation may have opened a panel even when it returned an
+// error. Permission denials, stale bindings and stop signals never opt in.
+fn classify_action_error(err: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        err.downcast_ref::<computer_use::Error>(),
+        Some(computer_use::Error::ActionFailed(_))
+    ) {
+        BatchFailure::ActionFailed(err.to_string()).into()
+    } else {
+        err
+    }
+}
+
+#[test]
+fn only_native_action_failures_can_trigger_an_observation() {
+    use computer_use::{Error, Permission};
+    let err = classify_action_error(Error::ActionFailed("AXPress failed".into()).into());
+    assert!(matches!(
+        err.downcast_ref::<BatchFailure>(),
+        Some(BatchFailure::ActionFailed(_))
+    ));
+    for rejected in [
+        stale(),
+        Error::PermissionDenied(Permission::Accessibility).into(),
+        Error::Platform("desktop control stopped".into()).into(),
+        anyhow::anyhow!("action failed: AXPress failed"),
+    ] {
+        assert!(!classify_action_error(rejected).is::<BatchFailure>());
+    }
+}
+
+// A plain wait sends no input. Let a temporary popup settle before
+// checking the target for the next action. Live lookups still revalidate.
+fn run_step(
+    action: Action,
+    lifetime: &tokio::sync::oneshot::Sender<()>,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+    dispatch: impl FnOnce(Action) -> Result<ActionEvidence>,
+) -> Result<ActionEvidence> {
+    if let Action::Wait(ms) = action {
+        sleep_blocking(ms, lifetime, cancel, "wait")?;
+        return Ok(ActionEvidence {
+            delivery: "wait",
+            effect: Effect::Verified,
+        });
+    }
+    dispatch(action)
+}
+
+#[test]
+fn session_88_wait_does_not_dispatch_or_skip_the_next_target_check() {
+    let (life, _rx) = tokio::sync::oneshot::channel();
+    let blocked = |_| -> Result<ActionEvidence> {
+        Err(BatchFailure::PanelOpened("popup still visible".into()).into())
+    };
+    let wait = run_step(Action::Wait(1), &life, None, blocked).unwrap();
+    assert_eq!(wait.delivery, "wait");
+    let err = run_step(Action::Type("test".into()), &life, None, blocked).unwrap_err();
+    assert!(err.is::<BatchFailure>());
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let err = run_step(Action::Wait(500), &life, Some(&cancelled), blocked).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
 }
 
 fn sleep_blocking(
@@ -864,7 +1554,7 @@ fn observe_effect(
     cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
 ) -> Effect {
     if matches!(probe, Probe::Unknown) {
-        if more {
+        if more && b.image.is_none() {
             let _ = sleep_blocking(120, lifetime, cancel, "settle");
         }
         return Effect::Unverified;
@@ -895,15 +1585,69 @@ fn observe_effect(
     effect
 }
 
+#[cfg(target_os = "macos")]
+fn expectation(b: &Binding, action: &Action) -> crate::appkit::observe::Expect {
+    use crate::appkit::observe::Expect;
+    use computer_use::keys::{Key, KeyChord, Modifiers};
+    let index = match action {
+        Action::Click(at, ..) => b.hit(*at),
+        Action::Invoke(i, _) => Some(*i),
+        Action::Key(k)
+            if k.parse::<KeyChord>().is_ok_and(|k| {
+                k.modifiers.contains(Modifiers::META)
+                    && (matches!(k.key, Key::Char('o' | 's' | 'O' | 'S'))
+                        || (k.modifiers.contains(Modifiers::SHIFT)
+                            && matches!(k.key, Key::Char('n' | 'N'))))
+            }) =>
+        {
+            return Expect::Panel
+        }
+        _ => return Expect::Ordinary,
+    };
+    let control = index.and_then(|i| b.elements.get(i));
+    if control
+        .and_then(|e| e.title.as_deref())
+        .is_some_and(|title| {
+            crate::appkit::sheet::panel_title(title.trim_end().trim_end_matches(['.', '…']))
+        })
+    {
+        Expect::Panel
+    } else if control.is_some_and(|e| {
+        matches!(
+            e.role.to_ascii_lowercase().as_str(),
+            "textbox" | "textfield" | "text field" | "textarea" | "checkbox" | "radio" | "slider"
+        )
+    }) {
+        Expect::Ordinary
+    } else {
+        Expect::Response
+    }
+}
+
+// The observation and cancellation guards are scoped to one dispatch.
+struct Dispatch<'a> {
+    #[cfg(target_os = "macos")]
+    watch: Option<&'a mut crate::appkit::observe::Watch>,
+    lifetime: &'a Arc<tokio::sync::oneshot::Sender<()>>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
 fn run_app_action(
     mut c: Computer<Platform>,
-    b: Arc<Binding>,
-    app: String,
+    binding: &mut Arc<Binding>,
     action: Action,
+    named: bool,
     guard: &mut BatchGuard,
-    lifetime: Arc<tokio::sync::oneshot::Sender<()>>,
-    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    dispatch: Dispatch<'_>,
 ) -> Result<(Computer<Platform>, Probe, &'static str)> {
+    #[cfg(target_os = "macos")]
+    let mut action = action;
+    let b = &**binding;
+    let app = format!("pid:{}", b.pid);
+    let lifetime = dispatch.lifetime.clone();
+    let cancel = dispatch.cancel;
+    #[cfg(target_os = "macos")]
+    let watch = dispatch.watch;
     #[cfg(not(target_os = "macos"))]
     if matches!(
         action,
@@ -913,35 +1657,74 @@ fn run_app_action(
     }
     #[cfg(target_os = "macos")]
     let focus = c.backend().focus.clone();
-    let opts = window_options(&b);
+    #[cfg(target_os = "macos")]
+    let background = c.backend().background;
+    let opts = lookup::target_options(b, named);
+    #[cfg(target_os = "macos")]
+    let opts = opts.include_tree(named || b.image.is_none());
     // Focus can move asynchronously after a click. Only re-read state, never
     // re-issue the preceding action, and never wait through a window switch.
     let mut delays = [40, 80].into_iter();
     loop {
-        let state = c.get_app_state(&app, &opts)?;
-        if state.app.name != b.name
-            || state.app.pid != Some(b.pid)
-            || !same_window(&state.window, &b.window, guard.mutated)
-            || lifetime.is_closed()
-            || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
-        {
-            return Err(stale());
+        #[cfg(target_os = "macos")]
+        if let Some(background) = background {
+            background.check()?;
         }
-        match guard.check(&b, state, &action) {
-            Ok(()) => break,
+        let state = c.get_app_state(&app, &opts)?;
+        let b = &**binding;
+        if lifetime.is_closed() || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+            bail!("desktop control stopped before input");
+        }
+        b.check_window(state, guard.mutated)?;
+        #[cfg(target_os = "macos")]
+        crate::appkit::sheet::check_unblocked(b.pid, b.window.id)?;
+        #[cfg(target_os = "macos")]
+        let validation = if background.is_some()
+            && b.image.is_none()
+            && matches!(action, Action::Click(_, crate::MouseButton::Left, 1))
+        {
+            chromium::validate_click(guard, binding, state, &mut action)
+        } else {
+            guard.check(binding, state, &action)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let validation = guard.check(binding, state, &action);
+        match validation {
+            Ok(()) => {}
             Err(err) if guard.mutated && matches!(action, Action::Type(_) | Action::Key(_)) => {
                 let Some(delay) = delays.next() else {
                     return Err(err);
                 };
                 sleep_blocking(delay, &lifetime, cancel.as_ref(), "focus")?;
+                continue;
             }
             Err(err) => return Err(err),
         }
+        if named {
+            let Action::Click(Location::Element(i), ..) = action else {
+                unreachable!()
+            };
+            let name = binding.elements[i].title.as_deref().ok_or_else(stale)?;
+            anyhow::ensure!(
+                lookup::unique(state, name)? == Some(i),
+                "named target changed before click"
+            );
+        }
+        break;
     }
+    let b = binding.clone();
+    #[cfg(target_os = "macos")]
+    if let Some(background) = background {
+        background.check()?;
+    }
+    #[cfg(target_os = "macos")]
+    guard.check_visual(c.backend(), &b, &action, watch.as_deref())?;
     guard.record(&b, &action);
     let state = c.state(&app).ok_or_else(stale)?;
     let probe = Probe::new(&b, state, &action);
     let b_window = state.window.clone();
+    #[cfg(target_os = "macos")]
+    b.adjust_visual_pages(state, &mut action, crate::appkit::hit::scroll_viewport)?;
     #[cfg(target_os = "macos")]
     let element_needs_pointer = if let Action::Click(Location::Element(i), button, count) = action {
         let needs = match (button, count) {
@@ -966,6 +1749,7 @@ fn run_app_action(
             action,
             Action::Click(Location::Element(_), crate::MouseButton::Left, 1) | Action::Invoke(..)
         ) && !element_needs_pointer
+            && background.is_none()
         {
             focus.before_press(&state.app, &b_window)?;
         }
@@ -975,25 +1759,63 @@ fn run_app_action(
     #[cfg(target_os = "macos")]
     if let Action::Click(at @ Location::Pixel(_), crate::MouseButton::Left, 1) = action {
         if b.pid != std::process::id() {
-            use computer_use::Backend;
             let info = state.app.clone();
             let point = b.point(at).ok_or_else(stale)?;
-            if let Some(control) =
-                crate::appkit::resolve_press(c.backend(), &info, &b_window, point)?
-            {
-                focus.before_press(&info, &b_window)?;
+            // Verify the app-local AX hit even when the index was stable:
+            // another control may now be covering the screenshot point.
+            let expected = (background.is_some() || b.dynamic)
+                .then(|| b.hit(at))
+                .flatten()
+                .and_then(|i| state.element(i))
+                .filter(|e| {
+                    !e.states.contains(computer_use::ElementStates::EDITABLE)
+                        && e.primary_action().is_some_and(|a| a.name == "AXPress")
+                });
+            if let Some(control) = crate::appkit::resolve_press(
+                c.backend(),
+                &info,
+                &b_window,
+                point,
+                expected,
+                b.click_evidence.as_deref().zip(watch.as_deref()),
+            )? {
+                anyhow::ensure!(
+                    !b.dynamic || expected.is_some() || b.elements.is_empty(),
+                    "The dynamic screenshot target changed. Inspect a fresh observation."
+                );
+                if background.is_none() {
+                    focus.before_press(&info, &b_window)?;
+                }
                 if lifetime.is_closed()
                     || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
                 {
                     bail!("desktop control stopped");
                 }
-                tracing::debug!(pid = b.pid, "window click via AXPress");
-                c.backend().perform_action(&control, "AXPress")?;
+                if let Some(watch) = watch {
+                    let expect = if control.opens_panel() {
+                        crate::appkit::observe::Expect::Panel
+                    } else {
+                        expectation(&b, &action)
+                    };
+                    watch.arm_action(expect, &action, Some(point))?;
+                }
+                tracing::debug!("window click via AXPress");
+                control.perform(c.backend())?;
                 return Ok((c, probe, "accessibility"));
             }
+            if b.dynamic && expected.is_some() {
+                anyhow::ensure!(watch.is_some() && matches!(b.click_evidence.as_deref(),
+                    Some(crate::appkit::ClickEvidence::Stream(_))),
+                    "Cannot verify a moving group target. Take a fresh app screenshot before clicking.");
+            }
             crate::macos::input_access()?;
-            tracing::debug!(pid = b.pid, "window click via synthetic focus");
+            tracing::debug!("window click via synthetic focus");
         }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(watch) = watch {
+        let at = verification::locations(&action)[0].and_then(|at| b.point(at));
+        watch.arm_action(expectation(&b, &action), &action, at)?;
     }
     #[cfg(target_os = "macos")]
     let main = requires_appkit(b.pid, &action);
@@ -1005,7 +1827,7 @@ fn run_app_action(
             Action::Scroll(..) => "wheel",
             Action::SetValue(..) | Action::SelectText(..) | Action::Invoke(..) => "accessibility",
             Action::Type(..) | Action::Key(..) => "keyboard",
-            Action::Wait(..) => unreachable!(),
+            Action::Wait(..) | Action::WaitFor(..) | Action::ClickNamed(..) => unreachable!(),
         };
         (|| -> Result<()> {
             if lifetime.is_closed() || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -1116,10 +1938,15 @@ fn run_app_action(
                         let target = InputTarget {
                             app: &state.app,
                             window: Some(&b_window),
-                            delivery: Delivery::FocusedBackground,
+                            delivery: if background.is_some() {
+                                Delivery::Background
+                            } else {
+                                Delivery::FocusedBackground
+                            },
                         };
                         crate::appkit::drag(&focus, target, start, end, duration_ms, || {
                             lifetime.is_closed()
+                                || background.is_some_and(|target| target.check().is_err())
                                 || cancel
                                     .as_ref()
                                     .is_some_and(|flag| flag.load(Ordering::Acquire))
@@ -1244,7 +2071,9 @@ fn run_app_action(
                         _ => unreachable!(),
                     }
                 }
-                Action::Wait(_) => unreachable!("Wait handled before dispatch"),
+                Action::Wait(_) | Action::WaitFor(..) | Action::ClickNamed(..) => {
+                    unreachable!("Wait handled before dispatch")
+                }
             }
             Ok(())
         })()?;
@@ -1268,11 +2097,28 @@ fn binding_is_scoped_and_single_use() {
         pid: 8,
         active: true,
         focused: None,
+        #[cfg(target_os = "macos")]
+        truncated: false,
+        #[cfg(target_os = "macos")]
+        click_evidence: None,
+        #[cfg(target_os = "macos")]
+        visual_focus: None,
         elements: vec![],
         image: Some([400, 300]),
+        dynamic: false,
     });
-    assert!(backend.take("Other", 10).is_err());
-    assert!(backend.take("Editor", 11).is_err());
+    let take = |app: &str, snapshot_id| {
+        backend.take(
+            &[Request {
+                app: app.to_owned(),
+                snapshot_id,
+                action: Action::Wait(1),
+            }],
+            None,
+        )
+    };
+    assert!(take("Other", 10).is_err());
+    assert!(take("Editor", 11).is_err());
     assert_eq!(
         backend.screen_point("Editor", 10, Location::Pixel([200, 150])),
         Some(ScreenPoint {
@@ -1285,8 +2131,21 @@ fn binding_is_scoped_and_single_use() {
     assert!(backend
         .screen_point("Editor", 10, Location::Pixel([400, 0]))
         .is_none());
-    assert!(backend.take("Editor", 10).is_ok());
-    assert!(backend.take("Editor", 10).is_err());
+    #[cfg(target_os = "macos")]
+    {
+        let click = Request {
+            app: "Editor".into(),
+            snapshot_id: 10,
+            action: Action::Click(Location::Pixel([20, 10]), crate::MouseButton::Left, 1),
+        };
+        let err = backend
+            .take_for_input(&[click], None, false)
+            .err()
+            .expect("no live grant");
+        assert!(err.to_string().contains("snapshot_id unchanged"));
+    }
+    assert!(take("Editor", 10).is_ok());
+    assert!(take("Editor", 10).is_err());
 }
 
 #[test]
@@ -1362,7 +2221,7 @@ fn same_window_allows_title_change_after_mutation_only() {
 }
 
 #[cfg(test)]
-mod targeting_tests {
+pub(crate) mod targeting_tests {
     use super::*;
     use computer_use::{
         keys::KeyChord, Action as AxAction, Backend, Capture, CaptureRequest, Delivery,
@@ -1377,16 +2236,23 @@ mod targeting_tests {
         Scroll(Point, f64, f64),
     }
 
-    struct Fixture {
+    #[derive(Default)]
+    pub(super) struct Fixture {
+        #[cfg(target_os = "macos")]
+        visual: Option<WindowInfo>,
         nodes: Vec<RawNode<usize>>,
         events: Arc<Mutex<Vec<Event>>>,
-        fail_action: std::sync::atomic::AtomicBool,
+        fail_action: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Backend for Fixture {
         type Handle = usize;
 
         fn list_apps(&self) -> computer_use::Result<Vec<AppInfo>> {
+            #[cfg(target_os = "macos")]
+            if self.visual.is_some() {
+                return Ok(vec![AppInfo::new("Google Chrome").with_pid(7)]);
+            }
             Ok(vec![AppInfo::new("Editor").with_pid(7)])
         }
 
@@ -1395,13 +2261,28 @@ mod targeting_tests {
             _: &AppInfo,
             req: &CaptureRequest,
         ) -> computer_use::Result<Capture<usize>> {
+            #[cfg(target_os = "macos")]
+            if let Some(surface) = &self.visual {
+                assert_eq!(req.window, surface.id);
+                assert!(!req.include_screenshot && !req.include_tree);
+                // Chrome may expose the same tab with an application suffix in AX.
+                let mut ax = surface.clone();
+                ax.title = Some("Inbox - Google Chrome".into());
+                return crate::appkit::visual_capture(
+                    req,
+                    || true,
+                    || vec![surface.clone()],
+                    || Ok(Capture::new(ax)),
+                );
+            }
             let mut capture = Capture::new(WindowInfo::new(
                 Some(4),
                 None,
                 Rect::new(100., 200., 800., 600.),
             ));
             if req.include_tree {
-                capture.nodes = self.nodes.clone();
+                capture.truncated = self.nodes.len() > req.max_nodes;
+                capture.nodes = self.nodes.iter().take(req.max_nodes).cloned().collect();
             }
             Ok(capture)
         }
@@ -1457,7 +2338,13 @@ mod targeting_tests {
         }
     }
 
-    fn fixture(page_action: bool, primary_action: bool) -> (Computer<Fixture>, Binding) {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn button() -> Element {
+        let (c, _) = fixture(false, true);
+        c.state("Editor").unwrap().elements[2].clone()
+    }
+
+    pub(super) fn fixture(page_action: bool, primary_action: bool) -> (Computer<Fixture>, Binding) {
         let node = |handle, parent, role, frame| {
             let mut data = ElementData::new(role, role);
             data.frame = Some(frame);
@@ -1483,8 +2370,7 @@ mod targeting_tests {
         }
         let mut computer = Computer::with_backend(Fixture {
             nodes,
-            events: Arc::new(Mutex::new(Vec::new())),
-            fail_action: std::sync::atomic::AtomicBool::new(false),
+            ..Default::default()
         })
         .delivery(Delivery::FocusedBackground);
         let state = computer.get_app_state("Editor", &options()).unwrap();
@@ -1494,11 +2380,271 @@ mod targeting_tests {
             pid: 7,
             window: state.window.clone(),
             active: false,
+            #[cfg(target_os = "macos")]
+            truncated: state.truncated,
+            #[cfg(target_os = "macos")]
+            click_evidence: None,
+            #[cfg(target_os = "macos")]
+            visual_focus: None,
             elements: state.elements.iter().map(Identity::from).collect(),
             focused: None,
             image: None,
+            dynamic: false,
         };
         (computer, binding)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn chrome_dispatches_once_to_the_renumbered_handle_even_on_ax_failure() {
+        let (fixture, mut b) = fixture(false, true);
+        let mut nodes = fixture.backend().nodes.clone();
+        nodes[2].data.title = Some("Test tab".into());
+        nodes[2].data.platform_role = "AXRadioButton".into();
+        let capture = |nodes| {
+            let mut c = Computer::with_backend(Fixture {
+                nodes,
+                ..Default::default()
+            })
+            .delivery(Delivery::Background);
+            let mut state = c.get_app_state("Editor", &options()).unwrap().clone();
+            state.app.name = "Google Chrome".into();
+            (c, state)
+        };
+        let (_, before) = capture(nodes.clone());
+        b.name = before.app.name.clone();
+        b.elements = before.elements.iter().map(Identity::from).collect();
+        let original = Arc::new(b);
+
+        // The old index now points at another actionable control.
+        let mut sibling = nodes[2].clone();
+        sibling.handle = 80;
+        sibling.data.title = Some("Unrelated tab".into());
+        sibling.data.frame = Some(Rect::new(210., 260., 80., 20.));
+        nodes.insert(2, sibling);
+        for fail in [false, true] {
+            let (mut c, live) = capture(nodes.clone());
+            c.backend().fail_action.store(fail, Ordering::Relaxed);
+            let mut guard = BatchGuard::new(&original);
+            let mut b = original.clone();
+            let mut action = Action::Click(Location::Element(2), crate::MouseButton::Left, 1);
+            chromium::validate_click(&mut guard, &mut b, &live, &mut action).unwrap();
+            let Action::Click(at, button, count) = action else {
+                unreachable!()
+            };
+            assert!(matches!(at, Location::Element(3)));
+            assert_eq!(lookup::unique(&live, "Test tab").unwrap(), Some(3));
+            let target = b.checked(&live, at).unwrap();
+            let result = c.click("Editor", target, click_options(at, button, count, false));
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(
+                *c.backend().events.lock().unwrap(),
+                [Event::Action(2, "AXPress".into())]
+            );
+            assert_eq!(original.elements.len(), 3);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn panel_openers_use_the_longer_watch_for_pixels_and_controls() {
+        use crate::appkit::observe::Expect;
+        let (_, mut b) = fixture(false, true);
+        b.image = Some([400, 300]);
+        let click = |at| Action::Click(at, crate::MouseButton::Left, 1);
+        for title in ["New Folder", "新建文件夹", "Open…", "Save As..."] {
+            b.elements[2].title = Some(title.into());
+            for at in [Location::Element(2), Location::Pixel([20, 35])] {
+                assert!(expectation(&b, &click(at)) == Expect::Panel);
+            }
+        }
+        assert!(expectation(&b, &Action::Key("cmd+shift+n".into())) == Expect::Panel);
+        b.elements[2].title = Some("Continue".into());
+        assert!(expectation(&b, &click(Location::Element(2))) == Expect::Response);
+        b.elements[2].role = "textbox".into();
+        assert!(expectation(&b, &click(Location::Element(2))) == Expect::Ordinary);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[ignore = "requires the isolated HuskTileFixture popup and Screen Recording"]
+    async fn session_88_live_popup_returns_a_fresh_image() -> Result<()> {
+        use crate::appkit::{background, observe::Expect, sheet};
+        let app = std::env::var("HUSK_TEST_PANEL_APP")?;
+        assert_eq!(app, "HuskTileFixture");
+        let pid = std::env::var("HUSK_TEST_PID")?.parse()?;
+        let original = std::env::var("HUSK_TEST_PARENT_ID")?.parse()?;
+        let backend = Native::default();
+        let first = backend.screenshot(&app, Some(original)).await?;
+        let consume = |snapshot_id| {
+            backend.take(
+                &[Request {
+                    app: app.clone(),
+                    snapshot_id,
+                    action: Action::Key("cmd+shift+a".into()),
+                }],
+                None,
+            )
+        };
+        let b = consume(first.snapshot_id)?;
+        assert_eq!(b.pid, pid);
+        let mut before = sheet::baseline(pid, original).unwrap();
+        before.background = Some(background::Target::begin(pid, original)?);
+        let mut watch = backend.1.start(pid, &b.window, None, None, None)?;
+        watch.prepare(|| false)?;
+        watch.arm(Expect::Ordinary)?;
+        before.watch = Some(watch);
+        // The fixture shows and dismisses its own child window. No input
+        // is posted to any process by this test.
+        std::fs::File::create_new(std::env::var("HUSK_TEST_TRIGGER")?)?;
+        assert!(before.visual_change(original).await?);
+        let (image, note) = backend
+            .screenshot_after_input(&app, original, before, &|| Ok(()))
+            .await?;
+        assert_eq!(image.window_id, Some(original));
+        assert_eq!(image.size, first.size);
+        assert_ne!(image.snapshot_id, first.snapshot_id);
+        let note = note.unwrap_or_default();
+        assert!(note.contains("reverted"), "{note}");
+        assert!(!note.contains(r#""view":"delta""#));
+        assert!(consume(first.snapshot_id).is_err());
+        assert!(backend
+            .screen_point(&app, image.snapshot_id, Location::Pixel([12, 12]))
+            .is_some());
+        let next = consume(image.snapshot_id)?;
+        assert_eq!(next.window.id, Some(original));
+        assert!(consume(image.snapshot_id).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[ignore = "requires the isolated HuskTileFixture scroll view and Screen Recording"]
+    async fn session_89_continuous_scroll_feedback() -> Result<()> {
+        use crate::appkit::{background, hit, sheet};
+        let app = std::env::var("HUSK_TEST_PANEL_APP")?;
+        assert_eq!(app, "HuskTileFixture");
+        let pid = std::env::var("HUSK_TEST_PID")?.parse()?;
+        let original = std::env::var("HUSK_TEST_PARENT_ID")?.parse()?;
+        let backend = Native::default();
+        let mut image = backend.screenshot(&app, Some(original)).await?;
+        let trigger = std::env::var("HUSK_TEST_TRIGGER")?;
+        for (x, pages) in [(500, 0.7), (500, 0.7), (600, 0.8)] {
+            let at = Location::Pixel([x, 400]);
+            let request = Request {
+                app: app.clone(),
+                snapshot_id: image.snapshot_id,
+                action: Action::Scroll(at, crate::ScrollDir::Down, ScrollAmount::Pages(pages)),
+            };
+            let b = backend.take(std::slice::from_ref(&request), None)?;
+            assert_eq!(b.pid, pid);
+            let mut before = sheet::baseline(pid, original).unwrap();
+            before.background = Some(background::Target::begin(pid, original)?);
+            let mut watch = backend.1.start(pid, &b.window, None, None, None)?;
+            watch.prepare(|| false)?;
+            BatchGuard::new(&b).check_visual(
+                &Platform::default(),
+                &b,
+                &request.action,
+                Some(&watch),
+            )?;
+            let point = b.point(at).unwrap();
+            watch.arm_action(
+                expectation(&b, &request.action),
+                &request.action,
+                Some(point),
+            )?;
+            before.watch = Some(watch);
+            assert!(hit::visible_at(&sheet::stack(pid), &b.window, point));
+            // Only the fixture scrolls its own NSScrollView. No input posted.
+            std::fs::File::create_new(&trigger)?;
+            let (next, note) = backend
+                .screenshot_after_input(&app, original, before, &|| Ok(()))
+                .await?;
+            assert_eq!(next.window_id, Some(original));
+            assert_ne!(next.snapshot_id, image.snapshot_id);
+            assert!(next.png != image.png);
+            let note = note.unwrap_or_default();
+            assert!(note.contains(r#""screen_changed":true"#), "{note}");
+            assert!(backend.screen_point(&app, image.snapshot_id, at).is_none());
+            assert!(backend.screen_point(&app, next.snapshot_id, at).is_some());
+            assert!(
+                !note.contains("dynamic:"),
+                "the settled viewport should be usable without another lookup"
+            );
+            image = next;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn session_88_read_only_tree_and_image_share_one_input_grant() {
+        let (_, mut tree) = fixture(false, true);
+        tree.id = 3;
+        tree.window.title = Some("Inbox - Google Chrome".into());
+        let mut image = tree.clone();
+        image.id = 2;
+        image.window.title = Some("Inbox".into());
+        image.image = Some([400, 300]);
+        image.elements.clear();
+        let backend = Native::default();
+        let pixel = Location::Pixel([100, 50]);
+        let take = |id, action| {
+            backend.take(
+                &[Request {
+                    app: "Editor".into(),
+                    snapshot_id: id,
+                    action,
+                }],
+                None,
+            )
+        };
+        for use_image in [true, false] {
+            backend.bind(image.clone());
+            backend.bind(tree.clone());
+            assert!(backend.screen_point("Editor", 2, pixel).is_some());
+            assert!(backend
+                .screen_point("Editor", 3, Location::Element(2))
+                .is_some());
+            assert!(take(3, Action::Hover(pixel)).is_err());
+            assert!(take(2, Action::Hover(Location::Element(2))).is_err());
+            if use_image {
+                let b = take(2, Action::Key("cmd+shift+a".into())).unwrap();
+                assert_eq!(b.image, image.image);
+            } else {
+                let b = take(3, Action::Hover(Location::Element(2))).unwrap();
+                assert!(b.image.is_none());
+            }
+            assert!(take(2, Action::Key("cmd+shift+a".into())).is_err());
+            assert!(take(3, Action::Hover(Location::Element(2))).is_err());
+        }
+
+        for change in ["name", "pid", "id", "frame", "missing", "new image"] {
+            let mut other = tree.clone();
+            match change {
+                "name" => other.name = "Other".into(),
+                "pid" => other.pid += 1,
+                "id" => other.window.id = Some(7),
+                "frame" => other.window.frame = other.window.frame.offset(1., 0.),
+                "missing" => other.window.id = None,
+                _ => other.image = Some([400, 300]),
+            }
+            backend.bind(image.clone());
+            backend.bind(other);
+            assert!(
+                backend.screen_point("Editor", 2, pixel).is_none(),
+                "{change}"
+            );
+            assert!(take(2, Action::Key("cmd+shift+a".into())).is_err());
+        }
+        backend.bind(image);
+        backend.bind(tree.clone());
+        tree.id = 4;
+        backend.bind(tree);
+        assert!(take(3, Action::Hover(Location::Element(2))).is_err());
+        backend.clear();
+        assert!(take(2, Action::Hover(pixel)).is_err());
+        assert!(take(4, Action::Hover(Location::Element(2))).is_err());
     }
 
     #[tokio::test]
@@ -1528,6 +2674,9 @@ mod targeting_tests {
             ];
             let error = backend.perform_batch(batch, None).await.err().unwrap();
             assert!(error.to_string().contains("step 3"));
+            assert!(backend
+                .screen_point("Editor", 1, Location::Element(2))
+                .is_some());
         }
         b.image = Some([400, 300]);
         assert!(b
@@ -1536,6 +2685,195 @@ mod targeting_tests {
         assert!(b.preflight(&Action::SetValue(2, "hello".into())).is_err());
         assert!(b.preflight(&Action::Hover(Location::Pixel([0, 0]))).is_ok());
         assert!(computer.backend().events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_lookup_requires_one_visible_exact_name_and_same_window() {
+        let (c, b) = fixture(false, true);
+        let mut state = c.state("Editor").unwrap().clone();
+        let guard = BatchGuard::new(&b);
+        let target = ControlTarget::Named("New".into());
+        let find = |state: &AppState| lookup::find(&b, &guard, state, &target);
+        state.elements[2].title = Some("New document".into());
+        assert_eq!(find(&state).unwrap(), None);
+        state.elements[2].title = Some("New".into());
+        assert_eq!(find(&state).unwrap(), Some(2));
+        state.elements[1].title = Some("New".into());
+        assert!(find(&state).is_err());
+        state.elements[1].states.insert(ElementStates::DISABLED);
+        assert_eq!(find(&state).unwrap(), Some(2));
+        state.elements[2].states.insert(ElementStates::OFFSCREEN);
+        assert_eq!(find(&state).unwrap(), None);
+        state.truncated = true;
+        assert!(find(&state).is_err());
+        state.truncated = false;
+        state.app.pid = Some(8);
+        assert!(find(&state).is_err());
+        state.app.pid = Some(7);
+        state.window.id = Some(9);
+        assert!(find(&state).is_err());
+    }
+
+    #[test]
+    fn named_click_can_find_a_late_title_only_when_the_whole_tree_fits() {
+        let (original, b) = fixture(false, true);
+        let (life, _rx) = tokio::sync::oneshot::channel();
+        let guard = BatchGuard::new(&b);
+        let title = "A late page title";
+        let target = ControlTarget::Named(title.into());
+        for (count, duplicate) in [(MAX_NODES + 4, false), (MAX_NODES + 4, true), (1201, false)] {
+            let mut nodes = original.backend().nodes.clone();
+            for i in nodes.len()..count {
+                let mut row = nodes[2].clone();
+                row.handle = i;
+                if i == MAX_NODES + 1 || (duplicate && i == MAX_NODES + 2) {
+                    row.data.title = Some(title.into());
+                }
+                nodes.push(row);
+            }
+            let mut c = Computer::with_backend(Fixture {
+                nodes,
+                ..Default::default()
+            });
+            assert!(
+                c.get_app_state("pid:7", &window_options(&b))
+                    .unwrap()
+                    .truncated
+            );
+            let result = lookup::resolve(&mut c, &b, &guard, &target, 1500, &life, None);
+            if count > 1200 || duplicate {
+                assert!(result.is_err());
+                assert!(c.backend().events.lock().unwrap().is_empty());
+                continue;
+            }
+            let (fresh, i) = result.unwrap();
+            assert_eq!(i, MAX_NODES + 1);
+            let live = c
+                .get_app_state("pid:7", &lookup::target_options(&fresh, true))
+                .unwrap();
+            assert_eq!(lookup::unique(live, title).unwrap(), Some(i));
+            let at = Location::Element(i);
+            let checked = fresh.checked(live, at).unwrap();
+            c.click(
+                "pid:7",
+                checked,
+                click_options(at, crate::MouseButton::Left, 1, false),
+            )
+            .unwrap();
+            assert_eq!(
+                *c.backend().events.lock().unwrap(),
+                vec![Event::Action(i, "AXPress".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn editor_wait_requires_click_and_rejects_existing_sibling_or_sensitive_focus() {
+        let (c, mut b) = fixture(false, true);
+        let mut state = c.state("Editor").unwrap().clone();
+        let mut guard = BatchGuard::new(&b);
+        let find = |guard: &BatchGuard, state: &AppState| {
+            lookup::find(&b, guard, state, &ControlTarget::FocusedEditor).unwrap()
+        };
+        state.elements[1].states.insert(ElementStates::EDITABLE);
+        state.focused = Some(1);
+        assert_eq!(find(&guard, &state), None);
+        guard.record(
+            &b,
+            &Action::Click(Location::Element(2), crate::MouseButton::Left, 1),
+        );
+        assert_eq!(find(&guard, &state), Some(1)); // enclosing editor
+        state.elements[2].parent = Some(0);
+        b.elements[2].parent = Some(0);
+        let find = |guard: &BatchGuard, state: &AppState| {
+            lookup::find(&b, guard, state, &ControlTarget::FocusedEditor).unwrap()
+        };
+        assert_eq!(find(&guard, &state), None); // sibling
+        state.elements[1].platform_role = "AXTextArea".into();
+        assert_eq!(find(&guard, &state), Some(1));
+        state.elements[1].platform_role = "AXSecureTextField".into();
+        assert!(lookup::find(&b, &guard, &state, &ControlTarget::FocusedEditor).is_err());
+    }
+
+    #[test]
+    fn named_menu_click_refreshes_image_binding_and_waits_for_a_new_editor() {
+        let (original, mut b) = fixture(false, true);
+        b.image = Some([400, 300]);
+        let mut nodes = original.backend().nodes.clone();
+        nodes[2].data.title = Some("New document".into());
+        let mut c = Computer::with_backend(Fixture {
+            nodes,
+            ..Default::default()
+        })
+        .delivery(Delivery::FocusedBackground);
+        let (life, _rx) = tokio::sync::oneshot::channel();
+        let mut guard = BatchGuard::new(&b);
+        let (fresh, i) = lookup::resolve(
+            &mut c,
+            &b,
+            &guard,
+            &ControlTarget::Named("New document".into()),
+            1500,
+            &life,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fresh.image, None);
+        let at = Location::Element(i);
+        let mut state = c.state("pid:7").unwrap().clone();
+        let target = fresh.checked(&state, at).unwrap();
+        c.click(
+            "pid:7",
+            target,
+            click_options(at, crate::MouseButton::Left, 1, false),
+        )
+        .unwrap();
+        assert_eq!(
+            *c.backend().events.lock().unwrap(),
+            vec![Event::Action(2, "AXPress".into())]
+        );
+        guard.record(&fresh, &Action::Click(at, crate::MouseButton::Left, 1));
+        let editor = &mut state.elements[1];
+        editor.frame = Some(Rect::new(350., 350., 180., 80.));
+        editor.platform_role = "AXTextArea".into();
+        editor.states.insert(ElementStates::EDITABLE);
+        state.focused = Some(1);
+        let find = |state: &AppState| {
+            lookup::find(&fresh, &guard, state, &ControlTarget::FocusedEditor).unwrap()
+        };
+        assert_eq!(find(&state), None);
+        state.elements.pop();
+        assert_eq!(find(&state), Some(1));
+    }
+
+    #[test]
+    fn lookup_timeout_and_cancellation_do_not_dispatch() {
+        let (mut c, b) = fixture(false, true);
+        let guard = BatchGuard::new(&b);
+        let (life, _rx) = tokio::sync::oneshot::channel();
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut run = || {
+            lookup::resolve(
+                &mut c,
+                &b,
+                &guard,
+                &ControlTarget::Named("Missing".into()),
+                10,
+                &life,
+                Some(&cancel),
+            )
+            .err()
+            .unwrap()
+        };
+        assert!(matches!(
+            run().downcast_ref::<BatchFailure>(),
+            Some(BatchFailure::LookupTimeout)
+        ));
+        cancel.store(true, Ordering::Release);
+        let cancelled = run();
+        assert!(cancelled.to_string().contains("cancelled"));
+        assert!(!cancelled.is::<BatchFailure>());
+        assert!(c.backend().events.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1589,6 +2927,35 @@ mod targeting_tests {
         state.elements[1].identifier = Some("other".into());
         assert!(guard.check_focus(&b, &state).is_err());
         assert_eq!(probe.effect(&b, &state), Effect::Unverified);
+    }
+
+    #[test]
+    fn dynamic_screenshot_revalidates_clicks_and_both_drag_endpoints() {
+        let (computer, mut b) = fixture(false, true);
+        b.image = Some([400, 300]);
+        b.dynamic = true;
+        let mut state = computer.state("Editor").unwrap().clone();
+        let button = Location::Pixel([30, 35]);
+        let blank = Location::Pixel([390, 285]);
+        let click = |at| Action::Click(at, crate::MouseButton::Left, 1);
+        let mut guard = BatchGuard::new(&b);
+        assert!(guard.check(&b, &state, &click(button)).is_ok());
+        assert!(guard.check(&b, &state, &click(blank)).is_err());
+        for (from, to) in [(blank, button), (button, blank)] {
+            assert!(guard
+                .check(&b, &state, &Action::Drag(from, to, None))
+                .is_err());
+        }
+        let scroll = Action::Scroll(blank, crate::ScrollDir::Down, ScrollAmount::Pages(1.));
+        assert!(guard.check(&b, &state, &scroll).is_ok());
+        assert!(!guard.mutated);
+        state.elements[2].title = Some("unrelated".into());
+        assert!(guard.check(&b, &state, &click(button)).is_err());
+        state.elements.clear();
+        b.elements.clear();
+        assert!(guard.check(&b, &state, &click(blank)).is_err());
+        b.dynamic = false;
+        assert!(guard.check(&b, &state, &click(blank)).is_ok());
     }
 
     #[test]
@@ -1702,11 +3069,44 @@ mod targeting_tests {
                 lifetime.is_closed()
             },
         );
-        assert!(result.is_err());
+        let error = classify_action_error(result.unwrap_err());
+        assert!(matches!(
+            error.downcast_ref::<BatchFailure>(),
+            Some(BatchFailure::ActionFailed(_))
+        ));
         assert_eq!(
             *events.lock().unwrap(),
             vec![Event::Action(1, "AXScrollDownByPage".into())]
         );
+    }
+
+    #[test]
+    fn a_failed_page_after_an_accepted_page_is_not_a_preflight_refusal() {
+        for accepted in [0, 1] {
+            let (mut computer, _) = fixture(true, false);
+            let events = computer.backend().events.clone();
+            let fail = computer.backend().fail_action.clone();
+            let err = scroll_pages(
+                &mut computer,
+                "Editor",
+                ClickTarget::Element(1),
+                ScrollDirection::Down,
+                2.,
+                || {
+                    fail.store(events.lock().unwrap().len() == accepted, Ordering::Relaxed);
+                    false
+                },
+            )
+            .unwrap_err();
+            assert_eq!(events.lock().unwrap().len(), accepted + 1);
+            assert_eq!(
+                matches!(
+                    err.downcast_ref::<computer_use::Error>(),
+                    Some(computer_use::Error::ActionFailed(_))
+                ),
+                accepted > 0
+            );
+        }
     }
 
     #[test]
@@ -1832,6 +3232,100 @@ mod targeting_tests {
             .scroll_target(&state, Location::Element(2), ScrollDirection::Down, 1.)
             .unwrap();
         assert_eq!(target, ClickTarget::Screen { x: 160., y: 270. });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn session_87_scroll_from_a_visual_chrome_window() -> Result<()> {
+        let (_, mut b) = fixture(false, false);
+        b.name = "Google Chrome".into();
+        b.window = WindowInfo::new(
+            Some(89),
+            Some("Inbox".into()),
+            Rect::new(0., 25., 1710., 1012.),
+        );
+        b.image = Some([1072, 634]);
+        b.elements.clear();
+        let mut c = Computer::with_backend(Fixture {
+            visual: Some(b.window.clone()),
+            ..Default::default()
+        })
+        .delivery(Delivery::Background);
+        let app = "pid:7";
+        let at = Location::Pixel([600, 400]);
+        let mut action = Action::Scroll(at, crate::ScrollDir::Down, ScrollAmount::Pages(0.7));
+        b.preflight(&action)?;
+        let mut guard = BatchGuard::new(&b);
+        let state = c.get_app_state(app, &window_options(&b).include_tree(false))?;
+        b.check_window(state, guard.mutated)?;
+        guard.check(&b, state, &action)?;
+        b.adjust_visual_pages(state, &mut action, |_, _, _, _| None)?;
+        assert!(matches!(
+            action,
+            Action::Scroll(_, _, ScrollAmount::Pages(0.7))
+        ));
+        let target = b.scroll_target(state, at, ScrollDirection::Down, 0.7)?;
+        assert_eq!(
+            scroll_pages(&mut c, app, target, ScrollDirection::Down, 0.7, || false)?,
+            "wheel"
+        );
+        let point = Point::new(600. * 1710. / 1072., 25. + 400. * 1012. / 634.);
+        assert_eq!(
+            *c.backend().events.lock().unwrap(),
+            [Event::Scroll(point, 0., 1012. * 0.8 * 0.7)]
+        );
+        // A nested list is shorter and narrower than the captured window.
+        // Keep the wheel at the original point, including on scaled displays.
+        for (dir, direction, expected) in [
+            (crate::ScrollDir::Down, ScrollDirection::Down, (0., 168.)),
+            (crate::ScrollDir::Left, ScrollDirection::Left, (-280., 0.)),
+        ] {
+            let mut action = Action::Scroll(at, dir, ScrollAmount::Pages(0.7));
+            let state = c.state(app).unwrap();
+            b.adjust_visual_pages(state, &mut action, |pid, window, p, axis| {
+                assert_eq!((pid, window.id, p, axis), (7, Some(89), point, dir));
+                Some(Rect::new(800., 500., 500., 300.))
+            })?;
+            let Action::Scroll(_, _, ScrollAmount::Pages(pages)) = action else {
+                unreachable!()
+            };
+            scroll_pages(&mut c, app, target, direction, pages, || false)?;
+            let events = c.backend().events.lock().unwrap();
+            let Some(Event::Scroll(p, dx, dy)) = events.last() else {
+                unreachable!()
+            };
+            assert_eq!(*p, point);
+            assert!((dx - expected.0).abs() < 1e-6 && (dy - expected.1).abs() < 1e-6);
+        }
+        let mut steps = Action::Scroll(at, crate::ScrollDir::Down, ScrollAmount::Steps(2));
+        b.adjust_visual_pages(
+            c.state(app).unwrap(),
+            &mut steps,
+            |_, _, _, _| unreachable!(),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn stale_window_errors_distinguish_what_changed_without_echoing_titles() {
+        let (c, mut b) = fixture(false, false);
+        let mut state = c.state("Editor").unwrap().clone();
+        b.window.title = Some("Captured tab".into());
+        state.window.title = Some("Private tab".into());
+        let denied = |state: &AppState, reason: &str| {
+            let message = b.check_window(state, false).unwrap_err().to_string();
+            assert!(message.contains("stale_target") && message.contains(reason));
+            assert!(!message.contains("Private") && !message.contains("Captured"));
+        };
+        denied(&state, "title");
+        b.check_window(&state, true).unwrap();
+        state.window.frame = state.window.frame.offset(1., 0.);
+        denied(&state, "moved");
+        assert!(b.check_window(&state, true).is_err());
+        state.window.id = Some(89);
+        denied(&state, "window ID");
+        state.app.pid = Some(17);
+        denied(&state, "application");
     }
 
     #[test]

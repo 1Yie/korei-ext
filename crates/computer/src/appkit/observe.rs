@@ -1,0 +1,1423 @@
+//! A single authorized window supplies physical pixels to a bounded diff
+//! worker. Only the final approved view is cropped and encoded.
+#[cfg(all(test, feature = "metrics"))]
+mod benchmark;
+mod output;
+mod spatial;
+mod worker;
+use super::hit::{Events, Focus};
+use spatial::{Activity, Matrix, Plan};
+use worker::Worker;
+
+const CAPTURE_FPS: u32 = 60;
+const DIFF_HZ: u64 = 60;
+
+mod grid;
+mod session;
+mod stream;
+pub(crate) use session::Session;
+
+use super::sheet;
+use crate::ui::{Feedback, WindowBaseline};
+use anyhow::{ensure, Result};
+use computer_use::{Point, WindowInfo};
+pub(crate) use grid::TileMap;
+use grid::{Grid, Status, QUIET_MS};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
+};
+use stream::Stream;
+
+const POLL: Duration = Duration::from_millis(33);
+// Wake on the first frame. Under load WindowServer can take more than
+// 220 ms to deliver it. Bound startup independently of the action deadline.
+const STARTUP: Duration = Duration::from_millis(330);
+const DEADLINE: Duration = Duration::from_millis(1800);
+const MIN_PANEL_TILES: usize = 12;
+// A single changing tile can be a caret or a window-server startup artifact.
+// Retain it for hit checks without paying for a PNG on every such change.
+const MIN_VIEW_TILES: usize = 4;
+
+fn view_changed(status: Status) -> bool {
+    status.largest >= MIN_VIEW_TILES || status.recovered_largest >= MIN_VIEW_TILES
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Expect {
+    // For known openers a button highlight is not the requested dialog.
+    Panel,
+    Response,
+    Ordinary,
+}
+
+impl Expect {
+    fn ready(self, elapsed: u64, status: Option<Status>) -> bool {
+        if elapsed < QUIET_MS
+            || status.is_some_and(|s| s.moving && !(self == Self::Panel && s.largest_stable))
+        {
+            return false;
+        }
+        match self {
+            Self::Panel => status.is_some_and(|s| {
+                let [cols, rows] = s.largest_span;
+                !s.backdrop_only && s.largest >= MIN_PANEL_TILES && cols >= 4 && rows >= 3
+            }),
+            Self::Response => {
+                elapsed >= 300
+                    && (elapsed >= 1350
+                        || status.is_some_and(|s| !s.backdrop_only && s.largest >= MIN_VIEW_TILES))
+            }
+            Self::Ordinary => elapsed >= 300 || status.is_some_and(|s| s.changed),
+        }
+    }
+}
+
+struct Grant {
+    feedback: Option<Arc<dyn Feedback>>,
+    cancel: Option<Arc<AtomicBool>>,
+    revoked: AtomicBool,
+}
+
+impl Grant {
+    // Latch revocation. A later grant belongs to a different input lease.
+    fn check(&self) -> Result<()> {
+        if self.revoked.load(Ordering::Acquire)
+            || self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::Acquire))
+            || self
+                .feedback
+                .as_ref()
+                .is_some_and(|f| f.check_observe().is_err())
+        {
+            self.revoked.store(true, Ordering::Release);
+            anyhow::bail!("window observation cancelled or permission revoked");
+        }
+        Ok(())
+    }
+}
+
+struct Samples {
+    matrix: Matrix,
+    size: [usize; 2],
+    // Hold only the tiny press neighbourhoods until the final pre-input check.
+    checked: Vec<spatial::CheckedPoint>,
+    opening_panel: bool,
+    delivered: bool,
+    action_revision: u64,
+    target: Option<spatial::Rect>,
+    grid: Grid,
+    epoch: u64,
+    armed: bool,
+    last: Option<u64>,
+    first: Option<Instant>,
+}
+
+impl Samples {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            matrix: Matrix::new(0, 0, spatial::Config::from_env()),
+            size: [0, 0],
+            checked: Vec::new(),
+            opening_panel: false,
+            delivered: false,
+            action_revision: 0,
+            target: None,
+            grid: Grid::new(w, h),
+            epoch: stream::now(),
+            armed: false,
+            first: None,
+            last: None,
+        }
+    }
+
+    fn sample(&mut self, pixels: &[u8], stride: usize, tick: u64) {
+        if self.last.is_some_and(|last| tick <= last) {
+            return;
+        }
+        self.grid
+            .sample(pixels, stride, stream::elapsed_ms(self.epoch, tick));
+        if self.armed && tick < self.epoch {
+            // A callback captured before the action can arrive after arm().
+            // Keep the pixels (a static window might never send more), but
+            // do not attribute this transition to the new action.
+            self.grid.reset();
+            self.action_revision = self.matrix.revision();
+            self.matrix.begin_input();
+        }
+        self.last = Some(tick);
+        self.first.get_or_insert_with(Instant::now);
+    }
+
+    // Only carry a recovered region across actual actions in this batch.
+    // Changes while the stream was warming up preceded the first input.
+    fn arm(&mut self, tick: u64) -> bool {
+        let recovered = self.armed
+            && self
+                .grid
+                .status(stream::elapsed_ms(self.epoch, tick))
+                .recovered_largest
+                >= MIN_PANEL_TILES;
+        self.action_revision = self.matrix.revision();
+        self.armed = true;
+        self.epoch = tick;
+        self.grid.reset();
+        recovered
+    }
+}
+
+// Dropping a source invalidates its callbacks
+// even if the OS is still completing an asynchronous stream switch.
+struct Source {
+    grant: Arc<Mutex<std::sync::Weak<Grant>>>,
+    stream: Stream,
+    worker: Worker,
+    events: Events,
+    samples: Arc<(Mutex<Samples>, Condvar)>,
+}
+
+fn dimensions(win: &WindowInfo) -> (usize, usize) {
+    let size = win.frame.size;
+    let edge = size.width.max(size.height);
+    let scale = |n: f64| ((32. * n / edge).round() as usize).clamp(1, 32) * 8;
+    (scale(size.width), scale(size.height))
+}
+
+impl Source {
+    fn new(pid: u32, win: &WindowInfo, grant: &Arc<Grant>) -> Option<Self> {
+        let (w, h) = dimensions(win);
+        let samples = Arc::new((Mutex::new(Samples::new(w, h)), Condvar::new()));
+        let owner = Arc::new(Mutex::new(Arc::downgrade(grant)));
+        let worker = Worker::start(&samples, &owner, (w, h))?;
+        let send = worker.sender();
+        let current = owner.clone();
+        let stream = Stream::start(
+            pid,
+            win.id?,
+            win.frame.size.width.round() as usize,
+            win.frame.size.height.round() as usize,
+            move |frame| {
+                let grant = current.lock().unwrap().upgrade();
+                grant.is_some_and(|g| g.check().is_ok()) && send(frame)
+            },
+        )?;
+        let wake = Arc::downgrade(&samples);
+        Some(Self {
+            stream,
+            worker,
+            events: Events::start(pid, win, move || {
+                if let Some(samples) = wake.upgrade() {
+                    samples.1.notify_all();
+                }
+            }),
+            samples,
+            grant: owner,
+        })
+    }
+
+    fn ready_samples(&self) -> Option<MutexGuard<'_, Samples>> {
+        let state = self.samples.0.lock().ok()?;
+        if !self.stream.valid() || self.stream.suspended() {
+            return None;
+        }
+        state.first?;
+        Some(state)
+    }
+
+    /// Join the asynchronous comparison for decisions that rely on current
+    /// pixels. Never wait on future motion indefinitely or trust a heartbeat.
+    fn current_samples(&self) -> Option<MutexGuard<'_, Samples>> {
+        let state = self.worker.drain(&self.samples)?;
+        if !self.stream.valid() || self.stream.suspended() {
+            return None;
+        }
+        state.first?;
+        Some(state)
+    }
+
+    fn stats(&self) -> Option<(Status, u64, Instant)> {
+        let state = self.ready_samples()?;
+        Some((
+            state
+                .grid
+                .status(stream::elapsed_ms(state.epoch, stream::now())),
+            state.matrix.revision(),
+            state.first?,
+        ))
+    }
+}
+
+pub(crate) struct Watch {
+    session: Option<std::sync::Weak<Session>>,
+    pid: u32,
+    resumed: bool,
+    idle_change: bool,
+    batch_change: bool,
+    selected: Option<Candidate>,
+    grant: Arc<Grant>,
+    source: Option<Source>,
+    transition: sheet::Transition,
+    window: WindowInfo,
+    started: Instant,
+    expect: Expect,
+    previous_recovery: bool,
+    _restore: Option<Box<dyn Send>>,
+    feedback: ActionState,
+    pending: Option<Plan>,
+    incremental: bool,
+}
+
+#[derive(Default)]
+struct ActionState {
+    focus: Option<Focus>,
+    observed_focus: Option<Focus>,
+    cursor: u64,
+    bounds: Option<computer_use::Rect>,
+    activity: Activity,
+}
+
+pub(crate) struct Candidate {
+    pub(crate) id: u64,
+    pub(crate) window: WindowInfo,
+    revision: Option<u64>,
+    tiles: Option<TileMap>,
+    pub(crate) dynamic: bool,
+    recent_motion: bool,
+    timed_out: bool,
+    note: Option<String>,
+}
+
+impl Candidate {
+    /// A recently moving surface still requires detailed local evidence on
+    /// the next press, even if the frame was quiet throughout PNG encoding.
+    pub(crate) fn requires_detail(&self) -> bool {
+        self.dynamic || self.recent_motion
+    }
+
+    pub(crate) fn take_tiles(&mut self) -> Option<TileMap> {
+        self.tiles.take()
+    }
+
+    // The stream keeps sampling while the selected frame is
+    // resized and encoded. A later frame does not invalidate these pixels.
+    fn confirm_surface(
+        &mut self,
+        captured: &WindowInfo,
+        current: Option<&WindowInfo>,
+        latest: Option<u64>,
+    ) -> Result<()> {
+        let matches = |w: &WindowInfo| w.id == Some(self.id) && w.frame == self.window.frame;
+        ensure!(
+            matches(captured),
+            "Captured window no longer matches the selected surface."
+        );
+        ensure!(
+            current.is_some_and(matches),
+            "Window changed during capture. Inspect the application again."
+        );
+        if let Some(selected) = self.revision {
+            let latest = latest
+                .ok_or_else(|| anyhow::anyhow!("window stream interrupted during capture"))?;
+            self.dynamic |= selected != latest;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn into_note(self) -> Option<String> {
+        const DYNAMIC: &str = "dynamic: The view may still be changing. If the target is clear, \
+            use the returned snapshot_id. Recheck only if unclear. Do not replay the action.";
+        if self.dynamic {
+            Some(match self.note {
+                Some(note) => format!("{DYNAMIC}\n{note}"),
+                None => DYNAMIC.to_owned(),
+            })
+        } else {
+            self.note
+        }
+    }
+}
+
+impl Watch {
+    // Wait for a real pre-input frame. Never backfill a missing baseline
+    // with the first image after dispatch. Fail over to window metadata.
+    pub(crate) fn prepare(&mut self, stopped: impl Fn() -> bool) -> Result<()> {
+        self.prepare_with_timeout(stopped, Duration::from_millis(850))
+    }
+
+    pub(crate) fn prepare_first_view(&mut self, stopped: impl Fn() -> bool) -> Result<()> {
+        // In a fresh host process ScreenCaptureKit may spend over a second
+        // constructing the first content filter, before it submits a frame.
+        // Only a requested initial image gets this cold-start budget.
+        self.prepare_with_timeout(stopped, Duration::from_secs(3))
+    }
+
+    fn prepare_with_timeout(&mut self, stopped: impl Fn() -> bool, cold: Duration) -> Result<()> {
+        if let Some(source) = &self.source {
+            let until = self.started + if self.resumed { STARTUP } else { cold };
+            let mut state = source.samples.0.lock().unwrap();
+            // Idle frames are heartbeats, never replacement pixels. If the
+            // stream lost its cadence, wait for a fresh sample on resume.
+            let missing = |s: &Samples| {
+                s.first.is_none()
+                    // Started and the first Complete frame can both precede
+                    // the fully composited surface. A second revision alone
+                    // is not proof that compositor startup has finished.
+                    || (!self.resumed && s.first.is_some_and(|t| t.elapsed() < POLL * 2))
+                    || source.stream.suspended()
+                    || !source.worker.current(s)
+                    || (self.resumed && !source.stream.fresh())
+            };
+            while missing(&state) && source.stream.valid() && Instant::now() < until {
+                ensure!(!stopped(), "desktop control stopped");
+                drop(state);
+                self.grant.check()?;
+                if self.resumed {
+                    source.stream.probe(false);
+                }
+                state = source.samples.0.lock().unwrap();
+                if !missing(&state) {
+                    break;
+                }
+                let wait = until.saturating_duration_since(Instant::now()).min(POLL);
+                state = source.samples.1.wait_timeout(state, wait).unwrap().0;
+            }
+            let missing = missing(&state) || !source.stream.valid();
+            drop(state);
+            if missing {
+                tracing::debug!(
+                    elapsed_ms = self.started.elapsed().as_millis(),
+                    valid = source.stream.valid(),
+                    suspended = source.stream.suspended(),
+                    "missing pre-input frame, falling back to window metadata"
+                );
+                self.source = None;
+            }
+        }
+        self.grant.check()
+    }
+
+    pub(super) fn check_window(&self, window: &WindowInfo) -> Result<()> {
+        self.grant.check()?;
+        ensure!(
+            self.window.id == window.id && self.window.frame == window.frame,
+            "Window changed before clicking. Inspect a fresh observation."
+        );
+        Ok(())
+    }
+
+    // Called after prepare, before arming the next action. Only the fresh
+    // stream's local neighbourhood can corroborate an anonymous AX group.
+    pub(crate) fn check_point(
+        &self,
+        tiles: &TileMap,
+        window: &WindowInfo,
+        point: Point,
+    ) -> Result<()> {
+        self.check_window(window)?;
+        let matches = self
+            .source
+            .as_ref()
+            .and_then(Source::current_samples)
+            .is_some_and(|state| tiles.matches(window, point, &state.grid));
+        self.grant.check()?;
+        ensure!(
+            matches,
+            "Cannot confirm stable content at the click point. Take a fresh app screenshot before clicking."
+        );
+        Ok(())
+    }
+
+    pub(crate) fn arm(&mut self, expect: Expect) -> Result<()> {
+        self.grant.check()?;
+        self.expect = expect;
+        self.started = Instant::now();
+        if let Some(s) = &self.source {
+            let mut state = s.current_samples().ok_or_else(|| {
+                anyhow::anyhow!("stale_target: the window stream is behind. No input sent.")
+            })?;
+            for checked in std::mem::take(&mut state.checked) {
+                ensure!(
+                    state.matrix.still_matches(&checked),
+                    "stale_target: the visual target changed before dispatch. No input sent."
+                );
+            }
+            let tick = stream::now();
+            let status = state.grid.status(stream::elapsed_ms(state.epoch, tick));
+            if !self.resumed && !state.armed && !state.delivered {
+                state.matrix.baseline_before_input();
+            }
+            if self.resumed {
+                self.idle_change = view_changed(status) || state.matrix.ready(Instant::now());
+                self.previous_recovery |= status.recovered_largest >= MIN_PANEL_TILES;
+                self.resumed = false;
+            }
+            self.batch_change |= state.armed && view_changed(status);
+            self.previous_recovery |= state.arm(tick);
+            state.target(&self.window, &self.feedback);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verified(&mut self) {
+        if self.expect == Expect::Response {
+            self.expect = Expect::Ordinary;
+        }
+    }
+
+    pub(crate) fn select_changed(
+        &mut self,
+        original: u64,
+        before: &WindowBaseline,
+        stopped: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let frame = self.window.frame;
+        let selected = self.wait(original, before, stopped)?;
+        self.incremental =
+            !self.transition.restored && selected.id == original && selected.window.frame == frame;
+        let changed = !self.incremental
+            || self.force_keyframe()
+            || self
+                .source
+                .as_ref()
+                .and_then(Source::current_samples)
+                .is_none_or(|mut s| {
+                    s.matrix.ready(Instant::now())
+                        || (self.expect == Expect::Panel
+                            && s.matrix.recovered_since(s.action_revision))
+                });
+        if changed {
+            self.selected = Some(selected);
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn wait(
+        &mut self,
+        original: u64,
+        before: &WindowBaseline,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Candidate> {
+        ensure!(
+            self.pid == before.pid && before.ids.contains(&original),
+            "application or window changed before observation"
+        );
+        if let Some(selected) = self.selected.take() {
+            self.grant.check()?;
+            ensure!(!stopped(), "observation cancelled");
+            // The popup selected by automatic observation may have vanished
+            // before the caller requested its image. Never encode it blindly.
+            if selected.id == original && !self.transition.restored
+                || self
+                    .transition
+                    .target(original, before, &sheet::stack(before.pid))?
+                    .as_ref()
+                    .is_some_and(|w| w.id == Some(selected.id) && w.frame == selected.window.frame)
+            {
+                return Ok(selected);
+            }
+        }
+        let mut previous = None;
+        let mut since = Instant::now();
+        let until = self.started + DEADLINE;
+        loop {
+            ensure!(!stopped(), "observation cancelled");
+            self.grant.check()?;
+            let target = self
+                .transition
+                .target(original, before, &sheet::stack(before.pid))?;
+            let now = Instant::now();
+            let elapsed = now.duration_since(self.started).as_millis() as u64;
+            if let Some(win) = target {
+                let id = win.id.ok_or_else(|| anyhow::anyhow!("window missing ID"))?;
+                let new = id != original && !before.ids.contains(&id);
+                if self.window.id != win.id
+                    || self.window.frame != win.frame
+                    || (self.transition.restored && previous.is_none())
+                {
+                    // The pending PNG, action cursor and tile history belong
+                    // to the old surface. Start fresh even if a popup appeared
+                    // and closed between confirmation and the next poll.
+                    self.pending = None;
+                    self.incremental = false;
+                    self.previous_recovery |= self.transition.restored;
+                    self.source = None;
+                    self.grant.check()?;
+                    self.source = Source::new(before.pid, &win, &self.grant);
+                    self.window = win.clone();
+                    self.feedback = ActionState::default();
+                    if new {
+                        if let Some(source) = &self.source {
+                            let mut samples = source.samples.0.lock().unwrap();
+                            samples.opening_panel = true;
+                            samples.matrix.target(None, Activity::Panel);
+                        }
+                    }
+                }
+                let same = previous
+                    .as_ref()
+                    .is_some_and(|w: &WindowInfo| w.id == win.id && w.frame == win.frame);
+                if !same {
+                    since = now;
+                }
+                if let Some(source) = &self.source {
+                    source.stream.probe(self.expect == Expect::Panel);
+                }
+                let stats = self.source.as_ref().and_then(Source::stats);
+                let status = stats.map(|(s, _, _)| s);
+                let changed_window = id != original;
+                let settling = changed_window || self.transition.restored;
+                let suspended = self.source.as_ref().is_some_and(|s| s.stream.suspended());
+                // A new panel must have stable geometry and time to draw
+                // its first frame. Its contents may animate indefinitely.
+                let quiet_since = stats.map_or(since, |(_, _, t)| t.max(since));
+                let surface_ready = !suspended
+                    && (!settling
+                        || (same
+                            && quiet_since.elapsed() >= Duration::from_millis(QUIET_MS)
+                            && (stats.is_some()
+                                || self.source.is_none()
+                                || since.elapsed() >= STARTUP)));
+                let moving = status.is_some_and(|s| s.moving);
+                let progress = self.source.as_ref().and_then(|src| {
+                    let mut s = src.ready_samples()?;
+                    let relevant = s.matrix.changed_since(s.action_revision, s.target);
+                    let ready = s.matrix.response_ready(now);
+                    let event = src.events.focus_changed_since(self.feedback.cursor)
+                        || src.events.value_changed_since(self.feedback.cursor)
+                        || src.events.invalidated_since(self.feedback.cursor);
+                    let activity = s.matrix.changed_since(s.action_revision, None);
+                    Some((
+                        ready && (relevant || (activity && elapsed >= 80)),
+                        event,
+                        s.matrix.recovered_since(s.action_revision),
+                        relevant
+                            && s.target.map_or_else(
+                                || s.matrix.deadline().is_some(),
+                                |area| s.matrix.needs_context(area),
+                            ),
+                    ))
+                });
+                let ready = surface_ready
+                    && if settling {
+                        true
+                    } else if self.expect == Expect::Panel {
+                        self.expect.ready(elapsed, status)
+                            || status.is_some_and(|s| {
+                                s.recovered_largest >= MIN_PANEL_TILES
+                                    && !s.moving
+                                    && s.largest < MIN_VIEW_TILES
+                            })
+                    } else if let Some((due, event, recovered, pending)) = progress {
+                        due || (event && elapsed >= 80 && !pending)
+                            || (recovered && elapsed >= QUIET_MS && !pending)
+                            || elapsed
+                                >= if pending {
+                                    1050
+                                } else if self.expect == Expect::Response {
+                                    500
+                                } else {
+                                    300
+                                }
+                    } else {
+                        self.expect.ready(elapsed, status)
+                    };
+                if ready || now >= until {
+                    ensure!(
+                        surface_ready,
+                        "New window did not settle before the observation deadline. Inspect it again."
+                    );
+                    self.grant.check()?;
+                    let note = if self.previous_recovery
+                        || (!changed_window
+                            && status.is_some_and(|s| {
+                                s.recovered
+                                    && (!s.changed
+                                        || (s.recovered_largest >= MIN_PANEL_TILES
+                                            && s.largest < MIN_PANEL_TILES))
+                            })) {
+                        Some("A visual change appeared and reverted. The image shows the current window only. Verify the result before retrying.".into())
+                    } else if self.idle_change {
+                        Some("The window changed between calls. Inspect its current state before attributing any change to this action.".into())
+                    } else if !changed_window && !ready && !moving && self.expect == Expect::Panel {
+                        Some("No dialog was confirmed. Inspect the current window and window list before retrying.".into())
+                    } else {
+                        None
+                    };
+                    tracing::debug!(
+                        elapsed_ms=elapsed, stream=stats.is_some(),
+                        first_ms=?status.and_then(|s|s.first_ms),
+                        largest=?status.map(|s|s.largest), ready,
+                        "window observation"
+                    );
+                    if let Some(mut state) = self.source.as_ref().and_then(Source::ready_samples) {
+                        let ms = stream::elapsed_ms(state.epoch, stream::now());
+                        state.grid.begin_capture(id, win.frame, ms);
+                    }
+                    return Ok(Candidate {
+                        id,
+                        window: win,
+                        revision: stats.map(|(_, r, _)| r),
+                        tiles: None,
+                        dynamic: moving || !ready,
+                        recent_motion: moving,
+                        timed_out: !ready,
+                        note,
+                    });
+                }
+                previous = Some(win);
+            } else {
+                previous = None;
+                ensure!(
+                    elapsed < 300 && now < until,
+                    "Target closed without a verified parent. Inspect the application again."
+                );
+            }
+            let wait = POLL.min(until.saturating_duration_since(Instant::now()));
+            if let Some(source) = self.source.as_ref() {
+                let s = source.samples.0.lock().unwrap();
+                let now = Instant::now();
+                let wake = s
+                    .matrix
+                    .next_wakeup(now)
+                    .map_or(wait, |t| t.saturating_duration_since(now).min(wait));
+                drop(source.samples.1.wait_timeout(s, wake).unwrap());
+            } else {
+                std::thread::sleep(wait);
+            }
+        }
+    }
+
+    // A fallback screenshot can fail before confirmation if the popup
+    // closed. Only the disappearance of the tracked popup warrants a retry.
+    pub(crate) fn retry_transition(
+        &mut self,
+        original: u64,
+        before: &WindowBaseline,
+        selected_id: u64,
+    ) -> Result<bool> {
+        self.grant.check()?;
+        if !self.transition.following(selected_id) || self.started.elapsed() >= DEADLINE {
+            return Ok(false);
+        }
+        before.check_background()?;
+        let (_, retry) =
+            self.capture_transition(original, before, selected_id, &sheet::stack(self.pid))?;
+        self.grant.check()?;
+        Ok(retry)
+    }
+
+    fn capture_transition(
+        &mut self,
+        original: u64,
+        before: &WindowBaseline,
+        selected_id: u64,
+        windows: &[WindowInfo],
+    ) -> Result<(Option<WindowInfo>, bool)> {
+        ensure!(
+            self.pid == before.pid && before.ids.contains(&original),
+            "application or window changed during capture"
+        );
+        let tracking = self.transition.following(selected_id);
+        let current = self.transition.target(original, before, windows)?;
+        let opened = selected_id == original
+            && current
+                .as_ref()
+                .and_then(|w| w.id)
+                .is_some_and(|id| !before.ids.contains(&id));
+        let dismissed = tracking && self.transition.restored;
+        let retry = (opened || dismissed) && self.started.elapsed() < DEADLINE;
+        if retry {
+            self.pending = None;
+            self.incremental = false;
+        }
+        Ok((current, retry))
+    }
+
+    // Recheck both directions of a popup transition. Only the image is
+    // retried. No input is reissued and a rejected image is never bound.
+    pub(crate) fn confirm(
+        &mut self,
+        original: u64,
+        before: &WindowBaseline,
+        selected: &mut Candidate,
+        captured: &WindowInfo,
+    ) -> Result<bool> {
+        self.grant.check()?;
+        let (current, retry) =
+            self.capture_transition(original, before, selected.id, &sheet::stack(self.pid))?;
+        if retry {
+            return Ok(false);
+        }
+        let mut state = self.source.as_ref().and_then(Source::ready_samples);
+        self.confirm_pixels(selected, captured, current.as_ref(), state.as_deref())?;
+        // The coarse grid includes deferred areas. Only the delivered
+        // mosaic may authorize points in a partial image.
+        if self.pending.as_ref().is_none_or(|plan| plan.keyframe) {
+            selected.tiles = state.as_mut().and_then(|s| s.grid.finish_capture());
+        }
+        Ok(true)
+    }
+
+    fn confirm_pixels(
+        &self,
+        selected: &mut Candidate,
+        captured: &WindowInfo,
+        current: Option<&WindowInfo>,
+        state: Option<&Samples>,
+    ) -> Result<()> {
+        let latest = state.map(|s| s.matrix.revision());
+        if let Some(plan) = &self.pending {
+            // wait() can precede the focus query and actual frame selection.
+            // Keep that earlier movement for input guards only. Fallback
+            // screenshots without an immutable stream plan stay conservative.
+            selected.recent_motion |= selected.dynamic || selected.revision != Some(plan.revision);
+            selected.revision = Some(plan.revision);
+            selected.dynamic = selected.timed_out
+                || !state.is_some_and(|s| {
+                    s.matrix
+                        .settled_at_capture(plan, Duration::from_millis(QUIET_MS))
+                });
+        }
+        selected.confirm_surface(captured, current, latest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use computer_use::Rect;
+
+    fn selected(window: &WindowInfo, revision: Option<u64>) -> Candidate {
+        Candidate {
+            id: window.id.unwrap(),
+            window: window.clone(),
+            revision,
+            tiles: None,
+            dynamic: false,
+            recent_motion: false,
+            timed_out: false,
+            note: None,
+        }
+    }
+
+    fn test_watch(win: &WindowInfo) -> Watch {
+        Watch {
+            session: None,
+            pid: 1,
+            selected: None,
+            resumed: false,
+            idle_change: false,
+            batch_change: false,
+            grant: Arc::new(Grant {
+                feedback: None,
+                cancel: None,
+                revoked: AtomicBool::new(false),
+            }),
+            source: None,
+            transition: sheet::Transition::new(win.frame),
+            window: win.clone(),
+            started: Instant::now(),
+            expect: Expect::Ordinary,
+            previous_recovery: false,
+            _restore: None,
+            feedback: Default::default(),
+            pending: None,
+            incremental: false,
+        }
+    }
+
+    #[test]
+    fn capturing_a_transient_popup_retries_only_the_verified_surface() -> Result<()> {
+        let doc = WindowInfo::new(Some(89), None, Rect::new(0., 0., 1072., 634.));
+        let popup = WindowInfo::new(Some(96), None, Rect::new(40., 50., 280., 128.));
+        let mut watch = test_watch(&doc);
+        let mut before = WindowBaseline {
+            pid: watch.pid,
+            ids: vec![89],
+            ..WindowBaseline::default()
+        };
+        let open = [popup, doc.clone()];
+        let closed = std::slice::from_ref(&doc);
+        watch.incremental = true;
+        assert!(watch.capture_transition(89, &before, 89, &open)?.1);
+        assert!(!watch.incremental);
+        assert!(!watch.capture_transition(89, &before, 96, &open)?.1);
+        assert!(!watch.retry_transition(89, &before, 97)?);
+        before.pid = 2;
+        assert!(watch.capture_transition(89, &before, 96, closed).is_err());
+        before.pid = watch.pid;
+        let (current, retry) = watch.capture_transition(89, &before, 96, closed)?;
+        assert!(retry && watch.transition.restored);
+        assert_eq!(current.as_ref(), Some(&doc));
+        assert!(!watch.capture_transition(89, &before, 89, closed)?.1);
+        assert!(watch.capture_transition(89, &before, 89, &open).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_or_expired_popup_capture_cannot_retry() -> Result<()> {
+        let doc = WindowInfo::new(Some(89), None, Rect::new(0., 0., 1072., 634.));
+        let popup = WindowInfo::new(Some(96), None, Rect::new(40., 50., 280., 128.));
+        let mut watch = test_watch(&doc);
+        let before = WindowBaseline {
+            pid: watch.pid,
+            ids: vec![89],
+            ..WindowBaseline::default()
+        };
+        watch.capture_transition(89, &before, 89, &[popup, doc.clone()])?;
+        watch.started -= DEADLINE;
+        assert!(!watch.retry_transition(89, &before, 96)?);
+        assert!(!watch.capture_transition(89, &before, 96, &[doc])?.1);
+        watch.grant.revoked.store(true, Ordering::Release);
+        assert!(watch.retry_transition(89, &before, 96).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_tiles_cannot_replace_a_live_stream_or_grant() {
+        let win = WindowInfo::new(Some(89), None, Rect::new(0., 0., 100., 100.));
+        let mut shot = selected(&win, Some(0));
+        let mut grid = Grid::new(8, 8);
+        let mut pixels = [255; 8 * 8 * 4];
+        pixels[..4 * 8 * 4].fill(0);
+        grid.sample(&pixels, 32, 0);
+        grid.begin_capture(shot.id, win.frame, 150);
+        shot.tiles = grid.finish_capture();
+        let tiles = shot.take_tiles().unwrap();
+        assert!(shot.take_tiles().is_none());
+        let point = win.frame.center();
+        assert!(tiles.matches(&win, point, &grid));
+        let watch = test_watch(&win);
+        assert!(watch.check_point(&tiles, &win, point).is_err());
+        watch.grant.revoked.store(true, Ordering::Release);
+        let error = watch.check_point(&tiles, &win, point).unwrap_err();
+        assert!(error.to_string().contains("revoked"));
+    }
+
+    #[test]
+    fn a_settled_one_frame_response_is_not_dynamic_during_encoding() -> Result<()> {
+        let win = WindowInfo::new(Some(89), None, Rect::new(0., 0., 8., 8.));
+        let mut watch = test_watch(&win);
+        let mut state = Samples::new(8, 8);
+        state.matrix = Matrix::new(8, 8, spatial::Config::default());
+        let start = Instant::now();
+        for (ms, value) in [(0, 255), (1, 128)] {
+            let pixels = [value; 8 * 8 * 4];
+            state.grid.sample(&pixels, 32, ms);
+            assert!(state
+                .matrix
+                .sample(&pixels, 32, None, start + Duration::from_millis(ms)));
+        }
+        // The actual 50 ms stable window has elapsed, but the legacy motion
+        // hint retains this one transition for a further 100 ms.
+        let now = start + Duration::from_millis(51);
+        assert!(state.matrix.ready(now));
+        let mut shot = selected(&win, Some(state.matrix.revision()));
+        shot.dynamic = state.grid.status(51).moving;
+        assert!(shot.dynamic);
+        watch.pending = Some(state.matrix.plan(now, true, None).unwrap());
+        watch.confirm_pixels(&mut shot, &win, Some(&win), Some(&state))?;
+        assert!(
+            !shot.dynamic,
+            "one settled change preceded the encoded frame"
+        );
+        assert!(shot.requires_detail());
+        assert!(shot.into_note().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_stability_uses_the_planned_pixels_and_preserves_click_checks() -> Result<()> {
+        let win = WindowInfo::new(Some(89), None, Rect::new(0., 0., 8., 8.));
+        let mut watch = test_watch(&win);
+        let mut state = Samples::new(8, 8);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let frame = || {
+            let mut matrix = Matrix::new(8, 8, spatial::Config::default());
+            assert!(matrix.sample(&[255; 256], 32, None, at(0)));
+            assert!(matrix.sample(&[128; 256], 32, None, at(10)));
+            matrix
+        };
+        state.matrix = frame();
+        watch.pending = state.matrix.plan(at(60), true, None);
+        let revision = watch.pending.as_ref().unwrap().revision;
+        // One change after wait(), but already settled before selecting
+        // the PNG. The note and the stricter click guard are independent.
+        let mut prior = selected(&win, Some(revision - 1));
+        watch.confirm_pixels(&mut prior, &win, Some(&win), Some(&state))?;
+        assert!(!prior.dynamic && prior.requires_detail());
+        let mut timeout = selected(&win, Some(revision));
+        timeout.timed_out = true;
+        watch.confirm_pixels(&mut timeout, &win, Some(&win), Some(&state))?;
+        assert!(timeout.dynamic && timeout.requires_detail());
+
+        // A capture can change during encoding and then revert. Both that
+        // case and a new stream reusing the same revision stay conservative.
+        for (ms, value) in [(61, 64), (62, 128)] {
+            assert!(state.matrix.sample(&[value; 256], 32, None, at(ms)));
+        }
+        let mut drift = selected(&win, Some(revision));
+        watch.confirm_pixels(&mut drift, &win, Some(&win), Some(&state))?;
+        assert!(drift.dynamic && drift.requires_detail());
+        state.matrix = frame();
+        assert_eq!(state.matrix.revision(), revision);
+        let mut replaced = selected(&win, Some(revision));
+        watch.confirm_pixels(&mut replaced, &win, Some(&win), Some(&state))?;
+        assert!(replaced.dynamic && replaced.requires_detail());
+        Ok(())
+    }
+
+    #[test]
+    fn a_continuously_changing_target_is_dynamic_at_the_emission_deadline() -> Result<()> {
+        let win = WindowInfo::new(Some(89), None, Rect::new(0., 0., 8., 8.));
+        let mut watch = test_watch(&win);
+        let mut state = Samples::new(8, 8);
+        state.matrix = Matrix::new(8, 8, spatial::Config::default());
+        let start = Instant::now();
+        assert!(state.matrix.sample(&[0; 256], 32, None, start));
+        state.matrix.target(None, Activity::Target);
+        for i in 1..=6 {
+            let at = start + Duration::from_millis(i * 10);
+            assert!(state.matrix.sample(&[i as u8; 256], 32, None, at));
+        }
+        // The deadline forces a view at 60 ms. A short gap between animation
+        // frames is also not sufficient evidence that motion has stopped.
+        for ms in [60, 80] {
+            let now = start + Duration::from_millis(ms);
+            let mut shot = selected(&win, Some(state.matrix.revision()));
+            watch.pending = Some(state.matrix.plan(now, false, None).unwrap());
+            watch.confirm_pixels(&mut shot, &win, Some(&win), Some(&state))?;
+            assert!(shot.dynamic && shot.requires_detail());
+            assert!(shot.into_note().unwrap().contains("dynamic"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn content_drift_returns_the_image_and_preserves_existing_evidence() -> Result<()> {
+        let win = WindowInfo::new(Some(89), None, Rect::new(0., 0., 1072., 634.));
+        for (start, end, moving, dynamic) in [
+            (Some(24), Some(46), false, true),
+            (Some(24), Some(24), true, true),
+            (Some(24), Some(24), false, false),
+            (None, None, false, false),
+        ] {
+            let mut shot = selected(&win, start);
+            shot.dynamic = moving;
+            shot.note = Some("A visual change appeared and reverted.".into());
+            shot.confirm_surface(&win, Some(&win), end)?;
+            assert_eq!(shot.dynamic, dynamic);
+            let note = shot.into_note().unwrap();
+            assert!(note.contains("reverted"));
+            assert_eq!(note.contains("dynamic"), dynamic);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_content_never_authorizes_another_surface_or_lost_stream() {
+        let win = WindowInfo::new(Some(89), None, Rect::new(0., 0., 1072., 634.));
+        let mut shot = selected(&win, Some(24));
+        shot.dynamic = true;
+        for other in [
+            WindowInfo::new(Some(90), None, win.frame),
+            WindowInfo::new(win.id, None, Rect::new(1., 0., 1072., 634.)),
+            WindowInfo::new(win.id, None, Rect::new(0., 0., 1072., 640.)),
+        ] {
+            assert!(shot.confirm_surface(&other, Some(&win), Some(46)).is_err());
+            assert!(shot.confirm_surface(&win, Some(&other), Some(46)).is_err());
+        }
+        assert!(shot.confirm_surface(&win, None, Some(46)).is_err());
+        assert!(shot.confirm_surface(&win, Some(&win), None).is_err());
+    }
+
+    #[test]
+    fn ordinary_input_finishes_without_waiting_for_a_dialog() {
+        let quiet = Status::default();
+        assert!(Expect::Ordinary.ready(300, Some(quiet)));
+        assert!(!Expect::Panel.ready(1000, Some(quiet)));
+        assert!(!Expect::Panel.ready(1000, None));
+        let highlight = Status {
+            changed: true,
+            largest: 2,
+            ..quiet
+        };
+        assert!(!Expect::Panel.ready(300, Some(highlight)));
+        assert!(!Expect::Panel.ready(
+            300,
+            Some(Status {
+                largest: 16,
+                largest_span: [8, 2],
+                ..highlight
+            })
+        ));
+        let panel = Status {
+            largest: 80,
+            largest_span: [10, 8],
+            ..highlight
+        };
+        assert!(!Expect::Panel.ready(
+            1120,
+            Some(Status {
+                moving: true,
+                ..panel
+            })
+        ));
+        assert!(Expect::Panel.ready(1210, Some(panel)));
+        let backdrop = Status {
+            backdrop_only: true,
+            ..panel
+        };
+        assert!(!Expect::Panel.ready(900, Some(backdrop)));
+        assert!(!Expect::Response.ready(900, Some(backdrop)));
+    }
+
+    #[test]
+    fn stream_dimensions_cover_landscape_and_portrait_without_a_large_buffer() {
+        for (w, h, expected) in [
+            (1920., 1080., (256, 144)),
+            (900., 1440., (160, 256)),
+            (9000., 90., (256, 8)),
+        ] {
+            assert_eq!(
+                dimensions(&WindowInfo::new(Some(1), None, Rect::new(0., 0., w, h))),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_images_ignore_a_single_noisy_tile_but_keep_reverted_content() {
+        assert!(!view_changed(Status {
+            largest: 1,
+            changed: true,
+            moving: true,
+            ..Default::default()
+        }));
+        assert!(view_changed(Status {
+            largest: 4,
+            ..Default::default()
+        }));
+        assert!(view_changed(Status {
+            recovered_largest: 128,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn late_pre_action_sample_is_not_a_new_transition() {
+        let mut s = Samples {
+            epoch: 0,
+            ..Samples::new(8, 8)
+        };
+        let mut pixels = [255; 8 * 8 * 4];
+        s.sample(&pixels, 32, 1);
+        s.arm(5);
+        pixels.fill(128);
+        s.sample(&pixels, 32, 4);
+        assert_eq!(s.last, Some(4));
+        assert!(!s.grid.status(300).changed);
+        s.sample(&pixels, 32, 6);
+        assert!(!s.grid.status(300).changed);
+        // Display time is measured in Mach ticks. Two frames in one
+        // millisecond intentionally coalesce in the coarse grid.
+        pixels.fill(32);
+        s.sample(&pixels, 32, 1_000_000);
+        assert!(s.grid.status(300).changed);
+        s.arm(2_000_000);
+        s.sample(&pixels, 32, 3_000_000);
+        assert!(!s.grid.status(300).changed);
+    }
+
+    #[test]
+    fn warmup_flash_is_excluded_but_a_previous_steps_flash_is_kept() {
+        let mut s = Samples {
+            epoch: 0,
+            ..Samples::new(32, 24)
+        };
+        let flash = |s: &mut Samples| {
+            for (ms, value) in [(0, 255), (33, 64), (66, 255)] {
+                s.grid.sample(&[value; 32 * 24 * 4], 32 * 4, ms);
+            }
+        };
+        flash(&mut s);
+        assert!(!s.arm(1));
+        flash(&mut s);
+        assert!(s.arm(2));
+        assert_eq!(s.grid.status(0), Status::default());
+    }
+
+    #[test]
+    fn revoked_input_cannot_resume_in_a_later_grant() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let grant = Grant {
+            feedback: None,
+            cancel: Some(cancel.clone()),
+            revoked: AtomicBool::new(false),
+        };
+        assert!(grant.check().is_ok());
+        cancel.store(true, Ordering::Release);
+        assert!(grant.check().is_err());
+        cancel.store(false, Ordering::Release);
+        assert!(grant.check().is_err());
+    }
+
+    struct Approved;
+    #[async_trait::async_trait]
+    impl Feedback for Approved {
+        fn automatic_observation(&self) -> bool {
+            true
+        }
+        async fn before(&self, _: usize) -> Result<()> {
+            unreachable!()
+        }
+        fn after(&self, _: usize, _: bool) {
+            unreachable!()
+        }
+        async fn before_observe(&self, _: bool) -> Result<Box<dyn Send>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[ignore = "requires the isolated HuskTileFixture and Screen Recording"]
+    async fn live_delayed_surface() -> Result<()> {
+        let number = |key| std::env::var(key).unwrap().parse::<u64>().unwrap();
+        assert_eq!(std::env::var("HUSK_TEST_PANEL_APP")?, "HuskTileFixture");
+        let pid = number("HUSK_TEST_PID") as u32;
+        let original = number("HUSK_TEST_PARENT_ID");
+        let expected = number("HUSK_TEST_PANEL_ID");
+        let transient = number("HUSK_TEST_DURATION_MS") > 0;
+        let dynamic = std::env::var("HUSK_TEST_DYNAMIC").as_deref() == Ok("1");
+        let mut before = sheet::baseline(pid, original).unwrap();
+        before.background = Some(crate::appkit::background::Target::begin(pid, original)?);
+        let window = sheet::stack(pid)
+            .into_iter()
+            .find(|w| w.id == Some(original))
+            .unwrap();
+        assert_eq!(window.title.as_deref(), Some("Husk Observer Test"));
+        let session = Arc::new(Session::default());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let start = |win: &WindowInfo| {
+            session.start(
+                pid,
+                win,
+                Some(Arc::new(Approved)),
+                Some(cancel.clone()),
+                None,
+            )
+        };
+        let mut watch = start(&window)?;
+        watch.prepare(|| false)?;
+        assert!(
+            watch.source.as_ref().and_then(Source::stats).is_some(),
+            "missing a real pre-action frame after {:?}",
+            watch.started.elapsed()
+        );
+        let startup = watch.started.elapsed();
+        let first = Arc::downgrade(&watch.source.as_ref().unwrap().samples);
+        let between = std::env::var_os("HUSK_TEST_IDLE").is_some();
+        if between {
+            // ScreenCaptureKit changes the alpha and color of the entire
+            // fixture about a second after stream startup. Establish the
+            // static test baseline after that OS transition. Immediate first
+            // views are exercised separately by window_image_needs_no_tree.
+            tokio::time::sleep(Duration::from_millis(1400)).await;
+            // A real initial screenshot creates the reference. An unrelated
+            // delivery receipt cannot confirm it.
+            let (image, _, _) = watch.keyframe()?.expect("stream keyframe");
+            assert!(image.starts_with(b"\x89PNG"));
+            assert!(watch.evidence().is_some());
+            watch.park(Some(42));
+            session.acknowledge(41);
+            assert!(session.stamp(pid, &window).is_none());
+            session.acknowledge(42);
+            watch = start(&window)?;
+            watch.prepare(|| false)?;
+            assert!(watch.resumed);
+            assert!(
+                watch
+                    .source
+                    .as_ref()
+                    .unwrap()
+                    .current_samples()
+                    .unwrap()
+                    .delivered
+            );
+            // An unchanged action returns no image. A later event happens
+            // while no input call owns the observer.
+            watch.arm(Expect::Ordinary)?;
+            assert!(!watch.select_changed(original, &before, || false)?);
+            assert_eq!(watch.status()?["status"], "unchanged");
+            assert!(watch.can_reuse(pid, &window));
+            assert!(!watch.can_reuse(pid + 1, &window));
+        } else {
+            watch.arm(Expect::Panel)?;
+        }
+        let trigger = std::env::var("HUSK_TEST_TRIGGER")?;
+        std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(trigger)?;
+        if between {
+            watch.finish();
+            tokio::time::sleep(Duration::from_millis(number("HUSK_TEST_DELAY_MS") + 450)).await;
+            let mut resumed = start(&window)?;
+            resumed.prepare(|| false)?;
+            assert!(resumed.resumed);
+            assert!(Arc::ptr_eq(
+                &first.upgrade().unwrap(),
+                &resumed.source.as_ref().unwrap().samples
+            ));
+            println!(
+                "Reused one stream after delayed change, prepare={:?}",
+                resumed.started.elapsed()
+            );
+            resumed.arm(Expect::Ordinary)?;
+            assert!(resumed.idle_change);
+            assert!(resumed.select_changed(original, &before, || false)?);
+            let candidate = resumed.wait(original, &before, || false)?;
+            assert!(candidate.note.unwrap().contains("between calls"));
+            resumed.finish();
+            cancel.store(true, Ordering::Release);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while first.upgrade().is_some() {
+                    tokio::time::sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("idle samples still alive after revocation");
+            println!("Released static stream on revocation");
+            // A long model turn must retain its authorized view. Ending
+            // the session releases it without waiting for another frame.
+            cancel.store(false, Ordering::Release);
+            let mut last = start(&window)?;
+            assert!(!last.resumed);
+            last.prepare(|| false)?;
+            let samples = Arc::downgrade(&last.source.as_ref().unwrap().samples);
+            last.finish();
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            assert!(
+                samples.upgrade().is_some(),
+                "valid stream expired while idle"
+            );
+            session.stop();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while samples.upgrade().is_some() {
+                    tokio::time::sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("idle samples retained after stop");
+            println!("Held the authorized stream across 16 seconds of idle time");
+            return Ok(());
+        }
+        assert!(watch.select_changed(original, &before, || false)?);
+        let mut candidate = watch.wait(original, &before, || false)?;
+        let elapsed = watch.started.elapsed().as_millis() as u64;
+        let status = watch
+            .source
+            .as_ref()
+            .and_then(Source::stats)
+            .expect("missing live source")
+            .0;
+        println!(
+            "startup={startup:?} elapsed={elapsed}ms {status:?}, note={:?}",
+            candidate.note
+        );
+        assert_eq!(candidate.id, expected);
+        assert!(elapsed >= number("HUSK_TEST_DELAY_MS"));
+        if transient {
+            assert!(status.recovered && status.recovered_largest >= MIN_PANEL_TILES);
+            assert!(candidate.note.as_deref().unwrap().contains("reverted"));
+        } else if !dynamic {
+            if expected == original {
+                assert!(status.largest >= 12 && !status.moving);
+            }
+            assert!(elapsed < 1800);
+        }
+        before.check_background()?;
+        let shot = sheet::pixels(pid, &candidate.window).expect("window surface");
+        let still = crate::appkit::patch::PixelMap::from_image(&candidate.window, &shot)
+            .expect("window screenshot evidence");
+        let offset = ((shot.height / 2 * shot.width + shot.width / 2) * 4) as usize;
+        let p = &shot.rgba[offset..offset + 3];
+        assert_eq!(
+            p[1] > 130 && p[1].saturating_sub(p[0]) > 70 && p[1].saturating_sub(p[2]) > 30,
+            !transient
+        );
+        if dynamic {
+            // Include the normal resize and PNG encoding cost. The window
+            // can continue rendering after its pixels are already available.
+            let png = computer_use::Screenshot::encode(
+                shot,
+                candidate.window.frame,
+                Some(crate::MAX_PIXELS.isqrt() as u32),
+            )?;
+            assert!(png.png().starts_with(b"\x89PNG"));
+            let latest = watch.source.as_ref().and_then(Source::stats).unwrap().1;
+            println!("selected={:?} encoded={latest}", candidate.revision);
+            assert_ne!(candidate.revision, Some(latest));
+        }
+        let captured = candidate.window.clone();
+        assert!(watch.confirm(original, &before, &mut candidate, &captured)?);
+        before.check_background()?;
+        if dynamic {
+            assert!(candidate.dynamic);
+            assert!(elapsed < 1800, "unrelated animation held up the dialog");
+            // The next action reuses the stream. A distant pulse must
+            // invalidate its own tiles without affecting a stable button.
+            let tiles = candidate.take_tiles().expect("missing capture tiles");
+            watch.finish();
+            tokio::time::sleep(Duration::from_millis(275)).await;
+            let mut next = start(&captured)?;
+            next.prepare(|| false)?;
+            assert!(next.resumed);
+            println!(
+                "Reused dynamic stream, prepare={:?}",
+                next.started.elapsed()
+            );
+            let f = captured.frame;
+            let button = Point::new(
+                f.min_x() + f.size.width * number("HUSK_TEST_CLICK_X") as f64 / 10_000.,
+                f.min_y() + f.size.height * number("HUSK_TEST_CLICK_Y") as f64 / 10_000.,
+            );
+            next.check_point(&tiles, &captured, button)?;
+            let pulse = Point::new(f.min_x() + 835., f.max_y() - 420.);
+            assert!(next.check_point(&tiles, &captured, pulse).is_err());
+            // The standalone screenshot path re-reads the original window at
+            // full resolution. Animation elsewhere must not block the button.
+            let live = sheet::pixels(pid, &captured).expect("second window surface");
+            assert!(still.matches(&captured, button, &live));
+            assert!(!still.matches(&captured, f.center(), &live));
+            assert!(!still.matches(&captured, pulse, &live));
+            assert!(candidate.into_note().unwrap().contains("dynamic"));
+            session.stop();
+            assert!(next.arm(Expect::Ordinary).is_err());
+        } else {
+            let active = Arc::downgrade(&watch.source.as_ref().unwrap().samples);
+            watch.finish();
+            if expected != original {
+                assert!(first.upgrade().is_none());
+                session.retain_target(pid, &window);
+                assert!(
+                    active.upgrade().is_none(),
+                    "changing the window must release the panel"
+                );
+            } else {
+                session.retain_target(pid + 1, &window);
+                assert!(
+                    active.upgrade().is_none(),
+                    "changing the PID must release the stream"
+                );
+            }
+        }
+        Ok(())
+    }
+}

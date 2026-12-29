@@ -9,14 +9,24 @@ use std::sync::{
     Arc, OnceLock,
 };
 
-mod hit;
+pub(crate) mod background;
+pub(crate) mod hit;
+pub(crate) mod observe;
+mod patch;
 mod pointer;
 mod scroll;
+pub(crate) mod sheet;
 pub(crate) use hit::{
     ensure_chromium_accessibility, focused_window_id, is_chromium_browser, resolve as resolve_press,
 };
 pub use pointer::BackgroundFocus;
 pub(crate) use pointer::{drag, hover};
+
+pub(crate) enum ClickEvidence {
+    Still(patch::PixelMap),
+    Stream(observe::TileMap),
+    Physical(patch::PixelMap),
+}
 
 type Job = Box<dyn FnOnce() + Send>;
 type Schedule = dyn Fn(Job) -> std::result::Result<(), String> + Send + Sync;
@@ -56,12 +66,28 @@ pub(crate) fn on_main<T: Send + 'static>(
 #[derive(Default)]
 pub(crate) struct GuiBackend {
     native: MacBackend,
+    pub(crate) expected_focus: std::sync::Mutex<Option<hit::Focus>>,
     pub(crate) focus: Arc<BackgroundFocus>,
+    pub(crate) background: Option<background::Target>,
+    // Keep the same window metadata source for the entire input batch,
+    // including any live control lookups starting from an image.
+    pub(crate) visual: bool,
+    // Standalone window screenshots are encoded by computer-use. Borrow
+    // their raw pixels once before encoding and hand only a summary to Binding.
+    pixels: Option<std::sync::Mutex<Option<patch::PixelMap>>>,
     cancel: Option<Arc<AtomicBool>>,
     lifetime: Option<Arc<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl GuiBackend {
+    pub(crate) fn for_screenshot() -> Self {
+        Self {
+            visual: true,
+            pixels: Some(Default::default()),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn with_focus(
         focus: Arc<BackgroundFocus>,
         cancel: Option<Arc<AtomicBool>>,
@@ -69,7 +95,11 @@ impl GuiBackend {
     ) -> Self {
         Self {
             native: MacBackend::default(),
+            expected_focus: Default::default(),
             focus,
+            background: None,
+            visual: false,
+            pixels: None,
             cancel,
             lifetime: Some(lifetime),
         }
@@ -80,6 +110,15 @@ impl GuiBackend {
         self
     }
 
+    pub(crate) fn take_evidence(&self) -> Option<Arc<ClickEvidence>> {
+        self.pixels
+            .as_ref()?
+            .lock()
+            .ok()?
+            .take()
+            .map(|map| Arc::new(ClickEvidence::Still(map)))
+    }
+
     fn stopped(&self) -> bool {
         self.cancel
             .as_ref()
@@ -87,11 +126,18 @@ impl GuiBackend {
             || self.lifetime.as_ref().is_some_and(|tx| tx.is_closed())
     }
 
-    fn check_running(&self) -> Result<()> {
+    pub(crate) fn check_running(&self) -> Result<()> {
         if self.stopped() {
             return Err(Error::Platform("desktop control stopped".into()));
         }
+        if let Some(target) = self.background {
+            target.check().map_err(|e| Error::Platform(e.to_string()))?;
+        }
         Ok(())
+    }
+
+    fn interrupt_input(&self) -> bool {
+        self.check_running().is_err()
     }
 }
 
@@ -133,6 +179,115 @@ fn global_events_cannot_target_the_chat_or_guess_a_background_app() {
     );
 }
 
+// Screenshots and streamed frames are bound to WindowServer. AXTitle can
+// include an application suffix even for the very same Chrome window.
+// A metadata-only input check needs neither an AX walk nor a new image.
+pub(crate) fn visual_capture<H>(
+    req: &CaptureRequest,
+    accessibility: impl FnOnce() -> bool,
+    windows: impl FnOnce() -> Vec<WindowInfo>,
+    native: impl FnOnce() -> Result<Capture<H>>,
+) -> Result<Capture<H>> {
+    let missing = || {
+        Error::Platform(
+            "stale_target: screenshot window is no longer visible in the application".into(),
+        )
+    };
+    let current = |id: Option<u64>| {
+        let id = id.ok_or_else(missing)?;
+        windows()
+            .into_iter()
+            .find(|w| w.id == Some(id))
+            .ok_or_else(missing)
+    };
+    if !req.include_tree && !req.include_screenshot {
+        if !accessibility() {
+            return Err(Error::PermissionDenied(
+                computer_use::Permission::Accessibility,
+            ));
+        }
+        return Ok(Capture::new(current(req.window)?));
+    }
+
+    // Native screenshot fallback and explicit AX lookups still need the
+    // native payload. Never attach it to a different or moved surface.
+    let mut capture = native()?;
+    let window = current(req.window.or(capture.window.id))?;
+    if capture.window.id != window.id || capture.window.frame != window.frame {
+        return Err(Error::Platform(
+            "stale_target: window identity or geometry changed during capture".into(),
+        ));
+    }
+    capture.window = window;
+    Ok(capture)
+}
+
+#[test]
+fn visual_metadata_requires_accessibility_and_the_exact_visible_window() {
+    let req = CaptureRequest::new(false, false, 0, 0).with_window(Some(89));
+    let window = WindowInfo::new(
+        Some(89),
+        Some("Tab".into()),
+        computer_use::Rect::new(0., 0., 800., 600.),
+    );
+    let sibling = WindowInfo::new(Some(90), window.title.clone(), window.frame);
+    let read = |req: &CaptureRequest, permitted, stack| {
+        visual_capture::<()>(
+            req,
+            || permitted,
+            || stack,
+            || panic!("unexpected native capture"),
+        )
+    };
+    assert!(matches!(
+        read(&req, false, vec![window.clone()]),
+        Err(Error::PermissionDenied(
+            computer_use::Permission::Accessibility
+        ))
+    ));
+    assert!(read(&req, true, vec![sibling.clone()]).is_err());
+    assert!(read(&req.with_window(None), true, vec![window.clone()]).is_err());
+    let capture = read(&req, true, vec![sibling, window.clone()]).unwrap();
+    assert_eq!(capture.window, window);
+    assert!(capture.screenshot.is_none() && capture.nodes.is_empty());
+}
+
+#[test]
+fn visual_fallback_keeps_the_native_payload_only_on_the_matching_surface() {
+    let window = WindowInfo::new(
+        Some(89),
+        Some("Tab".into()),
+        computer_use::Rect::new(0., 0., 800., 600.),
+    );
+    let mut ax = window.clone();
+    ax.title = Some("Tab - Google Chrome".into());
+    for (tree, image) in [(false, true), (true, false)] {
+        let req = CaptureRequest::new(tree, image, 1, 1).with_window(window.id);
+        let capture = |live: WindowInfo| {
+            visual_capture(
+                &req,
+                || unreachable!(),
+                || vec![live],
+                || {
+                    let mut c = Capture::<()>::new(ax.clone());
+                    c.notes.push("payload".into());
+                    Ok(c)
+                },
+            )
+        };
+        let result = capture(window.clone()).unwrap();
+        assert_eq!(result.window, window);
+        assert_eq!(result.notes, ["payload"]);
+        assert!(capture(WindowInfo::new(Some(90), None, window.frame)).is_err());
+        assert!(capture(WindowInfo::new(
+            window.id,
+            None,
+            window.frame.offset(1., 0.)
+        ))
+        .is_err());
+    }
+}
+
 impl Backend for GuiBackend {
     type Handle = MacElement;
 
@@ -152,16 +307,125 @@ impl Backend for GuiBackend {
     }
 
     fn capture(&self, app: &AppInfo, req: &CaptureRequest) -> Result<Capture<MacElement>> {
+        #[cfg(feature = "metrics")]
+        crate::metrics::request(req.include_tree, req.include_screenshot);
+        let summary = self.pixels.as_ref().filter(|_| req.include_screenshot);
+        if let Some(summary) = summary {
+            summary.lock().unwrap().take();
+        }
+        let remember = |capture: &Capture<MacElement>| {
+            if let Some(summary) = summary {
+                *summary.lock().unwrap() = capture
+                    .screenshot
+                    .as_ref()
+                    .and_then(|image| patch::PixelMap::from_image(&capture.window, image));
+            }
+        };
         if app.pid == Some(std::process::id()) {
             let (app, req) = (app.clone(), *req);
-            return on_main(move || Ok(MacBackend::default().capture(&app, &req)?))
-                .map_err(|e| Error::Platform(e.to_string()));
+            let capture = on_main(move || Ok(MacBackend::default().capture(&app, &req)?))
+                .map_err(|e| Error::Platform(e.to_string()))?;
+            remember(&capture);
+            return Ok(capture);
         }
-        self.native.capture(app, req)
+        let chromium = is_chromium_browser(&app.name);
+        // The upstream macOS backend restores minimized windows on lookup.
+        // Never implicitly bring a hidden browser back to the desktop.
+        if chromium && (!self.visual || req.include_tree || req.include_screenshot) {
+            let visible = app.pid.is_some_and(|pid| {
+                sheet::stack(pid)
+                    .iter()
+                    .any(|w| req.window.is_none() || w.id == req.window)
+            });
+            if !visible {
+                return Err(Error::Platform(
+                    "Browser window is not on screen. Inspect visible windows before continuing."
+                        .into(),
+                ));
+            }
+        }
+        let panel = app
+            .pid
+            .filter(|_| req.include_screenshot)
+            .and_then(|pid| {
+                // A visual read of the front surface can be served by
+                // WindowServer even when the app exposes no AX objects.
+                // Preserve the normal selection for named non-front windows.
+                if !req.include_tree {
+                    sheet::stack(pid).into_iter().next()
+                } else {
+                    sheet::front_panel(pid)
+                }
+            })
+            .filter(|w| req.window.is_none() || w.id == req.window);
+        // Even if direct capture is unavailable, keep the native fallback
+        // pinned to the resolved panel rather than the AX main window.
+        let selected = (*req).with_window(panel.as_ref().and_then(|p| p.id).or(req.window));
+        let req = &selected;
+        if let (Some(pid), Some(panel)) = (app.pid, panel) {
+            let permissions = self.native.permissions();
+            if let Some(pixels) = permissions
+                .screen_recording
+                .then(|| sheet::pixels(pid, &panel))
+                .flatten()
+            {
+                // Pixels require Screen Recording. The control tree and all input
+                // still require Accessibility and a fresh window check.
+                let mut capture = if permissions.accessibility && req.include_tree {
+                    let mut tree = *req;
+                    tree.include_screenshot = false;
+                    let mut capture = self.native.capture(app, &tree)?;
+                    if capture.window.id != panel.id || capture.window.frame != panel.frame {
+                        return Err(Error::Platform("Panel moved during capture".into()));
+                    }
+                    sheet::scope_tree(&mut capture);
+                    capture
+                } else {
+                    Capture::new(panel)
+                };
+                capture.screenshot = Some(pixels);
+                remember(&capture);
+                return Ok(capture);
+            }
+        }
+        let native = || self.native.capture(app, req);
+        let mut capture = if self.visual {
+            let pid = app
+                .pid
+                .ok_or_else(|| Error::Platform("Missing process ID".into()))?;
+            visual_capture(
+                req,
+                || self.native.permissions().accessibility,
+                || sheet::stack(pid),
+                native,
+            )?
+        } else {
+            native()?
+        };
+        if capture
+            .screenshot
+            .as_ref()
+            .is_some_and(|shot| !sheet::fits(capture.window.frame, shot.width, shot.height))
+        {
+            return Err(Error::Platform(
+                "Screenshot does not match the selected window. Inspect the window list again."
+                    .into(),
+            ));
+        }
+        if req.window.is_some() || chromium {
+            sheet::scope_tree(&mut capture);
+        }
+        remember(&capture);
+        Ok(capture)
     }
 
     fn perform_action(&self, e: &MacElement, action: &str) -> Result<()> {
         self.check_running()?;
+        if self.background.is_some() && action == "AXRaise" {
+            return Err(Error::Platform(
+                "Cannot raise a window during background input".into(),
+            ));
+        }
         self.native.perform_action(e, action)
     }
     fn set_value(&self, e: &MacElement, value: &str) -> Result<()> {
@@ -181,13 +445,13 @@ impl Backend for GuiBackend {
         self.native.select_text(e, value, range)
     }
     fn click(&self, t: InputTarget<'_>, p: Point, button: MouseButton, count: u32) -> Result<()> {
-        pointer::click(&self.focus, t, p, button, count, || self.stopped())
+        pointer::click(&self.focus, t, p, button, count, || self.interrupt_input())
     }
     fn scroll(&self, t: InputTarget<'_>, p: Point, dx: f64, dy: f64) -> Result<()> {
-        scroll::send(t, p, dx, dy, || self.stopped())
+        scroll::send(t, p, dx, dy, || self.interrupt_input())
     }
     fn drag(&self, t: InputTarget<'_>, from: Point, to: Point) -> Result<()> {
-        pointer::drag(&self.focus, t, from, to, None, || self.stopped())
+        pointer::drag(&self.focus, t, from, to, None, || self.interrupt_input())
     }
     // Keep Backend::insert_text's default Ok(false). That API only knows the
     // PID and could write into a sibling window before we can check focus.
@@ -198,8 +462,11 @@ impl Backend for GuiBackend {
         // so check it again before sending any following text.
         type_chunks(text, |chunk| {
             target.check_focus()?;
+            target.check_visual_focus(*self.expected_focus.lock().unwrap())?;
             self.check_running()?;
-            self.native.type_text(target.input, chunk)
+            self.native
+                .type_text(target.input, chunk)
+                .map_err(keyboard_error)
         })
     }
     fn press_key(&self, t: InputTarget<'_>, chord: &KeyChord) -> Result<()> {
@@ -208,14 +475,31 @@ impl Backend for GuiBackend {
             .modifiers
             .contains(computer_use::keys::Modifiers::META)
             && matches!(chord.key, computer_use::keys::Key::Char(_));
-        let target = pointer::keyboard_target(&self.focus, t, menu_shortcut)?;
+        // Chromium already holds a verified key-window lease for this step.
+        let target =
+            pointer::keyboard_target(&self.focus, t, menu_shortcut && self.background.is_none())?;
         target.check_focus()?;
+        target.check_visual_focus(*self.expected_focus.lock().unwrap())?;
         self.check_running()?;
-        self.native.press_key(target.input, chord)
+        self.native
+            .press_key(target.input, chord)
+            .map_err(keyboard_error)
+    }
+}
+
+// The native sender can fail between key-down and key-up, even on the
+// first chunk. Keep pre-dispatch focus and permission failures separate.
+fn keyboard_error(error: Error) -> Error {
+    match error {
+        Error::Platform(_) => Error::ActionFailed(
+            "Keyboard delivery interrupted. Inspect the result before continuing.".into(),
+        ),
+        other => other,
     }
 }
 
 fn type_chunks(mut text: &str, mut emit: impl FnMut(&str) -> Result<()>) -> Result<()> {
+    let mut sent = false;
     while !text.is_empty() {
         let mut units = 0;
         let mut len = 0;
@@ -230,7 +514,16 @@ fn type_chunks(mut text: &str, mut emit: impl FnMut(&str) -> Result<()>) -> Resu
                 break;
             }
         }
-        emit(&text[..len])?;
+        if let Err(error) = emit(&text[..len]) {
+            return Err(if sent {
+                Error::ActionFailed(
+                    "Text input interrupted after an earlier chunk was sent. Check the current field before continuing.".into(),
+                )
+            } else {
+                error
+            });
+        }
+        sent = true;
         text = &text[len..];
     }
     Ok(())
@@ -246,8 +539,18 @@ fn text_rechecks_before_control_keys_and_never_replays_a_chunk() {
         chunks.push(chunk.to_owned());
         Ok(())
     });
-    assert!(result.is_err());
+    assert!(matches!(result, Err(Error::ActionFailed(_))));
     assert_eq!(chunks, ["123456789012345", "🦀啊", "\t"]);
+    let refused = type_chunks("first", |_| Err(Error::Platform("focus lost".into())));
+    assert!(matches!(refused, Err(Error::Platform(_))));
+    assert!(matches!(
+        keyboard_error(Error::Platform("key up failed".into())),
+        Error::ActionFailed(_)
+    ));
+    assert!(matches!(
+        keyboard_error(Error::InvalidArgument("unsupported key".into())),
+        Error::InvalidArgument(_)
+    ));
 }
 
 #[test]

@@ -28,13 +28,39 @@ pub(super) fn overall(steps: &[ActionEvidence]) -> Effect {
 pub(super) fn single(request: &str, evidence: ActionEvidence) -> String {
     let detail = match evidence.effect {
         Effect::Verified => "The target state was verified.",
-        Effect::Unverified => "The effect is unverified. Inspect the resulting state before proceeding. Do not repeat the action blindly.",
-        Effect::Unchanged => "No expected change was observed. Inspect a fresh snapshot before proceeding. Do not repeat the action blindly.",
+        Effect::Unverified => "The effect is unverified. Use the returned evidence. Do not repeat the action blindly.",
+        Effect::Unchanged => "No expected change was observed. Use the current view. Reconsider the target before any retry.",
+    };
+    let status = match evidence.effect {
+        Effect::Verified => "verified",
+        Effect::Unchanged => "unchanged",
+        Effect::Unverified => "executed",
     };
     format!(
-        "Computer action: effect={}\n{request} (delivery={}) {detail}",
+        "Computer action: effect={}\n{request} (delivery={}, status={status}) {detail}",
         name(evidence.effect),
         evidence.delivery
+    )
+}
+
+/// An interrupted action can still have a usable observation. Status-only
+/// feedback may lack a new binding, so never infer one from a window ID.
+pub(super) fn app_recovery(failed_attempt: bool, has_observation: bool) -> String {
+    let uncertainty = if failed_attempt {
+        " The failed action may have changed the UI. Check its effect before continuing."
+    } else {
+        ""
+    };
+    let observation = if has_observation {
+        " Inspect the returned observation first. Use its new snapshot_id if present."
+    } else {
+        ""
+    };
+    format!(
+        "The previous snapshot_id is no longer valid. Do not replay completed inputs.{uncertainty}\
+         {observation} Do not target a window ID from an error. Without a new snapshot_id, \
+         first use screenshot(app) or ui_snapshot(app, list_windows=true) if authorized. \
+         Verify the current target before any further input."
     )
 }
 

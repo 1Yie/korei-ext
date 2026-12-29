@@ -15,8 +15,8 @@ impl Identity {
 }
 
 impl Binding {
-    // A screenshot carries an internal tree for hit/focus checks. Its indexes
-    // were never shown to the caller and must not become action targets.
+    // A screenshot authorizes coordinates only. Even on backends which
+    // attach a tree its internal indexes must never become exposed targets.
     pub(super) fn preflight(&self, action: &Action) -> Result<()> {
         if let Action::Key(key) = action {
             key.parse::<computer_use::keys::KeyChord>()?;
@@ -41,7 +41,7 @@ impl Binding {
 
     // Match AppState::element_at's ordering so removing an overlay cannot
     // silently authorize a different control that also occupied the point.
-    fn hit(&self, at: Location) -> Option<usize> {
+    pub(super) fn hit(&self, at: Location) -> Option<usize> {
         if let Location::Element(i) = at {
             return Some(i);
         }
@@ -54,7 +54,12 @@ impl Binding {
             .map(|(i, _, _)| i)
     }
 
-    pub(super) fn check_pixel(&self, live: &AppState, at: Location, mutated: bool) -> Result<()> {
+    pub(super) fn check_pixel<'a>(
+        &self,
+        live: &'a AppState,
+        at: Location,
+        mutated: bool,
+    ) -> Result<Option<&'a Element>> {
         let p = self.point(at).ok_or_else(stale)?;
         let index = self.hit(at);
         if index != live.element_at(p).map(|e| e.index) {
@@ -75,23 +80,56 @@ impl Binding {
                     && !is_scroll_area(e)
                     && (self.elements[i].identifier.is_some() || self.elements[i].title.is_some()))
             {
-                return Ok(());
+                return Ok(Some(e));
             }
         } else if !mutated {
-            return Ok(());
+            return Ok(None);
         }
         bail!("cannot revalidate coordinate after an action; take a fresh app screenshot")
     }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn requires_visual_verification(&self, action: &Action) -> bool {
+        self.image.is_some()
+            && self.elements.is_empty()
+            && matches!(action, Action::Click(..) | Action::Drag(..))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn visual_points(
+        &self,
+        action: &Action,
+        mut check_control: impl FnMut(Point, bool) -> Result<()>,
+    ) -> Result<Vec<Point>> {
+        let mut points = Vec::with_capacity(2);
+        for at in locations(action).into_iter().flatten() {
+            let point = self.point(at).ok_or_else(stale)?;
+            // Clicks resolve their own AX hit at dispatch. A wheel addresses
+            // the viewport, not the moving text/link under it. scroll::send
+            // rechecks the point against the live window stack on every tick.
+            match action {
+                Action::Drag(..) => check_control(point, true)?,
+                Action::Hover(..) => check_control(point, false)?,
+                _ => {}
+            }
+            points.push(point);
+        }
+        Ok(points)
+    }
 }
 
-fn locations(action: &Action) -> [Option<Location>; 2] {
+pub(super) fn locations(action: &Action) -> [Option<Location>; 2] {
     let at = match *action {
         Action::Click(at, ..) | Action::Hover(at) | Action::Scroll(at, ..) => at,
         Action::Drag(from, to, _) => return [Some(from), Some(to)],
         Action::SetValue(i, _) | Action::SelectText(i, _) | Action::Invoke(i, _) => {
             Location::Element(i)
         }
-        Action::Type(_) | Action::Key(_) | Action::Wait(_) => return [None, None],
+        Action::Type(_)
+        | Action::Key(_)
+        | Action::Wait(_)
+        | Action::WaitFor(..)
+        | Action::ClickNamed(..) => return [None, None],
     };
     [Some(at), None]
 }
@@ -101,6 +139,8 @@ pub(super) struct BatchGuard {
     pub(super) mutated: bool,
     expected_focus: Option<usize>,
     clicked: Option<Location>,
+    #[cfg(target_os = "macos")]
+    visual_focus: Option<crate::appkit::hit::Focus>,
 }
 
 impl BatchGuard {
@@ -109,6 +149,8 @@ impl BatchGuard {
             mutated: false,
             expected_focus: b.focused,
             clicked: None,
+            #[cfg(target_os = "macos")]
+            visual_focus: b.visual_focus,
         }
     }
 
@@ -124,10 +166,47 @@ impl BatchGuard {
                 self.expected_focus = Some(i);
                 self.clicked = None;
             }
-            Action::Wait(_) => return,
+            Action::Wait(_) | Action::WaitFor(..) | Action::ClickNamed(..) => return,
             _ => {}
         }
         self.mutated = true;
+    }
+
+    pub(super) fn editor_matches(&self, b: &Binding, live: &AppState, e: &Element) -> bool {
+        if self.check_focus(b, live).is_ok() {
+            return true;
+        }
+        let Some(at) = self.clicked else { return false };
+        // A click can reveal a new editor. Never adopt a pre-existing sibling.
+        let id = Identity::from(e);
+        if b.elements.contains(&id) {
+            return false;
+        }
+        let hit = b
+            .point(at)
+            .is_some_and(|p| e.frame.is_some_and(|r| r.contains(p)));
+        // Outside the click point, only a named control disappearing and
+        // yielding a single new editor can explain the focus transition.
+        let dismissed = self
+            .expected_focus
+            .and_then(|i| b.elements.get(i))
+            .and_then(|old| old.title.as_deref())
+            .is_some_and(|name| !name.is_empty() && matches!(lookup::unique(live, name), Ok(None)));
+        hit || (dismissed
+            && live
+                .elements
+                .iter()
+                .filter(|item| {
+                    item.states.contains(States::EDITABLE)
+                        && !item.states.intersects(States::OFFSCREEN | States::DISABLED)
+                })
+                .count()
+                == 1
+            && !b.elements.iter().any(|old| {
+                old.role == id.role
+                    && (old.frame == id.frame
+                        || old.identifier.is_some() && old.identifier == id.identifier)
+            }))
     }
 
     pub(super) fn check_focus(&self, b: &Binding, live: &AppState) -> Result<()> {
@@ -168,10 +247,99 @@ impl BatchGuard {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn check_visual(
+        &self,
+        backend: &crate::appkit::GuiBackend,
+        b: &Binding,
+        action: &Action,
+        watch: Option<&crate::appkit::observe::Watch>,
+    ) -> Result<()> {
+        use crate::appkit::hit;
+        let visual = b.image.is_some() && b.elements.is_empty();
+        *backend.expected_focus.lock().unwrap() =
+            if visual && matches!(action, Action::Type(_) | Action::Key(_)) {
+                self.visual_focus
+            } else {
+                None
+            };
+        if !visual {
+            return Ok(());
+        }
+        // An AX hit at dispatch cannot establish what was under the
+        // screenshot point earlier. Never silently acquire a second grant.
+        let verification = if b.requires_visual_verification(action) {
+            Some(b.click_evidence.as_deref().zip(watch).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "stale_target: cannot compare the original pixels with a live view. No press sent. Use an authorized visual observation or an identified control."
+                )
+            })?)
+        } else {
+            None
+        };
+        let points = b.visual_points(action, |point, press| {
+            backend.check_running()?;
+            hit::PointerTarget::read(b.pid, &b.window, point, press)?;
+            Ok(())
+        })?;
+        if let Some((evidence, watch)) = verification {
+            let app = AppInfo::new(&b.name).with_pid(b.pid);
+            evidence.check(
+                backend,
+                &app,
+                &b.window,
+                &points,
+                watch,
+                self.mutated || b.dynamic,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn check(&mut self, b: &Binding, live: &AppState, action: &Action) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if b.image.is_some() && b.elements.is_empty() {
+            b.preflight(action)?;
+            anyhow::ensure!(
+                !b.dynamic
+                    || b.click_evidence.is_some()
+                    || !matches!(action, Action::Click(..) | Action::Drag(..)),
+                "stale_target: no visual evidence for a moving target"
+            );
+            if matches!(action, Action::Type(_) | Action::Key(_)) {
+                anyhow::ensure!(
+                    b.window.id.is_some() && crate::appkit::focused_window_id(b.pid) == b.window.id,
+                    "The target window no longer owns keyboard focus."
+                );
+                let clicked = self.clicked.and_then(|at| b.point(at));
+                let focus = crate::appkit::hit::Focus::read(b.pid, &b.window).ok_or_else(stale)?;
+                anyhow::ensure!(
+                    focus.accepts(
+                        self.visual_focus,
+                        clicked,
+                        matches!(action, Action::Type(_))
+                    ),
+                    "Cannot verify the intended keyboard target. Inspect the focused control."
+                );
+                self.visual_focus = Some(focus);
+                self.clicked = None;
+            }
+            return Ok(());
+        }
         for at in locations(action).into_iter().flatten() {
             match at {
-                Location::Pixel(_) => b.check_pixel(live, at, self.mutated)?,
+                Location::Pixel(_) => {
+                    let hit = b.check_pixel(live, at, self.mutated)?;
+                    // A viewport is enough for a wheel event, but it cannot
+                    // tell us what would be pressed in a moving image.
+                    if b.dynamic && matches!(action, Action::Click(..) | Action::Drag(..)) {
+                        anyhow::ensure!(
+                            hit.is_some_and(|e| e.primary_action().is_some()
+                                || e.states.contains(States::EDITABLE)),
+                            "Cannot verify the control in a dynamic screenshot. Inspect a fresh observation."
+                        );
+                    }
+                }
                 Location::Element(_) => {
                     b.checked(live, at)?;
                 }
@@ -209,6 +377,12 @@ fn control_states(e: &Element) -> States {
 
 impl Probe {
     pub(super) fn new(b: &Binding, state: &AppState, action: &Action) -> Self {
+        #[cfg(target_os = "macos")]
+        if b.image.is_some() && b.elements.is_empty() {
+            // The window watch supplies visual and focus evidence. Do not
+            // schedule a second, whole-tree verification read.
+            return Self::Unknown;
+        }
         match action {
             Action::Click(at, crate::MouseButton::Left, 1) => {
                 let Some(e) = b.hit(*at).and_then(|i| state.element(i)) else {
@@ -384,4 +558,72 @@ fn inside(state: &AppState, node: &Element, area: usize) -> bool {
         current = parent;
     }
     false
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_89_scroll_does_not_require_a_stationary_ax_leaf() {
+        let (_, mut b) = targeting_tests::fixture(false, true);
+        b.window.frame = Rect::new(0., 25., 1710., 1012.);
+        b.image = Some([1072, 634]);
+        b.elements.clear();
+        let stale_leaf = |_: Point, _: bool| bail!("The control is hidden or has moved.");
+        for (id, x, amount) in [(6, 500, 0.7), (9, 500, 0.7), (14, 600, 0.8)] {
+            b.id = id;
+            b.dynamic = id != 14;
+            let at = Location::Pixel([x, 400]);
+            let scroll = Action::Scroll(at, crate::ScrollDir::Down, ScrollAmount::Pages(amount));
+            b.preflight(&scroll).unwrap();
+            assert_eq!(
+                b.visual_points(&scroll, stale_leaf).unwrap(),
+                [b.point(at).unwrap()]
+            );
+            assert!(b.visual_points(&Action::Hover(at), stale_leaf).is_err());
+            assert!(b
+                .visual_points(&Action::Drag(at, at, None), stale_leaf)
+                .is_err());
+        }
+        let outside = Action::Scroll(
+            Location::Pixel([1072, 400]),
+            crate::ScrollDir::Down,
+            ScrollAmount::Steps(2),
+        );
+        assert!(b.visual_points(&outside, stale_leaf).is_err());
+    }
+
+    #[test]
+    fn visual_binding_needs_neither_indexes_nor_a_post_click_tree_probe() {
+        let (mut c, mut b) = targeting_tests::fixture(false, true);
+        b.image = Some([800, 600]);
+        b.elements.clear();
+        // In this fixture any include_tree=true request returns 3 controls.
+        let live = c
+            .get_app_state("Editor", &window_options(&b).include_tree(false))
+            .unwrap();
+        assert!(live.elements.is_empty());
+        let click = Action::Click(Location::Pixel([40, 80]), crate::MouseButton::Left, 1);
+        let mut guard = BatchGuard::new(&b);
+        guard.check(&b, live, &click).unwrap();
+        let backend = crate::appkit::GuiBackend::default();
+        assert!(b.requires_visual_verification(&click));
+        let err = guard.check_visual(&backend, &b, &click, None).unwrap_err();
+        assert!(err.to_string().contains("No press sent"));
+        let at = Location::Pixel([40, 80]);
+        let drag = Action::Drag(at, at, None);
+        assert!(b.requires_visual_verification(&drag));
+        assert!(guard.check_visual(&backend, &b, &drag, None).is_err());
+        let wheel = Action::Scroll(at, crate::ScrollDir::Down, ScrollAmount::Pages(0.7));
+        assert!(!b.requires_visual_verification(&wheel));
+        guard.check_visual(&backend, &b, &wheel, None).unwrap();
+        guard.record(&b, &click);
+        assert!(matches!(Probe::new(&b, live, &click), Probe::Unknown));
+        assert!(guard.check_visual(&backend, &b, &click, None).is_err());
+        b.dynamic = true;
+        assert!(BatchGuard::new(&b)
+            .check_visual(&backend, &b, &click, None)
+            .is_err());
+    }
 }

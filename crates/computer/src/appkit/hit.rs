@@ -1,9 +1,14 @@
-//! Resolve a window screenshot click against the target application's AX tree.
+//! Resolve window coordinates within the target application.
 //! System-wide hit testing would return the covering application (often Husk).
-use computer_use::{
-    AppInfo, Backend, CaptureRequest, ElementStates, MacElement, Point, RawNode, WindowInfo,
+mod events;
+mod local;
+pub(crate) use events::Events;
+pub(crate) use local::{
+    bounds_at, inspect, scroll_viewport, visible_at, Focus, PointerTarget, Press,
 };
-use core_foundation::base::{CFEqual, CFType, CFTypeID, CFTypeRef, TCFType};
+
+use computer_use::{AppInfo, Backend, CaptureRequest, ElementStates, Point, RawNode, WindowInfo};
+use core_foundation::base::{CFType, CFTypeID, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
 use std::{ffi::c_void, sync::OnceLock};
@@ -11,6 +16,7 @@ use std::{ffi::c_void, sync::OnceLock};
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+    fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     fn AXUIElementGetTypeID() -> CFTypeID;
     fn AXUIElementCopyAttributeValue(
         element: CFTypeRef,
@@ -20,6 +26,12 @@ extern "C" {
     fn AXUIElementSetAttributeValue(element: CFTypeRef, attr: CFTypeRef, value: CFTypeRef) -> i32;
     fn AXUIElementCopyElementAtPosition(app: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef)
         -> i32;
+    fn AXUIElementCopyActionNames(
+        element: CFTypeRef,
+        out: *mut core_foundation::array::CFArrayRef,
+    ) -> i32;
+    fn AXValueGetTypeID() -> CFTypeID;
+    fn AXValueGetValue(value: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
 }
 
 fn application(pid: u32) -> Option<CFType> {
@@ -31,20 +43,56 @@ fn application(pid: u32) -> Option<CFType> {
     }
 }
 
-fn element_attribute(element: &CFType, name: &str) -> Option<CFType> {
+fn attribute(element: &CFType, name: &str) -> Option<CFType> {
     let attr = CFString::new(name);
     let mut raw = std::ptr::null();
     // SAFETY: element and attribute remain live for the call. A successful
-    // copy returns an owned CF object, which must itself be an AX element.
+    // copy returns an owned CF object.
     unsafe {
         if AXUIElementCopyAttributeValue(element.as_CFTypeRef(), attr.as_CFTypeRef(), &mut raw) != 0
             || raw.is_null()
         {
             return None;
         }
-        let value = CFType::wrap_under_create_rule(raw);
-        (value.type_of() == AXUIElementGetTypeID()).then_some(value)
+        Some(CFType::wrap_under_create_rule(raw))
     }
+}
+
+fn element_attribute(element: &CFType, name: &str) -> Option<CFType> {
+    // SAFETY: check the returned object's type before passing it to AX.
+    attribute(element, name).filter(|value| value.type_of() == unsafe { AXUIElementGetTypeID() })
+}
+
+fn children(element: &CFType, key: &str) -> Option<Vec<CFType>> {
+    let array = attribute(element, key)?.downcast::<core_foundation::array::CFArray>()?;
+    array
+        .iter()
+        .map(|ptr| {
+            // SAFETY: AXWindows and AXChildren contain retained CF objects.
+            let value = unsafe { CFType::wrap_under_get_rule(*ptr) };
+            (value.type_of() == unsafe { AXUIElementGetTypeID() }).then_some(value)
+        })
+        .collect()
+}
+
+pub(super) fn attached_sheet(pid: u32, parent: u64, panel: u64) -> bool {
+    let inspect = move || {
+        let windows = children(&application(pid)?, "AXWindows")?;
+        let base = windows.iter().find(|w| window_id(w) == Some(parent))?;
+        Some(children(base, "AXChildren")?.iter().any(|child| {
+            attribute(child, "AXRole")
+                .and_then(|r| r.downcast::<CFString>())
+                .is_some_and(|r| r == "AXSheet")
+                && window_id(child) == Some(panel)
+        }))
+    };
+    if pid == std::process::id() {
+        return super::on_main(move || Ok(inspect()))
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+    }
+    inspect().unwrap_or(false)
 }
 
 fn window_id(element: &CFType) -> Option<u64> {
@@ -108,10 +156,7 @@ pub(crate) fn ensure_chromium_accessibility(pid: u32) -> bool {
             && !current.is_null()
         {
             let value = CFType::wrap_under_create_rule(current);
-            if value
-                .downcast::<CFBoolean>()
-                .is_some_and(|enabled| bool::from(enabled))
-            {
+            if value.downcast::<CFBoolean>().is_some_and(bool::from) {
                 return false;
             }
         }
@@ -124,7 +169,12 @@ pub(crate) fn ensure_chromium_accessibility(pid: u32) -> bool {
 }
 
 fn hit_test(pid: u32, point: Point) -> Option<CFType> {
+    #[cfg(feature = "metrics")]
+    crate::metrics::local();
     let app = application(pid)?;
+    // SAFETY: scope the timeout to this app reference; do not change the
+    // process-wide accessibility timeout when an app is unresponsive.
+    unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), 0.08) };
     let mut hit = std::ptr::null();
     // SAFETY: a successful Copy returns an owned CF object. The
     // application stays alive throughout the call and out points to local storage.
@@ -154,7 +204,8 @@ fn check_hit_window(
         Some(id) => window.id == Some(id),
         None => {
             let live = windows()?;
-            live.contains(window)
+            live.iter()
+                .any(|w| w.id == window.id && w.frame == window.frame)
                 && !live
                     .iter()
                     .any(|other| other.id != window.id && other.frame.contains(point))
@@ -167,13 +218,76 @@ fn check_hit_window(
     Ok(())
 }
 
+fn live_frame(element: &CFType) -> Option<computer_use::Rect> {
+    use core_graphics::geometry::{CGPoint, CGSize};
+    let position = attribute(element, "AXPosition")?;
+    let size = attribute(element, "AXSize")?;
+    let mut p = CGPoint::new(0., 0.);
+    let mut s = CGSize::new(0., 0.);
+    // SAFETY: check the CF types and request kAXValueCGPointType (1) and
+    // kAXValueCGSizeType (2) with corresponding, writable CoreGraphics structs.
+    unsafe {
+        if position.type_of() != AXValueGetTypeID()
+            || size.type_of() != AXValueGetTypeID()
+            || !AXValueGetValue(
+                position.as_CFTypeRef(),
+                1,
+                std::ptr::from_mut(&mut p).cast(),
+            )
+            || !AXValueGetValue(size.as_CFTypeRef(), 2, std::ptr::from_mut(&mut s).cast())
+        {
+            return None;
+        }
+    }
+    Some(computer_use::Rect::new(p.x, p.y, s.width, s.height))
+}
+
+fn ax_enabled(value: CFType) -> Option<bool> {
+    value.downcast::<CFBoolean>().map(bool::from).or_else(|| {
+        value
+            .downcast::<core_foundation::number::CFNumber>()?
+            .to_i64()
+            .map(|n| n != 0)
+    })
+}
+
+// Only read the missing part of the path, never expand the window tree.
+fn live_parent(element: &CFType) -> anyhow::Result<Option<(CFType, computer_use::ElementData)>> {
+    let Some(parent) = element_attribute(element, "AXParent") else {
+        return Ok(None);
+    };
+    let Some(role) = attribute(element, "AXRole").and_then(|v| v.downcast::<CFString>()) else {
+        return Ok(None);
+    };
+    let mut data = computer_use::ElementData::new("", role.to_string());
+    if attribute(element, "AXEnabled").and_then(ax_enabled) == Some(false) {
+        data.states |= ElementStates::DISABLED;
+    }
+    if attribute(element, "AXHidden").and_then(ax_enabled) == Some(true) {
+        data.states |= ElementStates::OFFSCREEN;
+    }
+    let Some(supports_press) = local::supports_press(element) else {
+        return Ok(None);
+    };
+    if supports_press {
+        let text = |key| Some(attribute(element, key)?.downcast::<CFString>()?.to_string());
+        data.identifier = text("AXIdentifier");
+        data.title = text("AXTitle");
+        data.description = text("AXDescription");
+        data.actions
+            .push(computer_use::Action::new("AXPress", true));
+        data.frame = live_frame(element);
+    }
+    Ok(Some((parent, data)))
+}
+
 // A label inside a link can be the leaf. Only walk its own parents, never
 // guess among overlapping rectangles or click through a disabled control.
 fn press_target<H>(
     nodes: &[RawNode<H>],
     mut index: usize,
     point: Point,
-) -> anyhow::Result<Option<&H>> {
+) -> anyhow::Result<Option<&RawNode<H>>> {
     loop {
         let node = &nodes[index];
         if node
@@ -192,7 +306,7 @@ fn press_target<H>(
             if !node.data.frame.is_some_and(|r| r.contains(point)) {
                 anyhow::bail!("The control moved. Refresh the application snapshot.");
             }
-            return Ok(Some(&node.handle));
+            return Ok(Some(node));
         }
         let Some(parent) = node.parent.filter(|&parent| parent < index) else {
             return Ok(None);
@@ -201,105 +315,358 @@ fn press_target<H>(
     }
 }
 
+fn same_control(data: &computer_use::ElementData, expected: &computer_use::Element) -> bool {
+    // AppState collapses whitespace in raw AX strings. Compare whole labels,
+    // never accept a matching prefix when AppState clipped a long string.
+    fn normalized(raw: &Option<String>) -> Option<String> {
+        let text = raw
+            .as_deref()?
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!text.is_empty()).then_some(text)
+    }
+    data.platform_role == expected.platform_role
+        && data.frame == expected.frame
+        && normalized(&data.identifier) == expected.identifier
+        && normalized(&data.title)
+            .or_else(|| normalized(&data.description))
+            .as_ref()
+            == expected.title.as_ref().or(expected.description.as_ref())
+}
+
+fn in_web_area<H>(nodes: &[RawNode<H>], node: &RawNode<H>) -> bool {
+    let mut parent = node.parent;
+    while let Some(i) = parent {
+        if nodes[i].data.platform_role == "AXWebArea" {
+            return true;
+        }
+        parent = nodes[i].parent.filter(|&p| p < i);
+    }
+    false
+}
+
+// Browser event delegation exposes AXPress on layout nodes as well as
+// controls. Only a concrete control can establish the destination of a
+// coordinate click through one or more such wrappers.
+fn wrapper(role: &str) -> bool {
+    matches!(
+        role,
+        "AXGroup"
+            | "AXRow"
+            | "AXCell"
+            | "AXHeading"
+            | "AXStaticText"
+            | "AXImage"
+            | "AXListItem"
+            | "AXList"
+            | "AXTable"
+    )
+}
+
+fn concrete(role: &str) -> bool {
+    matches!(
+        role,
+        "AXLink" | "AXButton" | "AXCheckBox" | "AXRadioButton" | "AXSwitch" | "AXPopUpButton"
+    )
+}
+
+fn pressable(data: &computer_use::ElementData) -> bool {
+    data.actions.iter().any(|a| a.name == "AXPress")
+}
+
+fn check_step(data: &computer_use::ElementData, point: Point) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !data.states.intersects(
+            ElementStates::DISABLED | ElementStates::OFFSCREEN | ElementStates::EDITABLE
+        ) && !matches!(
+            data.platform_role.as_str(),
+            "AXTextField" | "AXTextArea" | "AXComboBox"
+        ),
+        "The hit is disabled, offscreen or editable. Refresh the application snapshot."
+    );
+    if pressable(data) {
+        anyhow::ensure!(
+            data.frame.is_some_and(|r| r.contains(point)),
+            "The hit moved outside its control. Refresh the application snapshot."
+        );
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct HitPath {
+    control: bool,
+    delegated: bool,
+}
+
+impl HitPath {
+    // Apply identical rules to live parents beyond the tree budget and to
+    // the part already in the tree. Never cross a second independent control.
+    fn include(&mut self, data: &computer_use::ElementData) -> anyhow::Result<()> {
+        let role = data.platform_role.as_str();
+        if wrapper(role) {
+            self.delegated |= pressable(data);
+        } else {
+            anyhow::ensure!(
+                concrete(role) && pressable(data),
+                "Unexpected control in the accessibility hit path."
+            );
+            anyhow::ensure!(
+                !self.control,
+                "Multiple distinct controls on the hit path. No click sent."
+            );
+            self.control = true;
+        }
+        Ok(())
+    }
+}
+
+// The AX tree is read again after the binding was checked. Only accept
+// sub-point rounding of a web container when its pixels also match. Concrete
+// controls, names, identifiers, and all window bounds still match exactly.
+fn matches_anchor(
+    data: &computer_use::ElementData,
+    expected: &computer_use::Element,
+    point: Point,
+    stable_pixels: bool,
+) -> bool {
+    if same_control(data, expected) {
+        return true;
+    }
+    if !stable_pixels || !wrapper(&expected.platform_role) {
+        return false;
+    }
+    let (Some(a), Some(b)) = (data.frame, expected.frame) else {
+        return false;
+    };
+    if !a.contains(point)
+        || !b.contains(point)
+        || (a.min_x() - b.min_x()).abs() > 1.
+        || (a.min_y() - b.min_y()).abs() > 1.
+        || (a.max_x() - b.max_x()).abs() > 1.
+        || (a.max_y() - b.max_y()).abs() > 1.
+    {
+        return false;
+    }
+    let mut aligned = expected.clone();
+    aligned.frame = Some(a);
+    same_control(data, &aligned)
+}
+
+// Follow the app-local hit itself. No rectangle search, sibling substitution
+// or second dispatch. With an expected control, None means the original point
+// was verified inside a composite control, never an unresolved hit.
+fn resolve_hit<'a, H, T: PartialEq>(
+    nodes: &'a [RawNode<H>],
+    hit: Option<T>,
+    point: Point,
+    expected: Option<&computer_use::Element>,
+    mut index: impl FnMut(&T) -> Option<usize>,
+    mut parent: impl FnMut(&T) -> anyhow::Result<Option<(T, computer_use::ElementData)>>,
+    stable_pixels: bool,
+) -> anyhow::Result<Option<&'a H>> {
+    let Some(expected) = expected else {
+        return match hit.as_ref().and_then(index) {
+            Some(i) => Ok(press_target(nodes, i, point)?
+                .filter(|n| !wrapper(&n.data.platform_role) || !in_web_area(nodes, n))
+                .map(|n| &n.handle)),
+            None => Ok(None),
+        };
+    };
+    let mut current = hit.ok_or_else(|| anyhow::anyhow!(
+        "The app returned no hit at this point. No click sent. Inspect ui_snapshot for an element target."
+    ))?;
+    let mut seen = Vec::new();
+    let mut path = HitPath::default();
+    let mut i = loop {
+        if let Some(i) = index(&current) {
+            break i;
+        }
+        anyhow::ensure!(
+            seen.len() < 32 && !seen.contains(&current),
+            "Invalid accessibility hit ancestry."
+        );
+        let (next, data) = parent(&current)?.ok_or_else(|| anyhow::anyhow!(
+            "The hit could not be traced to the captured controls. No click sent. Inspect a fresh app screenshot."
+        ))?;
+        check_step(&data, point)?;
+        path.include(&data)?;
+        seen.push(current);
+        current = next;
+    };
+
+    let leaf = i;
+    let mut anchored = false;
+    loop {
+        let node = &nodes[i];
+        let data = &node.data;
+        check_step(data, point)?;
+        if matches!(
+            data.platform_role.as_str(),
+            "AXWindow" | "AXSheet" | "AXWebArea" | "AXApplication"
+        ) {
+            break;
+        }
+        if pressable(data) && matches_anchor(data, expected, point, stable_pixels) {
+            let web_wrapper = wrapper(&data.platform_role) && in_web_area(nodes, node);
+            // A visible heading, text run or row can itself be the observed
+            // clickable object. An anonymous group alone is never enough.
+            let named = expected.title.is_some() || expected.description.is_some();
+            if web_wrapper
+                && !path.control
+                && !path.delegated
+                && data.frame == expected.frame
+                && (named
+                    || matches!(
+                        data.platform_role.as_str(),
+                        "AXHeading" | "AXStaticText" | "AXRow" | "AXCell" | "AXListItem"
+                    ))
+            {
+                return Ok(None);
+            }
+            if !web_wrapper && !path.control {
+                // A native custom control may itself be an AXGroup.
+                anyhow::ensure!(
+                    data.platform_role != "AXGroup" || (seen.is_empty() && i == leaf),
+                    "No verified clickable child in the group at this point."
+                );
+                return Ok(
+                    (!path.delegated && data.frame == expected.frame).then_some(&node.handle)
+                );
+            }
+            anchored = true;
+        }
+        path.include(data)?;
+        if anchored && path.control {
+            return Ok(None);
+        }
+        let Some(parent) = node.parent.filter(|&p| p < i) else {
+            break;
+        };
+        i = parent;
+    }
+    anyhow::ensure!(
+        anchored,
+        "The live hit does not belong to the observed control. No click sent."
+    );
+    anyhow::bail!("No verified clickable child in the group at this point. No click sent.")
+}
+
+impl super::ClickEvidence {
+    pub(crate) fn check(
+        &self,
+        backend: &super::GuiBackend,
+        app: &AppInfo,
+        window: &WindowInfo,
+        points: &[Point],
+        watch: &super::observe::Watch,
+        require_detail: bool,
+    ) -> anyhow::Result<()> {
+        backend.check_running()?;
+        watch.check_window(window)?;
+        match self {
+            Self::Physical(map) => {
+                for &point in points {
+                    watch.check_bgra(map, window, point, require_detail)?;
+                }
+            }
+            Self::Stream(tiles) => {
+                for &point in points {
+                    watch.check_point(tiles, window, point)?;
+                }
+            }
+            Self::Still(map) => {
+                // First click from a standalone screenshot. Its raw color
+                // space may differ from ScreenCaptureKit. Read that same
+                // surface once for both endpoints, without a tree or PNG.
+                let req = CaptureRequest::new(false, true, 0, 0).with_window(window.id);
+                let live = backend.capture(app, &req)?;
+                watch.check_window(&live.window)?;
+                anyhow::ensure!(
+                    live.screenshot.as_ref().is_some_and(|raw| points.iter().all(|&p|
+                        map.unchanged(window, p, raw, require_detail))),
+                    "The target pixels changed or could not be verified. Inspect a fresh app screenshot."
+                );
+            }
+        }
+        backend.check_running()?;
+        Ok(())
+    }
+}
+
 pub(crate) fn resolve(
     backend: &super::GuiBackend,
     app: &AppInfo,
     window: &WindowInfo,
     point: Point,
-) -> anyhow::Result<Option<MacElement>> {
+    expected: Option<&computer_use::Element>,
+    evidence: Option<(&super::ClickEvidence, &super::observe::Watch)>,
+) -> anyhow::Result<Option<Press>> {
     let Some(pid) = app.pid else {
         anyhow::bail!("missing process ID")
     };
     if window.id.is_none() || !window.frame.contains(point) {
         anyhow::bail!("No matching target window. Use ui_snapshot and an element index.");
     }
-    let request = CaptureRequest::new(true, false, crate::ui::MAX_NODES, crate::ui::MAX_DEPTH)
-        .with_window(window.id);
-    let tree = backend.capture(app, &request)?;
-    if tree.window != *window {
-        anyhow::bail!("The target window changed. Refresh the application snapshot.");
+    backend.check_running()?;
+    let Some(expected) = expected else {
+        return local::resolve(pid, window, point);
+    };
+
+    // A legacy binding may carry a control anchor. Match only the hit and
+    // its own bounded ancestor chain, never a newly enumerated window tree.
+    let stable_pixels = wrapper(&expected.platform_role) && evidence.is_some();
+    if let Some((map, watch)) = evidence.filter(|_| stable_pixels) {
+        map.check(backend, app, window, &[point], watch, true)?;
     }
-    let hit = hit_test(pid, point);
-    let hit_id = hit.as_ref().and_then(|element| {
-        element_attribute(element, "AXWindow")
-            .as_ref()
-            .and_then(window_id)
-            .or_else(|| window_id(element))
-    });
-    check_hit_window(window, point, hit_id, || backend.list_windows(app))?;
-    let Some(hit) = hit else {
-        return Ok(None);
-    };
-    let Some(index) = tree.nodes.iter().position(|node| {
-        // SAFETY: both AX elements are live CF objects for the comparison.
-        unsafe {
-            CFEqual(
-                std::ptr::from_ref(node.handle.as_ax()).cast(),
-                hit.as_CFTypeRef(),
-            ) != 0
+    let mut element = local::local_hit(pid, window, point)?
+        .ok_or_else(|| anyhow::anyhow!("The original target is no longer exposed."))?;
+    let mut path = Vec::new();
+    for _ in 0..local::MAX_PATH {
+        backend.check_running()?;
+        let Some((next, data)) = live_parent(&element)? else {
+            break;
+        };
+        let boundary = matches!(
+            data.platform_role.as_str(),
+            "AXWindow" | "AXSheet" | "AXWebArea"
+        );
+        path.push(RawNode {
+            handle: element,
+            data,
+            parent: None,
+        });
+        if boundary || local::owner(&next) != window.id {
+            break;
         }
-    }) else {
-        // AX may expose a leaf beyond the capture depth or node budget.
+        element = next;
+    }
+    path.reverse();
+    for (i, node) in path.iter_mut().enumerate() {
+        node.parent = i.checked_sub(1);
+    }
+    let leaf = path.len().checked_sub(1);
+    let selected = resolve_hit(
+        &path,
+        leaf,
+        point,
+        Some(expected),
+        |i| Some(*i),
+        |_| Ok(None),
+        stable_pixels,
+    )?;
+    let Some(target) = selected else {
         return Ok(None);
     };
-    Ok(press_target(&tree.nodes, index, point)?.cloned())
+    let press = local::resolve(pid, window, point)?;
+    anyhow::ensure!(
+        press.as_ref().is_some_and(|hit| &hit.element == target),
+        "The observed control is no longer the click target."
+    );
+    Ok(press)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use computer_use::{Action, ElementData, Rect};
-
-    #[test]
-    fn a_sibling_hit_or_ambiguous_overlap_never_becomes_a_pointer_click() {
-        let frame = Rect::new(0., 0., 90., 90.);
-        let target = WindowInfo::new(Some(41), None, frame);
-        let sibling = WindowInfo::new(Some(42), None, frame);
-        let p = Point::new(30., 40.);
-        assert!(check_hit_window(&target, p, Some(42), || unreachable!()).is_err());
-        assert!(check_hit_window(&target, p, Some(41), || unreachable!()).is_ok());
-        assert!(check_hit_window(&target, p, None, || Ok(vec![target.clone(), sibling])).is_err());
-        assert!(check_hit_window(&target, p, None, || Ok(Vec::new())).is_err());
-        assert!(check_hit_window(&target, p, None, || Ok(vec![target.clone()])).is_ok());
-    }
-
-    #[test]
-    fn recognizes_chromium_browsers_only() {
-        assert!(is_chromium_browser("Google Chrome"));
-        assert!(is_chromium_browser("google chrome canary"));
-        assert!(is_chromium_browser("Arc"));
-        assert!(is_chromium_browser("Microsoft Edge"));
-        assert!(!is_chromium_browser("Safari"));
-        assert!(!is_chromium_browser("Ghostty"));
-    }
-
-    #[test]
-    fn only_press_the_hit_control_or_its_own_parent() {
-        let point = Point::new(30., 40.);
-        let node = |handle, parent, press| {
-            let mut data = ElementData::new("control", "AXGroup");
-            data.frame = Some(Rect::new(20., 20., 80., 80.));
-            if press {
-                data.actions.push(Action::new("AXPress", true));
-            }
-            RawNode {
-                handle,
-                parent,
-                data,
-            }
-        };
-        let mut nodes = [
-            node(0, None, true),
-            node(1, Some(0), false),
-            node(2, None, true),
-        ];
-        assert_eq!(press_target(&nodes, 1, point).unwrap(), Some(&0));
-        nodes[1].data.states = ElementStates::EDITABLE;
-        assert!(press_target(&nodes, 1, point).unwrap().is_none());
-        nodes[1].data.actions.push(Action::new("AXPress", true));
-        assert!(press_target(&nodes, 1, point).unwrap().is_none());
-        nodes[1].data.states = ElementStates::DISABLED;
-        assert!(press_target(&nodes, 1, point).is_err());
-        assert!(press_target(&nodes, 2, Point::new(120., 40.)).is_err());
-    }
-}
+mod tests;

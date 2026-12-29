@@ -7,6 +7,12 @@ use async_trait::async_trait;
 #[cfg(target_os = "macos")]
 pub use crate::appkit::BackgroundFocus;
 
+/// Apps using Chromium's on-demand accessibility tree and background focus.
+#[cfg(target_os = "macos")]
+pub fn is_chromium_browser(name: &str) -> bool {
+    crate::appkit::is_chromium_browser(name)
+}
+
 pub const MAX_NODES: usize = 500;
 pub const MAX_DEPTH: usize = 20;
 pub const MAX_TEXT: usize = 256;
@@ -15,14 +21,30 @@ pub const MAX_TEXT: usize = 256;
 /// reject an action if permission changed. No user input text is emitted.
 #[async_trait]
 pub trait Feedback: Send + Sync {
+    /// A live host grant for automatic window sampling, including the
+    /// interval between actions. A one-shot screenshot never implies this.
+    fn automatic_observation(&self) -> bool {
+        false
+    }
+    /// The receiving history can no longer reconstruct earlier crops.
+    fn force_keyframe(&self) -> bool {
+        false
+    }
     /// GUI hosts can share synthetic focus across calls in a single turn.
     #[cfg(target_os = "macos")]
     fn background_focus(&self) -> Option<Arc<BackgroundFocus>> {
         None
     }
     async fn before(&self, index: usize) -> Result<()>;
+    async fn before_resolved(&self, index: usize, _point: ScreenPoint) -> Result<()> {
+        self.before(index).await
+    }
     fn after(&self, index: usize, success: bool);
     async fn before_observe(&self, screenshot: bool) -> Result<Box<dyn Send>>;
+    /// Recheck a host's grant after a potentially slow window transition.
+    fn check_observe(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -42,14 +64,81 @@ pub trait UiBackend: Send + Sync {
         }
         self.snapshot(app).await
     }
+    /// Read one control under a live screenshot binding, without consuming it.
+    /// None means the caller already has this exact answer.
+    async fn inspect_at(
+        &self,
+        _app: &str,
+        _snapshot: u64,
+        _at: [i32; 2],
+        _force: bool,
+    ) -> Result<Option<UiNode>> {
+        bail!("Point accessibility queries are unavailable on this backend.")
+    }
+    async fn snapshot_query(
+        &self,
+        app: &str,
+        window: Option<u64>,
+        _query: Option<&str>,
+        _role: Option<&str>,
+        _force: bool,
+    ) -> Result<(UiSnapshot, bool)> {
+        Ok((self.snapshot_window(app, window).await?, false))
+    }
     async fn launch(&self, _app: &str) -> Result<()> {
         bail!("application launch unavailable")
     }
     async fn windows(&self, _app: &str) -> Result<Vec<UiWindow>> {
         bail!("window enumeration unavailable")
     }
+    /// Resolve a post-action observation only. Never redirect an input request.
+    async fn observation_window(
+        &self,
+        _app: &str,
+        original: u64,
+        _before: Option<WindowBaseline>,
+    ) -> Result<u64> {
+        Ok(original)
+    }
     async fn screenshot(&self, _app: &str, _window: Option<u64>) -> Result<WindowImage> {
         bail!("window capture unavailable")
+    }
+    /// Start observing at the first authorized full image. A one-shot
+    /// screen permission must continue to use screenshot instead.
+    async fn observe_window(
+        &self,
+        app: &str,
+        window: Option<u64>,
+        _feedback: Arc<dyn Feedback>,
+        _cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<WindowImage> {
+        self.screenshot(app, window).await
+    }
+    /// Authorized automatic observation or an explicitly requested screenshot.
+    /// Existing backends keep the ordinary batch path and its feedback gates.
+    async fn perform_for_screenshot(
+        &self,
+        requests: Vec<Request>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+        progress: Option<BatchFeedback>,
+    ) -> Result<BatchResult> {
+        match progress {
+            Some(p) => self.perform_with_feedback(requests, cancel, p).await,
+            None => self.perform_batch(requests, cancel).await,
+        }
+    }
+    /// Finish one scoped observation, keeping the action baseline alive until
+    /// the final image can be validated. Never return a historical frame.
+    async fn screenshot_after_input(
+        &self,
+        app: &str,
+        original: u64,
+        before: WindowBaseline,
+        check: &(dyn Fn() -> Result<()> + Sync),
+    ) -> Result<(WindowImage, Option<String>)> {
+        let id = self.observation_window(app, original, Some(before)).await?;
+        check()?;
+        Ok((self.screenshot(app, Some(id)).await?, None))
     }
     async fn perform(
         &self,
@@ -67,15 +156,17 @@ pub trait UiBackend: Send + Sync {
         for req in requests {
             if let Err(err) = self.perform(req, cancel.clone()).await {
                 return Ok(BatchResult {
+                    window_before: None,
                     completed,
                     evidence: Vec::new(),
                     window_id: None,
-                    error: Some(err.to_string()),
+                    error: Some(BatchFailure::Rejected(err.to_string())),
                 });
             }
             completed += 1;
         }
         Ok(BatchResult {
+            window_before: None,
             completed,
             evidence: Vec::new(),
             window_id: None,
@@ -102,6 +193,9 @@ pub trait UiBackend: Send + Sync {
     fn screen_point(&self, _app: &str, _id: u64, _at: Location) -> Option<ScreenPoint> {
         None
     }
+    /// Acknowledge only after the receiving host accepts the image.
+    fn acknowledge_image(&self, _snapshot: u64) {}
+    fn stop_observing(&self) {}
     fn clear(&self) {}
 }
 
@@ -120,6 +214,7 @@ pub struct UiWindow {
 }
 
 pub struct WindowImage {
+    pub window_id: Option<u64>,
     pub snapshot_id: u64,
     pub png: Vec<u8>,
     pub size: [u32; 2],
@@ -145,12 +240,121 @@ pub struct ActionEvidence {
     pub effect: Effect,
 }
 
+/// Same-process windows visible before the first potentially window-opening step.
+#[derive(Default)]
+pub struct WindowBaseline {
+    #[cfg(target_os = "macos")]
+    pub(crate) previous: Option<native::PreviousImage>,
+    #[cfg(target_os = "macos")]
+    pub(crate) watch: Option<crate::appkit::observe::Watch>,
+    #[cfg(target_os = "macos")]
+    pub(crate) background: Option<crate::appkit::background::Target>,
+    #[cfg(target_os = "macos")]
+    pub(crate) pid: u32,
+    #[cfg(target_os = "macos")]
+    pub(crate) ids: Vec<u64>,
+    /// Verified before dispatch. Never choose a fallback by z-order alone.
+    #[cfg(target_os = "macos")]
+    pub(crate) parent: Option<computer_use::WindowInfo>,
+}
+
+impl WindowBaseline {
+    /// Decide whether to encode a PNG after waiting for the target to settle.
+    /// Keep the chosen surface for final verification without polling twice.
+    pub async fn visual_change(&mut self, _original: u64) -> Result<bool> {
+        #[cfg(target_os = "macos")]
+        if let Some(mut watch) = self.watch.take() {
+            let before = std::mem::take(self);
+            let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
+            let (before, changed) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let mut before = before;
+                let changed = watch.select_changed(_original, &before, || lifetime.is_closed())?;
+                before.check_background()?;
+                before.watch = Some(watch);
+                Ok((before, changed))
+            })
+            .await??;
+            *self = before;
+            return Ok(changed);
+        }
+        Ok(false)
+    }
+
+    pub async fn feedback(&mut self) -> Result<Option<String>> {
+        #[cfg(target_os = "macos")]
+        if let Some(mut watch) = self.watch.take() {
+            let previous = self.previous.take();
+            let (watch, info) = tokio::task::spawn_blocking(move || {
+                let mut info = watch.status()?;
+                if info["screen_changed"] == false && info["target_changed"] != true {
+                    if let Some(id) = previous.and_then(|p| p.renew(&watch)) {
+                        info["snapshot_id"] = serde_json::json!(id);
+                    }
+                }
+                Ok::<_, anyhow::Error>((watch, info.to_string()))
+            })
+            .await??;
+            self.watch = Some(watch);
+            return Ok(Some(info));
+        }
+        Ok(None)
+    }
+
+    pub fn finish_observation(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(watch) = self.watch.take() {
+            watch.finish();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn check_background(&self) -> Result<()> {
+        if let Some(target) = self.background {
+            target.check_after()?;
+        }
+        Ok(())
+    }
+
+    /// The screenshot permission and any overlay guard acquired before
+    /// dispatch remain in force until the native observer is dropped.
+    pub fn observing_screenshot(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.watch.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+}
+
+/// Only an attempted native action or a transition from an earlier step can
+/// warrant a fresh observation. An error string alone cannot establish either.
+#[derive(Debug)]
+pub enum BatchFailure {
+    Rejected(String),
+    ActionFailed(String),
+    PanelOpened(String),
+    LookupTimeout,
+}
+
+impl std::fmt::Display for BatchFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected(msg) | Self::ActionFailed(msg) | Self::PanelOpened(msg) => {
+                f.write_str(msg)
+            }
+            Self::LookupTimeout => f.write_str("target timeout; inspect a fresh observation"),
+        }
+    }
+}
+
+impl std::error::Error for BatchFailure {}
+
 pub struct BatchResult {
+    pub window_before: Option<WindowBaseline>,
     /// One entry per completed native request. Absent evidence means unverified.
     pub evidence: Vec<ActionEvidence>,
     pub completed: usize,
     pub window_id: Option<u64>,
-    pub error: Option<String>,
+    pub error: Option<BatchFailure>,
 }
 
 pub struct Request {
@@ -165,7 +369,14 @@ pub enum ScrollAmount {
     Steps(i32),
 }
 
+pub enum ControlTarget {
+    Named(String),
+    FocusedEditor,
+}
+
 pub enum Action {
+    WaitFor(ControlTarget, u64),
+    ClickNamed(String, u64),
     Click(Location, crate::MouseButton, u32),
     Hover(Location),
     Scroll(Location, crate::ScrollDir, ScrollAmount),
@@ -190,7 +401,7 @@ pub struct UiSnapshot {
     pub notes: Vec<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Hash)]
 pub struct UiNode {
     pub index: usize,
     pub parent: Option<usize>,

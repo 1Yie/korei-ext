@@ -71,8 +71,11 @@ mod field {
 
 type SetWindowLocation = unsafe extern "C" fn(*const c_void, CGPoint);
 type PostEventRecord = unsafe extern "C" fn(*const u8, *const u8) -> i32;
-type FrontProcess = unsafe extern "C" fn(*mut u8) -> i32;
-type ProcessForPid = unsafe extern "C" fn(i32, *mut u8) -> i32;
+// HIServices uses two UInt32 fields for ProcessSerialNumber. GetFrontProcess
+// returns an OSErr, while GetProcessForPID returns the wider OSStatus.
+type Psn = [u32; 2];
+type FrontProcess = unsafe extern "C" fn(*mut Psn) -> i16;
+type ProcessForPid = unsafe extern "C" fn(i32, *mut Psn) -> i32;
 
 struct SkyLight {
     set_window_location: Option<SetWindowLocation>,
@@ -122,12 +125,10 @@ impl SkyLight {
     fn is_front(&self, pid: i32) -> Option<bool> {
         let lookup = self.process_for_pid?;
         let front = self.front_process?;
-        let mut psn = [0u8; 8];
-        let mut current = [0u8; 8];
+        let mut psn = [0; 2];
+        let mut current = [0; 2];
         // SAFETY: both buffers hold an 8-byte ProcessSerialNumber.
-        if unsafe { lookup(pid, psn.as_mut_ptr()) } == 0
-            && unsafe { front(current.as_mut_ptr()) } == 0
-        {
+        if unsafe { lookup(pid, &mut psn) } == 0 && unsafe { front(&mut current) } == 0 {
             Some(psn == current)
         } else {
             None
@@ -157,9 +158,9 @@ impl SkyLight {
                 "desktop control stopped".into(),
             ));
         }
-        let mut psn = [0u8; 8];
+        let mut psn = [0; 2];
         // SAFETY: psn is an 8-byte ProcessSerialNumber out-buffer.
-        let status = unsafe { process_for_pid(pid, psn.as_mut_ptr()) };
+        let status = unsafe { process_for_pid(pid, &mut psn) };
         if status != 0 {
             return Err(computer_use::Error::Platform(format!(
                 "could not resolve pid {pid} to a process (OSStatus {status})"
@@ -259,8 +260,12 @@ impl BackgroundFocus {
         let id = target_window_id(window)?;
         // Read AX before acquiring the focus mutex: AX can synchronously
         // re-enter AppKit while a stop request is tearing down the turn.
-        let refocus =
-            super::focused_window_id(pid as u32).is_some_and(|actual| actual != u64::from(id));
+        let refocus = match super::focused_window_id(pid as u32) {
+            Some(actual) => actual != u64::from(id),
+            // A prior synthetic lease does not prove Chromium still has a
+            // key window after its renderer or AX tree has been replaced.
+            None => super::is_chromium_browser(&app.name),
+        };
         if is_front(app) {
             return Ok(());
         }
@@ -288,7 +293,7 @@ struct FocusGuard {
     relinquished: bool,
     front_process: Option<FrontProcess>,
     pid: i32,
-    psn: [u8; 8],
+    psn: Psn,
     window_id: u32,
 }
 
@@ -305,7 +310,7 @@ impl FocusGuard {
     fn post(&self, record: &[u8; RECORD_LEN]) -> Result<()> {
         let post = self.post_record;
         // SAFETY: `psn` is an 8-byte PSN and `record` is a full 0xF8-byte event record.
-        let status = unsafe { post(self.psn.as_ptr(), record.as_ptr()) };
+        let status = unsafe { post(self.psn.as_ptr().cast(), record.as_ptr()) };
         if status == 0 {
             Ok(())
         } else {
@@ -320,9 +325,9 @@ impl FocusGuard {
     fn is_front(&self) -> bool {
         // Avoid querying AX or waiting for AppKit during turn teardown.
         self.front_process.is_some_and(|get_front| {
-            let mut front = [0u8; 8];
+            let mut front = [0; 2];
             // SAFETY: front is a ProcessSerialNumber out-buffer.
-            (unsafe { get_front(front.as_mut_ptr()) }) == 0 && front == self.psn
+            (unsafe { get_front(&mut front) }) == 0 && front == self.psn
         })
     }
 }
@@ -540,6 +545,22 @@ impl ForegroundKeyboard {
 }
 
 impl KeyboardTarget<'_> {
+    pub(super) fn check_visual_focus(&self, expected: Option<super::hit::Focus>) -> Result<()> {
+        let Some(expected) = expected else {
+            return Ok(());
+        };
+        let pid = target_pid(self.input.app)? as u32;
+        let window = target_window(self.input)?;
+        if super::hit::Focus::read(pid, window) != Some(expected)
+            || !expected.unobscured(pid, window)
+        {
+            return Err(computer_use::Error::Platform(
+                "The focused control changed. Input stopped.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn check_focus(&self) -> Result<()> {
         let pid = target_pid(self.input.app)? as u32;
         verify_keyboard_window(self.window, super::focused_window_id(pid))?;
@@ -708,9 +729,21 @@ fn click_path<E>(
     wait(POINTER_SETTLE);
     let (down, up, _, _) = button_spec(button);
     for n in 1..=count.max(1) {
-        let down = prepare(down, i64::from(n))?;
-        let up = prepare(up, i64::from(n))?;
-        check()?;
+        // An earlier pair may already have activated a control or dismissed
+        // the window. Preserve that fact if the next target check fails.
+        let interrupted = |error| {
+            if n == 1 {
+                error
+            } else {
+                computer_use::Error::ActionFailed(format!(
+                    "Click sequence interrupted after {} of {count} presses. Inspect the result before continuing.",
+                    n - 1
+                ))
+            }
+        };
+        let down = prepare(down, i64::from(n)).map_err(interrupted)?;
+        let up = prepare(up, i64::from(n)).map_err(interrupted)?;
+        check().map_err(interrupted)?;
         post(down);
         wait(Duration::from_millis(CLICK_DOWN_MS));
         post(up);
@@ -734,10 +767,27 @@ pub(super) fn click(
     if target.delivery == Delivery::FocusedBackground {
         focus.before_press(target.app, target_window(target)?)?;
     }
+    let previous = std::cell::Cell::new(None);
     click_path(
         button,
         count,
-        || check_target(target, stopped()),
+        || {
+            check_target(target, stopped())?;
+            if let Some((pid, window, _)) = sink.window {
+                let live = super::hit::PointerTarget::read(pid as u32, window, point, true)
+                    .map_err(|err| computer_use::Error::Platform(err.to_string()))?;
+                if previous
+                    .replace(Some(live))
+                    .is_some_and(|before| before != live)
+                {
+                    return Err(computer_use::Error::Platform(
+                        "The target changed during pointer movement. No further press sent.".into(),
+                    ));
+                }
+                check_target(target, stopped())?;
+            }
+            Ok(())
+        },
         |kind, clicks| sink.event(kind, point, button, clicks),
         |event| sink.post(&event),
         thread::sleep,
@@ -768,11 +818,11 @@ fn drag_path(
     emit(CGEventType::MouseMoved, from)?;
     thread::sleep(POINTER_SETTLE);
     check()?;
-    // Even a partially delivered down must be paired with an up. Never
-    // finish at the requested destination after cancelling midway.
+    // Sink::mouse only fails while creating the event, before posting.
+    // Pair every dispatched down with an up at the last delivered point.
+    emit(CGEventType::LeftMouseDown, from)?;
     let mut last = from;
     let result = (|| {
-        emit(CGEventType::LeftMouseDown, from)?;
         thread::sleep(EVENT_GAP * 4);
         for step in 1..=steps {
             check()?;
@@ -784,7 +834,11 @@ fn drag_path(
         check()
     })();
     let release = emit(CGEventType::LeftMouseUp, last);
-    result.and(release)
+    result.and(release).map_err(|_| {
+        computer_use::Error::ActionFailed(
+            "Drag interrupted after mouse-down. Check the result before continuing.".into(),
+        )
+    })
 }
 
 pub(crate) fn drag(
@@ -852,9 +906,31 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(result.is_err());
+        assert!(matches!(result, Err(computer_use::Error::ActionFailed(_))));
         assert_eq!(log.borrow().len(), 4);
         assert_eq!(log.borrow()[3], (CGEventType::LeftMouseUp as u32, 10.));
+    }
+
+    #[test]
+    fn failed_drag_press_never_sends_an_orphan_release() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let err = drag_path(
+            Point::new(0., 0.),
+            Point::new(100., 0.),
+            10,
+            Duration::ZERO,
+            || false,
+            |kind, _| {
+                if matches!(kind, CGEventType::LeftMouseDown) {
+                    return Err(computer_use::Error::Platform("creation failed".into()));
+                }
+                log.borrow_mut().push(kind as u32);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, computer_use::Error::Platform(_)));
+        assert_eq!(*log.borrow(), [CGEventType::MouseMoved as u32]);
     }
 
     #[test]
@@ -946,7 +1022,11 @@ mod tests {
                 |event| log.borrow_mut().push(event),
                 |_| {},
             );
-            assert!(result.is_err());
+            let err = result.unwrap_err();
+            assert_eq!(
+                matches!(err, computer_use::Error::ActionFailed(_)),
+                expected == 3
+            );
             assert_eq!(log.borrow().len(), expected);
             if expected == 3 {
                 assert_eq!(log.borrow()[2], CGEventType::LeftMouseUp as u32);
@@ -980,7 +1060,7 @@ mod tests {
     fn dropdown_survives_between_background_actions() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-        unsafe extern "C" fn lookup(_: i32, _: *mut u8) -> i32 {
+        unsafe extern "C" fn lookup(_: i32, _: *mut Psn) -> i32 {
             0
         }
         unsafe extern "C" fn post(_: *const u8, record: *const u8) -> i32 {
@@ -1018,7 +1098,7 @@ mod tests {
     fn relinquishing_focus_never_deactivates_a_user_owned_window() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static POSTED: AtomicUsize = AtomicUsize::new(0);
-        unsafe extern "C" fn front(_: *mut u8) -> i32 {
+        unsafe extern "C" fn front(_: *mut Psn) -> i16 {
             0
         }
         unsafe extern "C" fn post(_: *const u8, _: *const u8) -> i32 {
@@ -1034,15 +1114,15 @@ mod tests {
             psn,
             window_id: 99,
         };
-        turn.0.lock().unwrap().current = Some(guard([1; 8]));
+        turn.0.lock().unwrap().current = Some(guard([1; 2]));
         turn.select(Some(42));
         assert_eq!(POSTED.load(Ordering::SeqCst), 0);
         turn.select(Some(43));
         assert_eq!(POSTED.load(Ordering::SeqCst), 1);
-        turn.0.lock().unwrap().current = Some(guard([0; 8]));
+        turn.0.lock().unwrap().current = Some(guard([0; 2]));
         turn.select(Some(42));
         assert!(turn.0.lock().unwrap().current.is_none());
-        turn.0.lock().unwrap().current = Some(guard([0; 8]));
+        turn.0.lock().unwrap().current = Some(guard([0; 2]));
         turn.finish();
         turn.finish();
         assert_eq!(POSTED.load(Ordering::SeqCst), 1);

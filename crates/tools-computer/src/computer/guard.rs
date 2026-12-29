@@ -64,6 +64,7 @@ impl GlobalGuard {
         &mut self,
         step: &ActionStep,
         ctx: &Arc<C>,
+        observe_failure: &mut bool,
     ) -> Result<(String, bool, Option<u64>, ActionEvidence), ToolError> {
         let action = normalized_action(&step.action);
         let action = action.as_str();
@@ -99,7 +100,12 @@ impl GlobalGuard {
             "left_click_drag" | "scroll" | "hold_key" | "type" | "hover"
         );
         let (text, mutated, delay) = tokio::select! {
-            result = exec_global_step(step, ctx) => result?,
+            result = exec_global_step(step, ctx) => {
+                // Preserve the batch receipt after an attempted action. A
+                // failed foreground or focus check never authorizes capture.
+                *observe_failure = result.is_err();
+                result?
+            },
             _ = async {
                 while !stopped() { tokio::time::sleep(Duration::from_millis(25)).await; }
             }, if cancel.is_some() => return Err(cancelled()),

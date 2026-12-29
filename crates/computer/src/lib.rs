@@ -17,6 +17,8 @@
 
 #[cfg(target_os = "macos")]
 mod appkit;
+#[cfg(all(feature = "metrics", target_os = "macos"))]
+pub mod metrics;
 #[cfg(target_os = "macos")]
 pub use appkit::install_main_thread;
 pub mod detect;
