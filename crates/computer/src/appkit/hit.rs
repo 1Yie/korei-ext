@@ -596,7 +596,7 @@ impl super::ClickEvidence {
                 watch.check_window(&live.window)?;
                 anyhow::ensure!(
                     live.screenshot.as_ref().is_some_and(|raw| points.iter().all(|&p|
-                        map.unchanged(window, p, raw, check != super::ClickCheck::Direct))),
+                        map.unchanged(window, p, raw, check.needs_detail()))),
                     "The target pixels changed or could not be verified. Inspect a fresh app screenshot."
                 );
             }

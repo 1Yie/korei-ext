@@ -259,7 +259,10 @@ impl BatchGuard {
     fn click_check(&self, b: &Binding, action: &Action) -> crate::appkit::ClickCheck {
         use crate::appkit::ClickCheck;
         match (self.mutated, b.dynamic, action) {
-            (false, false, _) => ClickCheck::Direct,
+            (false, false, Action::Click(Location::Pixel(_), crate::MouseButton::Left, 1)) => {
+                ClickCheck::Direct
+            }
+            (false, false, _) => ClickCheck::Precise,
             (false, true, Action::Click(_, crate::MouseButton::Left, 1)) => ClickCheck::Dynamic,
             (true, _, Action::Click(Location::Pixel(_), crate::MouseButton::Left, 1))
                 if self.batch_press =>
@@ -869,6 +872,13 @@ mod tests {
         let click = Action::Click(at, crate::MouseButton::Left, 1);
         guard.check(&b, &live, &click).unwrap();
         assert!(guard.click_check(&b, &click) == ClickCheck::Direct);
+        for action in [
+            Action::Click(at, crate::MouseButton::Left, 2),
+            Action::Click(at, crate::MouseButton::Right, 1),
+            Action::Drag(at, Location::Pixel([600, 200]), None),
+        ] {
+            assert!(guard.click_check(&b, &action) == ClickCheck::Precise);
+        }
         guard.record(&b, &click);
         let end = Location::Pixel([600, 200]);
         let second = Action::Click(end, crate::MouseButton::Left, 1);

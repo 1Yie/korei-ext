@@ -415,7 +415,7 @@ impl Matrix {
         Some(self.remember_point(area, Instant::now()))
     }
 
-    fn remember_point(&self, area: Rect, confirmed_at: Instant) -> CheckedPoint {
+    pub(super) fn remember_point(&self, area: Rect, confirmed_at: Instant) -> CheckedPoint {
         let mut pixels = Vec::with_capacity(area.area() * 4);
         for row in area.rows() {
             pixels.extend_from_slice(area.line(&self.latest, self.frame.width * 4, row));

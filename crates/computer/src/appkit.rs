@@ -31,9 +31,21 @@ pub(crate) enum ClickEvidence {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClickCheck {
     Direct,
+    // A first drag, multi-click or non-primary press on a static view.
+    Precise,
     Dynamic,
     Batch,
     Detailed,
+}
+
+impl ClickCheck {
+    fn plain(self) -> bool {
+        matches!(self, Self::Direct | Self::Dynamic | Self::Batch)
+    }
+
+    fn needs_detail(self) -> bool {
+        !matches!(self, Self::Direct | Self::Precise)
+    }
 }
 
 type Job = Box<dyn FnOnce() + Send>;

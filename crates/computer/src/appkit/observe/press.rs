@@ -1,5 +1,6 @@
 //! Local press verification for an existing window view. A new press may
 //! wait for pixels, but cannot grant observation or publish a new baseline.
+use super::super::ClickCheck;
 use super::*;
 use output::physical;
 use spatial::Rect;
@@ -19,7 +20,7 @@ impl Watch {
         let matches = self
             .press_samples(|_| false)?
             .is_some_and(|(state, probe)| {
-                (!state.armed || state.confirmed_press(window, point, probe.as_ref()))
+                (!state.armed || state.confirmed_press(window, point, probe.as_ref(), None))
                     && tiles.matches(window, point, &state.grid)
             });
         self.grant.check()?;
@@ -87,23 +88,60 @@ impl Watch {
         view: &Reference,
         window: &WindowInfo,
         points: &[Point],
-        check: super::super::ClickCheck,
+        check: ClickCheck,
     ) -> Result<()> {
         self.check_window(window)?;
         // All endpoints of this one input share the same sample. Never
         // keep the raw probe for a later action or another grant.
         let valid = self
             .press_samples(|s| {
-                check != super::super::ClickCheck::Detailed
+                check != ClickCheck::Detailed
                     && points.iter().any(|&point| {
-                        press_area(window, s.size, point).is_some_and(|area| s.rounded(view, area))
+                        press_area(window, s.size, point).is_some_and(|area| {
+                            s.rounded(view, area) && !(check.plain() && s.same_detail(view, area))
+                        })
                     })
             })?
             .map(|(mut state, probe)| {
-                !points.is_empty()
-                    && points.iter().all(|&point| {
-                        state.verify_point(map, view, window, point, check, probe.as_ref())
+                let [point] = points else {
+                    return !points.is_empty()
+                        && points.iter().all(|&point| {
+                            state.verify_point(map, view, window, point, check, probe.as_ref())
+                        });
+                };
+                if state.verify_point(map, view, window, *point, check, probe.as_ref()) {
+                    return true;
+                }
+                // A just-arrived transition may revert on the next stream
+                // frame. Recheck once before any dispatch, without asking
+                // the model to retry, taking another still or rebasing.
+                let Some(source) = &self.source else {
+                    return false;
+                };
+                if !check.plain()
+                    || probe.is_some()
+                    || !map.covers(window, *point, state.size)
+                    || state.matrix.confirmed(view).is_none()
+                    || !state.last.is_some_and(|t| {
+                        stream::elapsed_ms(t, stream::now()) < POLL.as_millis() as u64
                     })
+                    || !press_area(window, state.size, *point)
+                        .is_some_and(|a| state.matrix.pending_at(a))
+                {
+                    return false;
+                }
+                let previous = state.last;
+                let (mut next, _) = source
+                    .samples
+                    .1
+                    .wait_timeout_while(state, POLL, |s| s.last == previous)
+                    .unwrap();
+                next.last != previous
+                    && source.stream.valid()
+                    && !source.stream.suspended()
+                    && source.worker.current(&next)
+                    && next.matrix.confirmed(view).is_some()
+                    && next.verify_point(map, view, window, *point, check, None)
             });
         self.grant.check()?;
         ensure!(
@@ -124,6 +162,54 @@ fn press_area(window: &WindowInfo, size: [usize; 2], point: Point) -> Option<Rec
         size,
         computer_use::Rect::new(point.x - 7., point.y - 7., 14., 14.),
     )
+}
+
+// A glyph can be drawn with different rounding on successive Chrome
+// surfaces. Compare only against the delivered mosaic, never the previous
+// sample. Each differing pixel must be on an existing high-contrast edge.
+// This exception neither changes the matrix nor acknowledges dirty tiles.
+fn same_visible_detail(base: &[u8], width: usize, area: Rect, live: &[u8], stride: usize) -> bool {
+    let mut changed = 0;
+    let end_x = area.x + area.width;
+    let end_y = area.y + area.height;
+    if area.width == 0 || area.height == 0 {
+        return false;
+    }
+    let pixel = |x: usize, y: usize| &base[(y * width + x) * 4..][..4];
+    let first = pixel(area.x, area.y);
+    let mut detail = false;
+    for y in area.y..end_y {
+        for x in area.x..end_x {
+            let a = pixel(x, y);
+            let b = &live[y * stride + x * 4..][..4];
+            if a[3] != 255 || b[3] != 255 {
+                return false;
+            }
+            if !detail {
+                detail = (0..3).any(|c| a[c].abs_diff(first[c]) >= 16);
+            }
+            if a == b {
+                continue;
+            }
+            changed += 1;
+            if changed > area.width * area.height / 8 || (0..3).any(|c| a[c].abs_diff(b[c]) > 1) {
+                return false;
+            }
+            let edge = (y.saturating_sub(1).max(area.y)..(y + 2).min(end_y)).any(|row| {
+                (x.saturating_sub(1).max(area.x)..(x + 2).min(end_x)).any(|col| {
+                    let neighbor = pixel(col, row);
+                    (0..3).any(|c| a[c].abs_diff(neighbor[c]) >= 16)
+                })
+            });
+            if !edge {
+                return false;
+            }
+        }
+    }
+    // Exact, textured patches can also establish local stability when
+    // motion outside the patch spans the same tile. Flat areas still need
+    // the regular quiet check.
+    changed != 0 || detail
 }
 
 // ScreenCaptureKit's still compositor can round RGB by a level across the
@@ -184,6 +270,14 @@ impl Samples {
         self.armed && self.last.is_some_and(|tick| tick > self.last_input)
     }
 
+    fn same_detail(&self, view: &Reference, area: Rect) -> bool {
+        self.matrix.confirmed(view).is_some_and(|base| {
+            self.matrix.pixels().is_some_and(|live| {
+                same_visible_detail(base, self.size[0], area, &live, self.size[0] * 4)
+            })
+        })
+    }
+
     // A cold SCStream can switch compositors after its first image.
     // Distributed one-level rounding is only a reason to ask for a
     // separate check. It is never sufficient to approve the press.
@@ -203,6 +297,7 @@ impl Samples {
         window: &WindowInfo,
         point: Point,
         probe: Option<&stream::Sample>,
+        view: Option<&Reference>,
     ) -> bool {
         if self.after_dispatch() {
             return true;
@@ -220,7 +315,20 @@ impl Samples {
         };
         let mut matches = false;
         raw.read(|bgra, stride| {
-            matches = matches_press(&pixels, self.size, area, bgra, stride);
+            let base = view.and_then(|v| self.matrix.confirmed(v));
+            // Do not add two tolerances: a one-level change on top of a
+            // rounded stream must still agree with the delivered pixels.
+            matches = if let Some(base) = base.filter(|base| {
+                self.matrix.pending_at(area)
+                    && same_visible_detail(base, self.size[0], area, &pixels, self.size[0] * 4)
+            }) {
+                same_visible_detail(base, self.size[0], area, bgra, stride)
+            } else {
+                matches_press(&pixels, self.size, area, bgra, stride)
+                    || base.is_some_and(|base| {
+                        same_visible_detail(base, self.size[0], area, bgra, stride)
+                    })
+            };
         }) && matches
     }
 
@@ -230,13 +338,13 @@ impl Samples {
         view: &Reference,
         window: &WindowInfo,
         point: Point,
-        check: super::super::ClickCheck,
+        check: ClickCheck,
         probe: Option<&stream::Sample>,
     ) -> bool {
-        use super::super::ClickCheck;
         // Fingerprints and exact pixels share the same dispatch boundary.
         // Detailed covers subsequent drags and non-primary presses too.
-        if (self.armed || check == ClickCheck::Batch) && !self.confirmed_press(window, point, probe)
+        if (self.armed || check == ClickCheck::Batch)
+            && !self.confirmed_press(window, point, probe, check.plain().then_some(view))
         {
             return false;
         }
@@ -246,6 +354,14 @@ impl Samples {
         let Some(area) = press_area(window, self.size, point) else {
             return false;
         };
+        // The old and current patches agree in structure and opacity, even
+        // when a busy tile has not reached its emission deadline. Keep the
+        // actual live bytes for the last race check just before dispatch.
+        if check.plain() && self.same_detail(view, area) {
+            self.checked
+                .push(self.matrix.remember_point(area, Instant::now()));
+            return true;
+        }
         let checked = self.matrix.checked_point(area).or_else(|| {
             let raw = probe?;
             if check == ClickCheck::Detailed
@@ -270,7 +386,9 @@ impl Samples {
         // fingerprints. A later plain click may reuse the same stable
         // neighbourhood once a post-input frame has actually arrived.
         let exact = match check {
-            ClickCheck::Direct => self.matrix.stable_reference(view, &checked, None),
+            ClickCheck::Direct | ClickCheck::Precise => {
+                self.matrix.stable_reference(view, &checked, None)
+            }
             ClickCheck::Dynamic | ClickCheck::Batch => {
                 self.matrix
                     .stable_reference(view, &checked, Some(Duration::from_millis(QUIET_MS)))
@@ -279,7 +397,7 @@ impl Samples {
         };
         if !exact
             && !self.matrix.pixels().is_some_and(|p| {
-                map.matches_bgra(window, point, &p, self.size, check != ClickCheck::Direct)
+                map.matches_bgra(window, point, &p, self.size, check.needs_detail())
             })
         {
             return false;
@@ -553,5 +671,120 @@ mod tests {
             s.verify_point(&map, &view, &window, point, ClickCheck::Batch, None),
             "one unrelated pixel 35 points away rejects a flat button"
         );
+    }
+
+    #[test]
+    fn rounded_edges_need_visible_structure_and_a_sparse_change() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 8,
+            height: 8,
+        };
+        let mut base = [240, 240, 240, 255].repeat(64);
+        base[0] = 0;
+        let mut live = base.clone();
+        live[4 * 63] -= 1;
+        assert!(!same_visible_detail(&base, 8, area, &live, 32));
+        for x in (0..64).step_by(2) {
+            base[4 * x] = 0;
+        }
+        let mut live = base.clone();
+        for n in 0..9 {
+            live[n * 4] ^= 1;
+            assert_eq!(same_visible_detail(&base, 8, area, &live, 32), n < 8);
+        }
+    }
+
+    #[test]
+    fn sparse_text_rounding_survives_first_and_later_presses_without_rebasing() {
+        use crate::appkit::{patch::PixelMap, ClickCheck};
+        let window = WindowInfo::new(Some(89), None, computer_use::Rect::new(0., 0., 96., 64.));
+        let point = Point::new(48., 54.);
+        let mut s = Samples::new(96, 64);
+        s.size = [96, 64];
+        s.matrix = Matrix::new(96, 64, spatial::Config::default());
+        let start = Instant::now() - Duration::from_secs(2);
+        let mut original = [220, 220, 220, 255].repeat(96 * 64);
+        let at = |x: usize, y: usize| (y * 96 + x) * 4;
+        for y in 50..59 {
+            for x in [45, 48, 51] {
+                original[at(x, y)..][..3].fill(110);
+            }
+        }
+        let map = PixelMap::from_bgra(&window, &original, s.size).unwrap();
+        assert!(s.matrix.sample(&original, 384, None, start));
+        let plan = s.matrix.plan(start, true, None).unwrap();
+        let view = plan.reference();
+        assert!(s.matrix.commit(&plan, start));
+        let mut live = original.clone();
+        // A different part of the same tile can animate independently.
+        live[at(20, 50)] = 0;
+        live[at(60, 50)] = 0;
+        let click =
+            |s: &mut Samples, check| s.verify_point(&map, &view, &window, point, check, None);
+        assert!(s
+            .matrix
+            .sample(&live, 384, None, start + Duration::from_secs(1)));
+        assert!(click(&mut s, ClickCheck::Dynamic));
+        for (x, y) in [
+            (51, 53),
+            (48, 54),
+            (45, 52),
+            (51, 55),
+            (45, 56),
+            (48, 52),
+            (51, 57),
+        ] {
+            live[at(x, y)] += 1;
+            assert!(s
+                .matrix
+                .sample(&live, 384, None, start + Duration::from_secs(1)));
+            assert!(click(&mut s, ClickCheck::Direct));
+            assert!(click(&mut s, ClickCheck::Dynamic));
+            assert!(!click(&mut s, ClickCheck::Detailed));
+            assert!(!click(&mut s, ClickCheck::Precise));
+        }
+        let area = press_area(&window, s.size, point).unwrap();
+        assert!(s.matrix.pending_at(area));
+        assert_eq!(s.matrix.confirmed(&view).unwrap(), original);
+        s.arm(100);
+        s.last = Some(100);
+        assert!(!click(&mut s, ClickCheck::Batch));
+        let mut drift = live.clone();
+        drift[at(48, 54)] += 1;
+        for row in 0..8 {
+            for col in 0..8 {
+                let x = (2 * col + 1) * 96 / 16;
+                let y = (2 * row + 1) * 64 / 16;
+                if y < 32 {
+                    drift[at(x, y)] += 1;
+                }
+            }
+        }
+        assert!(matches_press(&live, s.size, area, &drift, 384));
+        let bad = stream::sample_bytes(101, Arc::new(()), s.size, drift);
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch, Some(&bad)));
+        let probe = stream::sample_bytes(101, Arc::new(()), s.size, live.clone());
+        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Batch, Some(&probe)));
+        s.last = Some(102);
+        assert!(click(&mut s, ClickCheck::Batch));
+        let checked = s.checked.pop().unwrap();
+        assert!(s.matrix.still_matches(&checked));
+        for (offset, value) in [(0, 112), (0, 0), (3, 254), (3, 0)] {
+            let mut modified = live.clone();
+            modified[at(48, 54) + offset] = value;
+            assert!(s.matrix.sample(&modified, 384, None, Instant::now()));
+            assert!(!s.matrix.still_matches(&checked));
+            assert!(!click(&mut s, ClickCheck::Direct));
+            assert!(!click(&mut s, ClickCheck::Batch));
+        }
+        assert!(s.matrix.sample(&live, 384, None, Instant::now()));
+        let newer = s.matrix.plan(Instant::now(), true, None).unwrap();
+        assert!(s.matrix.commit(&newer, Instant::now()));
+        assert!(s.matrix.confirmed(&view).is_none());
+        live[at(48, 54)] -= 1;
+        assert!(s.matrix.sample(&live, 384, None, Instant::now()));
+        assert!(!click(&mut s, ClickCheck::Direct));
     }
 }
