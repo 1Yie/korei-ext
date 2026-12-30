@@ -16,10 +16,12 @@ impl Watch {
         point: Point,
     ) -> Result<()> {
         self.check_window(window)?;
-        let matches = self.press_samples()?.is_some_and(|(state, probe)| {
-            (!state.armed || state.confirmed_press(window, point, probe.as_ref()))
-                && tiles.matches(window, point, &state.grid)
-        });
+        let matches = self
+            .press_samples(|_| false)?
+            .is_some_and(|(state, probe)| {
+                (!state.armed || state.confirmed_press(window, point, probe.as_ref()))
+                    && tiles.matches(window, point, &state.grid)
+            });
         self.grant.check()?;
         ensure!(
             matches,
@@ -28,7 +30,7 @@ impl Watch {
         Ok(())
     }
 
-    fn press_samples(&self) -> Result<Option<PressFrame<'_>>> {
+    fn press_samples(&self, recheck: impl Fn(&Samples) -> bool) -> Result<Option<PressFrame<'_>>> {
         let Some(source) = &self.source else {
             return Ok(None);
         };
@@ -42,7 +44,7 @@ impl Watch {
             }
             if !source.stream.suspended() && state.first.is_some() && source.worker.current(&state)
             {
-                if !state.armed || state.after_dispatch() {
+                if (!state.armed || state.after_dispatch()) && !recheck(&state) {
                     return Ok(Some((state, None)));
                 }
                 // The bridge accepts a probe after two frame intervals.
@@ -53,7 +55,12 @@ impl Watch {
                         >= 2 * 1000u64.div_ceil(CAPTURE_FPS as u64)
                 });
                 if probe.is_none() && old && Instant::now() < deadline {
-                    probe = Some(source.stream.verify_press());
+                    let wake = Arc::downgrade(&source.samples);
+                    probe = Some(source.stream.verify_press(move || {
+                        if let Some(samples) = wake.upgrade() {
+                            samples.1.notify_all();
+                        }
+                    }));
                 }
                 if let Some(sample) = probe.as_ref().and_then(|rx| rx.try_recv().ok()) {
                     return Ok(Some((state, Some(sample))));
@@ -72,13 +79,25 @@ impl Watch {
         map: &super::super::patch::PixelMap,
         view: &Reference,
         window: &WindowInfo,
-        point: Point,
+        points: &[Point],
         check: super::super::ClickCheck,
     ) -> Result<()> {
         self.check_window(window)?;
-        let valid = self.press_samples()?.map(|(mut state, probe)| {
-            state.verify_point(map, view, window, point, check, probe.as_ref())
-        });
+        // All endpoints of this one input share the same sample. Never
+        // keep the raw probe for a later action or another grant.
+        let valid = self
+            .press_samples(|s| {
+                check != super::super::ClickCheck::Detailed
+                    && points.iter().any(|&point| {
+                        press_area(window, s.size, point).is_some_and(|area| s.rounded(view, area))
+                    })
+            })?
+            .map(|(mut state, probe)| {
+                !points.is_empty()
+                    && points.iter().all(|&point| {
+                        state.verify_point(map, view, window, point, check, probe.as_ref())
+                    })
+            });
         self.grant.check()?;
         ensure!(
             valid.is_some(),
@@ -158,6 +177,20 @@ impl Samples {
         self.armed && self.last.is_some_and(|tick| tick > self.last_input)
     }
 
+    // A cold SCStream can switch compositors after its first image.
+    // Distributed one-level rounding is only a reason to ask for a
+    // separate check. It is never sufficient to approve the press.
+    fn rounded(&self, view: &Reference, area: Rect) -> bool {
+        let Some(base) = self.matrix.confirmed(view) else {
+            return false;
+        };
+        self.matrix.pending_at(area)
+            && self
+                .matrix
+                .pixels()
+                .is_some_and(|live| matches_press(base, self.size, area, &live, self.size[0] * 4))
+    }
+
     fn confirmed_press(
         &self,
         window: &WindowInfo,
@@ -203,8 +236,26 @@ impl Samples {
         if !map.covers(window, point, self.size) {
             return false;
         }
-        let area = press_area(window, self.size, point);
-        let Some(checked) = area.and_then(|r| self.matrix.checked_point(r)) else {
+        let Some(area) = press_area(window, self.size, point) else {
+            return false;
+        };
+        let checked = self.matrix.checked_point(area).or_else(|| {
+            let raw = probe?;
+            if check == ClickCheck::Detailed
+                || raw.size != self.size
+                || self.last.is_none_or(|last| raw.tick <= last)
+                || (self.armed && raw.tick <= self.last_input)
+                || !self.rounded(view, area)
+            {
+                return None;
+            }
+            let mut verified = None;
+            raw.read(|bytes, stride| {
+                verified = self.matrix.corroborated_point(area, view, bytes, stride);
+            });
+            verified
+        });
+        let Some(checked) = checked else {
             return false;
         };
         // Commit identifies the pixels the model actually received. An
@@ -338,6 +389,91 @@ mod tests {
         changed[48 * pitch + 48 * 4] += 1;
         assert!(exact.sample(&changed, pitch, None, now));
         assert!(exact.pending_at(area), "real stream stays byte-exact");
+    }
+
+    #[test]
+    fn initial_compositor_rounding_needs_fresh_exact_evidence_against_the_delivered_pixels() {
+        use crate::appkit::{patch::PixelMap, ClickCheck};
+        let win = WindowInfo::new(Some(10), None, computer_use::Rect::new(0., 0., 128., 96.));
+        let point = win.frame.center();
+        let mut s = Samples::new(128, 96);
+        s.size = [128, 96];
+        s.matrix = Matrix::new(128, 96, spatial::Config::default());
+        let mut original = [109, 109, 109, 255].repeat(128 * 96);
+        let start = Instant::now() - Duration::from_secs(3);
+        assert!(s.matrix.sample(&original, 512, None, start));
+        let plan = s.matrix.plan(start, true, None).unwrap();
+        let view = plan.reference();
+        let map = PixelMap::from_bgra(&win, &original, s.size).unwrap();
+        assert!(s.matrix.commit(&plan, start));
+        let probe = |tick, bytes: &Vec<u8>| {
+            stream::sample_bytes(tick, Arc::new(()), [128, 96], bytes.clone())
+        };
+        let exact = probe(102, &original);
+        let mut changed = original.clone();
+        let local = 48 * 512 + 64 * 4;
+        changed[local] += 1;
+        let at = start + Duration::from_secs(1);
+        s.last = Some(100);
+        assert!(s.matrix.sample(&changed, 512, None, at));
+        let verify = |s: &mut Samples, evidence: Option<&stream::Sample>| {
+            s.verify_point(&map, &view, &win, point, ClickCheck::Direct, evidence)
+        };
+        assert!(!verify(&mut s, Some(&exact)), "isolated edit");
+        let mut rounded = [110, 110, 110, 255].repeat(128 * 96);
+        assert!(s.matrix.sample(&rounded, 512, None, at));
+        assert!(!verify(&mut s, None));
+        let mut other = original.clone();
+        other[0] -= 1;
+        assert!(verify(&mut s, Some(&probe(101, &other))));
+        assert!(
+            !s.matrix.matches_delivery(&view),
+            "the rest of the image also matters"
+        );
+        assert!(!verify(&mut s, Some(&probe(99, &original))), "old probe");
+        assert!(
+            !verify(&mut s, Some(&probe(102, &changed))),
+            "probe disagrees"
+        );
+        assert!(verify(&mut s, Some(&exact)));
+        assert!(
+            s.matrix.matches_delivery(&view),
+            "independently confirmed image"
+        );
+        assert!(s
+            .matrix
+            .pending_at(press_area(&win, s.size, point).unwrap()));
+        assert!(!s.matrix.ready(Instant::now()));
+        assert!(s.matrix.deadline().is_none());
+        assert!(s.matrix.next_wakeup(Instant::now()).is_none());
+        assert!(s.matrix.plan(Instant::now(), false, None).is_none());
+        assert!(s.matrix.plan(Instant::now(), true, None).unwrap().keyframe);
+        assert!(
+            !verify(&mut s, None),
+            "a match cannot approve a later press"
+        );
+        let checked = s.checked.pop().unwrap();
+        assert!(s.matrix.still_matches(&checked));
+        assert!(!verify(&mut s, Some(&probe(104, &changed))));
+        assert!(!s.matrix.matches_delivery(&view));
+        s.arm(105);
+        assert!(!s.verify_point(&map, &view, &win, point, ClickCheck::Batch, Some(&exact)));
+        let after = probe(110, &original);
+        assert!(s.verify_point(&map, &view, &win, point, ClickCheck::Batch, Some(&after)));
+        rounded[local] += 1;
+        assert!(s.matrix.sample(&rounded, 512, None, at));
+        assert!(!s.matrix.still_matches(&checked));
+        assert!(
+            !s.matrix.matches_delivery(&view),
+            "a newer revision supersedes the check"
+        );
+        assert!(s.matrix.ready(Instant::now()));
+        assert!(
+            !verify(&mut s, Some(&after)),
+            "local change beyond rounding"
+        );
+        original[local + 3] = 220;
+        assert!(!verify(&mut s, Some(&probe(110, &original))));
     }
 
     #[test]

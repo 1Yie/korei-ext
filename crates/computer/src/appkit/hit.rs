@@ -580,9 +580,7 @@ impl super::ClickEvidence {
         watch.check_window(window)?;
         match self {
             Self::Physical(map, view) => {
-                for &point in points {
-                    watch.check_bgra(map, view, window, point, check)?;
-                }
+                watch.check_bgra(map, view, window, points, check)?;
             }
             Self::Stream(tiles) => {
                 for &point in points {

@@ -61,7 +61,12 @@ pub(super) fn elapsed_ms(start: u64, display: u64) -> u64 {
 
 // At most one press may wait for a raw cross-check. A late response cannot
 // satisfy another press or retain a buffer after its receiver is dropped.
-type PressWaiter = Arc<Mutex<Option<(u64, mpsc::SyncSender<Sample>)>>>;
+struct PendingPress {
+    start: u64,
+    tx: mpsc::SyncSender<Sample>,
+    wake: Box<dyn FnOnce() + Send>,
+}
+type PressWaiter = Arc<Mutex<Option<PendingPress>>>;
 pub(super) struct Stream(NonNull<c_void>, PressWaiter);
 
 // SAFETY: the retained native handle uses atomic cancellation and a serial
@@ -119,9 +124,16 @@ impl Stream {
         unsafe { korei_observer_probe(self.0.as_ptr(), awaiting_panel, false) }
     }
 
-    pub(super) fn verify_press(&self) -> mpsc::Receiver<Sample> {
+    pub(super) fn verify_press(
+        &self,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> mpsc::Receiver<Sample> {
         let (tx, rx) = mpsc::sync_channel(1);
-        *self.1.lock().unwrap() = Some((now(), tx));
+        *self.1.lock().unwrap() = Some(PendingPress {
+            start: now(),
+            tx,
+            wake: Box::new(wake),
+        });
         // SAFETY: as in probe(). Only the waiting caller receives this frame.
         unsafe { korei_observer_probe(self.0.as_ptr(), true, true) }
         rx
@@ -230,9 +242,11 @@ unsafe extern "C" fn frame<F: Fn(Sample) -> bool>(
             reset,
         };
         if verify_only {
-            let mut pending = waiter.lock().unwrap();
-            if let Some((_, tx)) = pending.take_if(|(start, _)| tick >= *start) {
-                let _ = tx.try_send(sample);
+            let pending = waiter.lock().unwrap().take_if(|p| tick >= p.start);
+            if let Some(p) = pending {
+                if p.tx.try_send(sample).is_ok() {
+                    (p.wake)();
+                }
             }
             true
         } else {
@@ -251,7 +265,15 @@ unsafe extern "C" fn release<F>(context: *mut c_void) {
 fn late_verification_does_not_replace_a_stream_frame_or_satisfy_a_later_press() {
     let waiter = PressWaiter::default();
     let (tx, rx) = mpsc::sync_channel(1);
-    *waiter.lock().unwrap() = Some((50, tx));
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = wakes.clone();
+    *waiter.lock().unwrap() = Some(PendingPress {
+        start: 50,
+        tx,
+        wake: Box::new(move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }),
+    });
     let marker = Arc::new(());
     let sample = tracked_sample(1, marker.clone());
     let frames = std::cell::Cell::new(0);
@@ -282,16 +304,28 @@ fn late_verification_does_not_replace_a_stream_frame_or_satisfy_a_later_press() 
     assert_eq!(rx.try_recv().unwrap().tick, 52);
     assert!(emit(53, true));
     assert_eq!(frames.get(), 1);
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Relaxed), 1);
     drop(sample);
     assert_eq!(Arc::strong_count(&marker), 1);
 }
 
 #[cfg(test)]
 pub(super) fn tracked_sample(tick: u64, marker: std::sync::Arc<()>) -> Sample {
+    sample_bytes(tick, marker, [8, 8], vec![0; 256])
+}
+
+#[cfg(test)]
+pub(super) fn sample_bytes(
+    tick: u64,
+    marker: std::sync::Arc<()>,
+    size: [usize; 2],
+    bytes: Vec<u8>,
+) -> Sample {
     use std::ptr;
+    assert_eq!(size[0] * size[1] * 4, bytes.len());
     // Create ordinary CVPixelBuffers with a release callback. The marker
     // measures ownership without relying on CoreFoundation retain counts.
-    type Storage = ([u8; 256], std::sync::Arc<()>);
+    type Storage = (Vec<u8>, std::sync::Arc<()>);
     unsafe extern "C" fn release_bytes(context: *mut c_void, _: *const c_void) {
         // SAFETY: CV invokes this once at the last release of the buffer.
         unsafe { drop(Box::from_raw(context.cast::<Storage>())) }
@@ -310,7 +344,7 @@ pub(super) fn tracked_sample(tick: u64, marker: std::sync::Arc<()>) -> Sample {
             surface: *mut *const c_void,
         ) -> i32;
     }
-    let mut storage = Box::new(([0u8; 256], marker));
+    let mut storage = Box::new((bytes, marker));
     let data = storage.0.as_mut_ptr();
     let context = Box::into_raw(storage).cast();
     let mut surface = ptr::null();
@@ -319,11 +353,11 @@ pub(super) fn tracked_sample(tick: u64, marker: std::sync::Arc<()>) -> Sample {
     unsafe {
         let error = CVPixelBufferCreateWithBytes(
             ptr::null(),
-            8,
-            8,
+            size[0],
+            size[1],
             u32::from_be_bytes(*b"BGRA"),
             data,
-            32,
+            size[0] * 4,
             release_bytes,
             context,
             ptr::null(),
@@ -336,7 +370,7 @@ pub(super) fn tracked_sample(tick: u64, marker: std::sync::Arc<()>) -> Sample {
     }
     Sample {
         surface,
-        size: [8, 8],
+        size,
         tick,
         dirty: Vec::new(),
         reset: false,

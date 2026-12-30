@@ -1699,10 +1699,35 @@ mod tests {
         let between = std::env::var_os("HUSK_TEST_IDLE").is_some();
         if between {
             // ScreenCaptureKit changes the alpha and color of the entire
-            // fixture about a second after stream startup. Establish the
-            // static test baseline after that OS transition. Immediate first
-            // views are exercised separately by window_image_needs_no_tree.
-            tokio::time::sleep(Duration::from_millis(1400)).await;
+            // fixture about a second after startup. Test a *first* view
+            // across that transition before taking the static reference.
+            if std::env::var_os("HUSK_TEST_IDLE_PROBE").is_some() {
+                watch.keyframe()?.expect("initial stream image");
+                let Some(crate::appkit::ClickEvidence::Physical(map, reference)) = watch.evidence()
+                else {
+                    panic!("missing first view evidence")
+                };
+                watch.park(Some(40));
+                session.acknowledge(40);
+                tokio::time::sleep(Duration::from_millis(1400)).await;
+                watch = start(&window)?;
+                watch.prepare(|| false)?;
+                let f = window.frame;
+                let button = Point::new(
+                    f.min_x() + f.size.width * number("HUSK_TEST_CLICK_X") as f64 / 10_000.,
+                    f.min_y() + f.size.height * number("HUSK_TEST_CLICK_Y") as f64 / 10_000.,
+                );
+                watch.check_bgra(
+                    &map,
+                    &reference,
+                    &window,
+                    &[button, f.center()],
+                    crate::appkit::ClickCheck::Direct,
+                )?;
+                println!("Verified the initial button and center after compositor startup");
+            } else {
+                tokio::time::sleep(Duration::from_millis(1400)).await;
+            }
             // A real initial screenshot creates the reference. An unrelated
             // delivery receipt cannot confirm it.
             let (image, _, _) = watch.keyframe()?.expect("stream keyframe");
@@ -1739,7 +1764,7 @@ mod tests {
                     &map,
                     &reference,
                     &window,
-                    window.frame.center(),
+                    &[window.frame.center()],
                     crate::appkit::ClickCheck::Batch,
                 )?;
             }

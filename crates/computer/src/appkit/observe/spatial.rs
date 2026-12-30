@@ -72,6 +72,7 @@ pub(super) struct CheckedPoint {
     generation: Arc<()>,
     area: Rect,
     pixels: Vec<u8>,
+    confirmed_at: Instant,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -173,6 +174,10 @@ pub(crate) struct Matrix {
     next_plan: u64,
     input_revision: Option<u64>,
     last_commit: u64,
+    // The still compositor independently reproduced the entire delivered
+    // view. Only suppress redundant output for this exact stream revision.
+    // Never clear dirty tiles or use the flag to approve another press.
+    reproduced: Option<u64>,
     needs_keyframe: bool,
     keyframe_ready: bool,
     activity: Activity,
@@ -207,6 +212,7 @@ impl Matrix {
             next_plan: 0,
             input_revision: None,
             last_commit: 0,
+            reproduced: None,
             needs_keyframe: false,
             keyframe_ready: false,
             activity: Activity::Ordinary,
@@ -219,6 +225,7 @@ impl Matrix {
     pub(crate) fn invalidate(&mut self) {
         self.prepared = None;
         self.generation = Arc::new(());
+        self.reproduced = None;
         self.latest = Arc::default();
         self.committed = Arc::default();
         self.sampled_at = None;
@@ -310,11 +317,16 @@ impl Matrix {
     /// has every current pixel. Only the precise acknowledged mosaic can
     /// be renewed, never a pending, invalidated or superseded image.
     pub(super) fn matches_delivery(&self, view: &Reference) -> bool {
-        self.last_commit == view.serial
+        self.confirmed(view).is_some()
+            && (self.reproduced == Some(self.revision) || self.dirty.indices().next().is_none())
+    }
+
+    pub(super) fn confirmed(&self, view: &Reference) -> Option<&[u8]> {
+        (self.last_commit == view.serial
             && Arc::ptr_eq(&self.generation, &view.generation)
             && self.sampled_at.is_some()
-            && !self.needs_keyframe
-            && self.dirty.indices().next().is_none()
+            && !self.needs_keyframe)
+            .then_some(self.committed.as_slice())
     }
 
     /// A remote animation may have marked the entire observation dynamic.
@@ -342,9 +354,7 @@ impl Matrix {
                         tile.timing.settled(view.captured_at, quiet)
                     } else {
                         tile.touched.intersection(checked.area).is_none()
-                            || self
-                                .sampled_at
-                                .is_some_and(|now| tile.timing.settled(now, quiet))
+                            || tile.timing.settled(checked.confirmed_at, quiet)
                     }
                 })
             })
@@ -352,18 +362,56 @@ impl Matrix {
 
     pub(super) fn checked_point(&self, area: Rect) -> Option<CheckedPoint> {
         let area = area.intersection(self.frame)?;
-        if self.sampled_at.is_none() || self.pending_at(area) {
+        let at = self.sampled_at?;
+        (!self.pending_at(area)).then(|| self.remember_point(area, at))
+    }
+
+    /// Independent evidence must agree exactly with the delivered pixels.
+    /// Retain the live stream patch for the final pre-dispatch race check.
+    pub(super) fn corroborated_point(
+        &mut self,
+        area: Rect,
+        view: &Reference,
+        fresh: &[u8],
+        stride: usize,
+    ) -> Option<CheckedPoint> {
+        // Contradictory evidence revokes an earlier equivalence even
+        // before a delayed stream has delivered another revision.
+        self.reproduced = None;
+        let area = area.intersection(self.frame)?;
+        let base = self.confirmed(view)?;
+        let pitch = self.frame.width * 4;
+        if stride < pitch
+            || fresh.len() / stride < self.frame.height
+            || !area
+                .rows()
+                .all(|y| area.line(base, pitch, y) == area.line(fresh, stride, y))
+        {
             return None;
         }
+        // A matching patch warrants only the local check. Only a full,
+        // byte-identical probe and insignificant stream drift can suppress
+        // a repeat image. Compare rows in place, skipping native padding.
+        self.reproduced = (!self.significant_dirty()
+            && base
+                .chunks_exact(pitch)
+                .zip(fresh.chunks_exact(stride))
+                .all(|(a, b)| a == &b[..pitch]))
+        .then_some(self.revision);
+        Some(self.remember_point(area, Instant::now()))
+    }
+
+    fn remember_point(&self, area: Rect, confirmed_at: Instant) -> CheckedPoint {
         let mut pixels = Vec::with_capacity(area.area() * 4);
         for row in area.rows() {
             pixels.extend_from_slice(area.line(&self.latest, self.frame.width * 4, row));
         }
-        Some(CheckedPoint {
+        CheckedPoint {
             generation: self.generation.clone(),
             area,
             pixels,
-        })
+            confirmed_at,
+        }
     }
 
     pub(super) fn still_matches(&self, checked: &CheckedPoint) -> bool {
@@ -523,6 +571,9 @@ impl Matrix {
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
+        if self.reproduced == Some(self.revision) {
+            return None;
+        }
         if self.needs_keyframe {
             return self.sampled_at;
         }
@@ -535,6 +586,9 @@ impl Matrix {
     /// Already-ready tiles can remain pending until the next tool response.
     /// Only wake a parked stream when *more* evidence becomes available.
     pub(crate) fn next_wakeup(&self, now: Instant) -> Option<Instant> {
+        if self.reproduced == Some(self.revision) {
+            return None;
+        }
         if self.needs_keyframe && !self.keyframe_ready {
             return self.sampled_at.map(|_| now);
         }
@@ -550,6 +604,9 @@ impl Matrix {
         self.keyframe_ready = self.needs_keyframe && self.sampled_at.is_some();
         let mut any = self.keyframe_ready;
         self.ready.0.fill(0);
+        if self.reproduced == Some(self.revision) {
+            return false;
+        }
         for i in self.dirty.indices() {
             if self.urgent.contains(i)
                 || self.tiles[i].timing.deadline().is_some_and(|at| now >= at)
@@ -694,6 +751,7 @@ impl Matrix {
         }
         self.prepared = None;
         self.last_commit = plan.serial;
+        self.reproduced = None;
         self.needs_keyframe = false;
         self.keyframe_ready = false;
         self.recoveries
