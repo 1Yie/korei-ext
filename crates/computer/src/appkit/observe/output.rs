@@ -248,7 +248,14 @@ impl Watch {
             info["transient_change"] = json!(true);
         }
         if let Some(source) = &self.source {
-            if let Some(state) = source.current_samples() {
+            // A pending status is deliberately imageless. Do not spend a
+            // second drain timeout waiting for a frame after the deadline.
+            let state = if self.content_pending {
+                source.ready_samples().filter(|s| source.worker.current(s))
+            } else {
+                source.current_samples()
+            };
+            if let Some(state) = state {
                 info["screen_changed"] = json!(
                     self.batch_change || state.matrix.changed_since(state.action_revision, None)
                 );
@@ -418,6 +425,7 @@ impl Samples {
         self.delivered = accepted;
         self.delivered_snapshot = accepted.then_some(snapshot);
         if accepted {
+            self.opening_panel = false;
             self.epoch = self.last.unwrap_or_else(stream::now);
             self.grid.delivered(self.matrix.dirty_base(), self.size);
         }

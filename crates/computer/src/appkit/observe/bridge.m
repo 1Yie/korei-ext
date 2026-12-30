@@ -231,7 +231,7 @@ API_AVAILABLE(macos(12.3))
 @end
 
 void *korei_observer_start(pid_t pid, CGWindowID window, size_t width, size_t height,
-                           uint32_t fps, void *context, Frame frame, Release releaseContext) {
+                           uint32_t fps, bool onScreen, void *context, Frame frame, Release releaseContext) {
     if (@available(macOS 12.3, *)) {
         @autoreleasepool {
             if (!CGPreflightScreenCaptureAccess()) return NULL;
@@ -247,7 +247,7 @@ void *korei_observer_start(pid_t pid, CGWindowID window, size_t width, size_t he
             observer->width = width;
             observer->height = height;
             observer->queue = dispatch_queue_create("korei.window.observer", DISPATCH_QUEUE_SERIAL);
-            [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
+            [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:onScreen
                 completionHandler:^(SCShareableContent *content, NSError *error) {
                     if (observer->stopped) return;
                     for (SCWindow *candidate in content.windows) {

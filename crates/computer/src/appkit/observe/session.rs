@@ -154,6 +154,7 @@ impl Session {
             .filter(|s| {
                 continuous
                     && s.pending.is_none()
+                    && !s.content_pending
                     && s.matches(pid, window)
                     && s.usable()
                     && s.grant.check().is_ok()
@@ -164,7 +165,7 @@ impl Session {
             });
         let resumed = source.is_some();
         grant.check()?;
-        let source = source.or_else(|| Source::new(pid, window, &grant));
+        let source = source.or_else(|| Source::new(pid, window, &grant, false));
         Ok(self.watch(pid, window, grant, source, continuous, resumed, restore))
     }
 
@@ -322,9 +323,17 @@ impl Watch {
             return;
         }
         {
-            let Some(mut state) = source.ready_samples() else {
+            let Ok(mut state) = source.samples.0.lock() else {
                 return;
             };
+            // A verified new panel may be waiting for its very first
+            // frame. Only its read-only continuation can keep that stream.
+            if !source.stream.valid()
+                || source.stream.suspended()
+                || (state.first.is_none() && !(state.opening_panel && self.content_pending))
+            {
+                return;
+            }
             // A read or an unacknowledged proposal cannot become a new
             // baseline. Only an action with no more feedback can finish
             // its comparison here. Images advance the grid on ACK.
@@ -334,7 +343,7 @@ impl Watch {
             }
             state.armed = false;
             state.checked.clear();
-            state.opening_panel = false;
+            state.opening_panel &= self.content_pending;
             state.matrix.target(None, Activity::Ordinary);
         }
         let mut slot = session.0.lock().unwrap();
@@ -379,9 +388,28 @@ impl Watch {
             } else {
                 Duration::from_millis(240)
             };
-        let revision = loop {
+        let (revision, panel) = loop {
             self.grant.check()?;
             ensure!(!stopped(), "observation cancelled");
+            if self.content_pending {
+                // No baseline exists until the panel has actually drawn.
+                // Wait on the existing source only, with the same deadline.
+                let state = source.samples.0.lock().unwrap();
+                if state.opening_panel && state.first.is_none() {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() || !source.stream.valid() || source.stream.suspended() {
+                        return Ok(None);
+                    }
+                    drop(
+                        source
+                            .samples
+                            .1
+                            .wait_timeout(state, remaining.min(POLL))
+                            .unwrap(),
+                    );
+                    continue;
+                }
+            }
             if !source.stream.fresh() {
                 source.stream.probe(false);
             }
@@ -392,7 +420,15 @@ impl Watch {
             let elapsed = stream::elapsed_ms(state.epoch, stream::now());
             let status = state.grid.status(elapsed);
             let due = state.matrix.response_ready(now);
-            let settled = if self.content_pending {
+            let panel = self.content_pending && state.opening_panel;
+            let settled = if panel {
+                // A first panel image has no prior tiles to change against.
+                !status.placeholder()
+                    && !status.moving
+                    && state
+                        .first
+                        .is_some_and(|first| first.elapsed() >= Duration::from_millis(QUIET_MS))
+            } else if self.content_pending {
                 status.response_ready(elapsed, false)
             } else {
                 !status.placeholder()
@@ -404,7 +440,7 @@ impl Watch {
                 || view_changed(status)
                 || state.matrix.significant_dirty();
             if settled && (repair || (due && relevant)) && source.stream.fresh() {
-                break state.matrix.revision();
+                break (state.matrix.revision(), panel);
             }
             if now >= until
                 || (!self.content_pending
@@ -413,10 +449,19 @@ impl Watch {
             {
                 return Ok(None);
             }
-            let delay = until.saturating_duration_since(now).min(POLL);
+            let wake = state
+                .first
+                .map(|t| t + Duration::from_millis(QUIET_MS))
+                .filter(|t| panel && *t > now)
+                .unwrap_or(until);
+            let delay = wake.min(until).saturating_duration_since(now).min(POLL);
             drop(source.samples.1.wait_timeout(state, delay).unwrap());
         };
-        let Some(window) = sheet::stack(self.pid)
+        let windows = sheet::stack(self.pid);
+        if panel && windows.first().and_then(|w| w.id) != Some(id) {
+            return Ok(None);
+        }
+        let Some(window) = windows
             .into_iter()
             .find(|w| w.id == Some(id) && w.frame == self.window.frame)
         else {
@@ -446,6 +491,10 @@ impl Watch {
         self.grant.check()?;
         ensure!(!stopped(), "observation cancelled");
         let windows = sheet::stack(self.pid);
+        if panel && windows.first().and_then(|w| w.id) != Some(id) {
+            self.pending = None;
+            return Ok(None);
+        }
         let live = windows.iter().find(|w| w.id == Some(id));
         let Some(state) = self.source.as_ref().and_then(Source::current_samples) else {
             return Ok(None);

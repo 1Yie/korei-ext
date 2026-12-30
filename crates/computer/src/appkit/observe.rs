@@ -48,22 +48,35 @@ const MIN_PANEL_TILES: usize = 12;
 // Retain it for hit checks without paying for a PNG on every such change.
 const MIN_VIEW_TILES: usize = 4;
 
+#[derive(Clone, Copy)]
+struct SurfaceFrame {
+    first: Instant,
+    drawn_panel: bool,
+}
+
 // A panel or its restored parent owns a new capture source. Allow its
 // first frame to arrive within the original action budget. A missing or
 // failed stream can fall back to the stable window, never to late pixels.
-fn surface_settled(
+fn surface_ready_at(
     since: Instant,
-    first: Option<Instant>,
+    frame: Option<SurfaceFrame>,
     starting: bool,
-    now: Instant,
     until: Instant,
-) -> bool {
+) -> Instant {
     let quiet = Duration::from_millis(QUIET_MS);
-    now.saturating_duration_since(first.unwrap_or(since).max(since)) >= quiet
-        && (first.is_some()
-            || !starting
-            || now.saturating_duration_since(since) >= COLD_STARTUP
-            || until.saturating_duration_since(now) <= quiet)
+    let geometry = since + quiet;
+    let Some(frame) = frame else {
+        return if starting {
+            geometry.max((since + COLD_STARTUP).min(until))
+        } else {
+            geometry
+        };
+    };
+    // Geometry and drawing can settle in parallel. A panel with a current,
+    // detailed body still needs the cold compositor barrier used by prepare.
+    // Keep the full quiet interval for ambiguous images and restored parents.
+    let drawn = if frame.drawn_panel { POLL * 2 } else { quiet };
+    geometry.max(frame.first + drawn)
 }
 
 fn view_changed(status: Status) -> bool {
@@ -273,7 +286,7 @@ fn dimensions(win: &WindowInfo) -> (usize, usize) {
 }
 
 impl Source {
-    fn new(pid: u32, win: &WindowInfo, grant: &Arc<Grant>) -> Option<Self> {
+    fn new(pid: u32, win: &WindowInfo, grant: &Arc<Grant>, on_screen: bool) -> Option<Self> {
         let (w, h) = dimensions(win);
         let samples = Arc::new((Mutex::new(Samples::new(w, h)), Condvar::new()));
         let owner = Arc::new(Mutex::new(Arc::downgrade(grant)));
@@ -285,6 +298,7 @@ impl Source {
             win.id?,
             win.frame.size.width.round() as usize,
             win.frame.size.height.round() as usize,
+            on_screen,
             move |frame| {
                 let grant = current.lock().unwrap().upgrade();
                 grant.is_some_and(|g| g.check().is_ok()) && send(frame)
@@ -324,15 +338,20 @@ impl Source {
         Some(state)
     }
 
-    fn stats(&self) -> Option<(Status, u64, Instant)> {
+    fn stats(&self) -> Option<(Status, u64, SurfaceFrame)> {
         let state = self.ready_samples()?;
-        Some((
-            state
-                .grid
-                .status(stream::elapsed_ms(state.epoch, stream::now())),
-            state.matrix.revision(),
-            state.first?,
-        ))
+        let status = state
+            .grid
+            .status(stream::elapsed_ms(state.epoch, stream::now()));
+        let frame = SurfaceFrame {
+            first: state.first?,
+            drawn_panel: state.opening_panel
+                && !status.moving
+                && !status.placeholder()
+                && self.worker.current(&state)
+                && state.grid.has_panel_detail(),
+        };
+        Some((status, state.matrix.revision(), frame))
     }
 }
 
@@ -632,6 +651,7 @@ impl Watch {
                 .target(original, before, &sheet::stack(before.pid))?;
             let now = Instant::now();
             let elapsed = now.duration_since(self.started).as_millis() as u64;
+            let mut surface_wake = None;
             if let Some(win) = target {
                 let id = win.id.ok_or_else(|| anyhow::anyhow!("window missing ID"))?;
                 let new = id != original && !before.ids.contains(&id);
@@ -647,7 +667,9 @@ impl Watch {
                     self.previous_recovery |= self.transition.restored;
                     self.source = None;
                     self.grant.check()?;
-                    self.source = Source::new(before.pid, &win, &self.grant);
+                    // sheet::stack just verified this on-screen surface. Do
+                    // not enumerate off-screen windows while switching streams.
+                    self.source = Source::new(before.pid, &win, &self.grant, true);
                     self.window = win.clone();
                     self.feedback = ActionState::default();
                     if new {
@@ -692,16 +714,20 @@ impl Watch {
                 let suspended = self.source.as_ref().is_some_and(|s| s.stream.suspended());
                 // A new panel must have stable geometry and time to draw
                 // its first frame. Its contents may animate indefinitely.
-                let surface_ready = !suspended
-                    && (!settling
-                        || (same
-                            && surface_settled(
-                                since,
-                                stats.map(|(_, _, first)| first),
-                                self.source.as_ref().is_some_and(|s| s.stream.valid()),
-                                now,
-                                until,
-                            )));
+                let surface_ready = if settling && same && !suspended {
+                    let due = surface_ready_at(
+                        since,
+                        stats.map(|(_, _, frame)| frame),
+                        self.source.as_ref().is_some_and(|s| s.stream.valid()),
+                        until,
+                    );
+                    // A 33 ms poll can otherwise skip the last usable
+                    // interval even after the panel has drawn.
+                    surface_wake = (due > now).then_some(due);
+                    now >= due
+                } else {
+                    !settling && !suspended
+                };
                 let moving = status.is_some_and(|s| s.moving);
                 if self.expect == Expect::Response && !settling && elapsed >= 80 {
                     if let Some(src) = &self.source {
@@ -736,7 +762,9 @@ impl Watch {
                             ),
                     ))
                 });
+                let panel_placeholder = new && status.is_some_and(Status::placeholder);
                 let ready = surface_ready
+                    && !panel_placeholder
                     && if settling {
                         true
                     } else if self.expect == Expect::Panel {
@@ -760,18 +788,29 @@ impl Watch {
                         self.expect.ready(elapsed, status)
                     };
                 if ready || now >= until {
+                    // The new window is identified and stationary but its
+                    // live image can still be in flight at the deadline.
+                    // Keep just that grant for a read-only refresh. Never
+                    // bind the parent, replay the opener or use a late still.
+                    let pending_panel = new
+                        && same
+                        && !suspended
+                        && self.session.is_some()
+                        && now.duration_since(since) >= Duration::from_millis(QUIET_MS)
+                        && self.source.as_ref().is_some_and(|s| s.stream.valid())
+                        && (!surface_ready || stats.is_none() || panel_placeholder);
                     ensure!(
-                        surface_ready,
+                        surface_ready || pending_panel,
                         "New window did not settle before the observation deadline. Inspect it again."
                     );
                     self.grant.check()?;
-                    if settling && stats.is_none() {
+                    if settling && stats.is_none() && !pending_panel {
                         // Do not race a still fallback with a first frame
                         // that has not passed the settling check above.
                         self.source = None;
                     }
-                    self.content_pending = placeholder;
-                    let note = if placeholder {
+                    self.content_pending = placeholder || pending_panel || panel_placeholder;
+                    let note = if self.content_pending {
                         Some("content_pending: The response did not finish drawing before the deadline. This view is unconfirmed. Do not replay the input.".into())
                     } else if self.previous_recovery
                         || (!changed_window
@@ -820,7 +859,8 @@ impl Watch {
                     "Target closed without a verified parent. Inspect the application again."
                 );
             }
-            let wait = POLL.min(until.saturating_duration_since(Instant::now()));
+            let deadline = surface_wake.unwrap_or(until).min(until);
+            let wait = POLL.min(deadline.saturating_duration_since(Instant::now()));
             if let Some(source) = self.source.as_ref() {
                 let s = source.samples.0.lock().unwrap();
                 let now = Instant::now();
@@ -902,9 +942,9 @@ impl Watch {
             .and_then(|src| src.current_samples().or_else(|| src.ready_samples()));
         // Loading can begin after selection, while AX or PNG work is in
         // progress. Rejoin the existing watch, never bind that placeholder.
-        if selected.id == original
-            && self.expect == Expect::Response
-            && !self.transition.restored
+        let watching_response =
+            selected.id == original && self.expect == Expect::Response && !self.transition.restored;
+        if (watching_response || self.transition.following(selected.id))
             && state.as_ref().is_some_and(|s| {
                 s.grid
                     .status(stream::elapsed_ms(s.epoch, stream::now()))
@@ -1216,20 +1256,36 @@ mod tests {
         assert!(shot.confirm_surface(&win, Some(&win), None).is_err());
     }
 
+    fn surface_settled(
+        since: Instant,
+        frame: Option<SurfaceFrame>,
+        starting: bool,
+        now: Instant,
+        until: Instant,
+    ) -> bool {
+        now >= surface_ready_at(since, frame, starting, until)
+    }
+
     #[test]
     fn a_new_surface_waits_for_its_own_stream_within_the_input_deadline() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let until = start + DEADLINE;
         let since = at(1000);
-        let late = Some(at(1390));
+        let frame = |ms, drawn_panel| {
+            Some(SurfaceFrame {
+                first: at(ms),
+                drawn_panel,
+            })
+        };
+        let late = frame(1390, false);
         assert!(!surface_settled(since, None, true, since + RESUME, until));
         assert!(!surface_settled(since, late, true, at(1539), until));
         assert!(surface_settled(since, late, true, at(1540), until));
         // A quick frame does not incur the cold-start wait.
         assert!(surface_settled(
             since,
-            Some(at(1010)),
+            frame(1010, false),
             true,
             at(1160),
             until
@@ -1242,9 +1298,34 @@ mod tests {
             start + COLD_STARTUP,
             until
         ));
-        assert!(surface_settled(since, None, true, at(1650), until));
+        // A late but otherwise healthy source must not be discarded when
+        // there is still time to receive a composited panel.
+        assert!(!surface_settled(since, None, true, at(1650), until));
+        assert!(!surface_settled(since, None, true, at(1799), until));
+        assert!(surface_settled(since, None, true, until, until));
         assert!(!surface_settled(at(1700), None, false, until, until));
-        assert!(!surface_settled(since, Some(at(1700)), true, until, until));
+        assert!(!surface_settled(
+            since,
+            frame(1700, false),
+            true,
+            until,
+            until
+        ));
+    }
+
+    #[test]
+    fn a_drawn_panel_can_use_the_final_quiet_interval_without_accepting_a_fresh_or_moved_window() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let until = start + DEADLINE;
+        let first = at(1685);
+        let frame = Some(SurfaceFrame {
+            first,
+            drawn_panel: true,
+        });
+        assert_eq!(surface_ready_at(at(1000), frame, true, until), at(1751));
+        assert!(!surface_settled(at(1660), frame, true, until, until));
+        assert!(!surface_settled(at(1000), None, true, at(1751), until));
     }
 
     #[test]

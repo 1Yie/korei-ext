@@ -382,6 +382,29 @@ impl Grid {
         self.pending.take()
     }
 
+    // The first panel image is itself the baseline, so it has no changed
+    // tiles yet. Look for distributed edges inside the body, excluding the
+    // title and border. This is only a readiness hint, never hit evidence.
+    pub(super) fn has_panel_detail(&self) -> bool {
+        if !self.initialized || self.cols < 5 {
+            return false;
+        }
+        let rows = self.tiles.len() / self.cols;
+        self.tiles
+            .chunks_exact(self.cols)
+            .take(rows.saturating_sub(1))
+            .skip((rows / 6).max(1))
+            .filter(|row| {
+                row[1..self.cols - 1]
+                    .iter()
+                    .filter(|t| t.previous.0[7] >= ACTIVITY)
+                    .nth(2)
+                    .is_some()
+            })
+            .nth(2)
+            .is_some()
+    }
+
     pub(super) fn status(&self, elapsed_ms: u64) -> Status {
         Status {
             changed: self.largest > 0,
@@ -721,6 +744,29 @@ mod tests {
         grid.reset();
         grid.sample(&draw_page(2, 90), 512, 20);
         assert!(!grid.status(1490).response_ready(1490, false));
+    }
+
+    #[test]
+    fn a_new_panel_needs_detail_below_its_title_bar_for_early_delivery() {
+        let mut grid = Grid::new(128, 96);
+        let view = |lines: usize| {
+            draw(16, 12, |x, y| {
+                if (y < 16 || (y >= 32 && y < 32 + lines * SIDE)) && x % 4 < 2 {
+                    10
+                } else {
+                    240
+                }
+            })
+        };
+        assert!(!grid.has_panel_detail());
+        grid.sample(&view(0), 512, 0);
+        assert!(!grid.has_panel_detail(), "title bar only");
+        grid.sample(&view(1), 512, 33);
+        assert!(!grid.has_panel_detail(), "one loading label");
+        grid.sample(&view(4), 512, 66);
+        assert!(grid.has_panel_detail());
+        grid.sample(&draw(16, 12, |_, _| 228), 512, 99);
+        assert!(!grid.has_panel_detail(), "cleared content");
     }
 
     #[test]

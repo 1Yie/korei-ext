@@ -37,6 +37,7 @@ unsafe extern "C" {
         width: usize,
         height: usize,
         fps: u32,
+        on_screen: bool,
         context: *mut c_void,
         frame: Frame,
         release: Release,
@@ -80,6 +81,7 @@ impl Stream {
         window: u64,
         width: usize,
         height: usize,
+        on_screen: bool,
         on_frame: F,
     ) -> Option<Self>
     where
@@ -102,6 +104,7 @@ impl Stream {
                 width,
                 height,
                 super::CAPTURE_FPS,
+                on_screen,
                 context,
                 frame::<F>,
                 release::<F>,
