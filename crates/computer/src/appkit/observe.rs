@@ -35,9 +35,10 @@ use std::{
 use stream::Stream;
 
 const POLL: Duration = Duration::from_millis(33);
-// Wake on the first frame. Under load WindowServer can take more than
-// 220 ms to deliver it. Bound startup independently of the action deadline.
-const STARTUP: Duration = Duration::from_millis(330);
+// Reusing a stream and creating a new content filter have different
+// startup costs. Always wake early on the first usable frame.
+const RESUME: Duration = Duration::from_millis(330);
+const COLD_STARTUP: Duration = Duration::from_millis(850);
 const DEADLINE: Duration = Duration::from_millis(1800);
 // Only a visibly incomplete response gets extra time. This absolute limit
 // belongs to the original input, even when more steps follow in its batch.
@@ -46,6 +47,24 @@ const MIN_PANEL_TILES: usize = 12;
 // A single changing tile can be a caret or a window-server startup artifact.
 // Retain it for hit checks without paying for a PNG on every such change.
 const MIN_VIEW_TILES: usize = 4;
+
+// A panel or its restored parent owns a new capture source. Allow its
+// first frame to arrive within the original action budget. A missing or
+// failed stream can fall back to the stable window, never to late pixels.
+fn surface_settled(
+    since: Instant,
+    first: Option<Instant>,
+    starting: bool,
+    now: Instant,
+    until: Instant,
+) -> bool {
+    let quiet = Duration::from_millis(QUIET_MS);
+    now.saturating_duration_since(first.unwrap_or(since).max(since)) >= quiet
+        && (first.is_some()
+            || !starting
+            || now.saturating_duration_since(since) >= COLD_STARTUP
+            || until.saturating_duration_since(now) <= quiet)
+}
 
 fn view_changed(status: Status) -> bool {
     status.largest >= MIN_VIEW_TILES || status.recovered_largest >= MIN_VIEW_TILES
@@ -392,7 +411,7 @@ impl Watch {
     // Wait for a real pre-input frame. Never backfill a missing baseline
     // with the first image after dispatch. Fail over to window metadata.
     pub(crate) fn prepare(&mut self, stopped: impl Fn() -> bool) -> Result<()> {
-        self.prepare_with_timeout(stopped, Duration::from_millis(850))
+        self.prepare_with_timeout(stopped, COLD_STARTUP)
     }
 
     pub(crate) fn prepare_first_view(&mut self, stopped: impl Fn() -> bool) -> Result<()> {
@@ -404,7 +423,7 @@ impl Watch {
 
     fn prepare_with_timeout(&mut self, stopped: impl Fn() -> bool, cold: Duration) -> Result<()> {
         if let Some(source) = &self.source {
-            let until = self.started + if self.resumed { STARTUP } else { cold };
+            let until = self.started + if self.resumed { RESUME } else { cold };
             let mut state = source.samples.0.lock().unwrap();
             // Idle frames are heartbeats, never replacement pixels. If the
             // stream lost its cadence, wait for a fresh sample on resume.
@@ -644,14 +663,16 @@ impl Watch {
                 let suspended = self.source.as_ref().is_some_and(|s| s.stream.suspended());
                 // A new panel must have stable geometry and time to draw
                 // its first frame. Its contents may animate indefinitely.
-                let quiet_since = stats.map_or(since, |(_, _, t)| t.max(since));
                 let surface_ready = !suspended
                     && (!settling
                         || (same
-                            && quiet_since.elapsed() >= Duration::from_millis(QUIET_MS)
-                            && (stats.is_some()
-                                || self.source.is_none()
-                                || since.elapsed() >= STARTUP)));
+                            && surface_settled(
+                                since,
+                                stats.map(|(_, _, first)| first),
+                                self.source.as_ref().is_some_and(|s| s.stream.valid()),
+                                now,
+                                until,
+                            )));
                 let moving = status.is_some_and(|s| s.moving);
                 if self.expect == Expect::Response && !settling && elapsed >= 80 {
                     if let Some(src) = &self.source {
@@ -715,6 +736,11 @@ impl Watch {
                         "New window did not settle before the observation deadline. Inspect it again."
                     );
                     self.grant.check()?;
+                    if settling && stats.is_none() {
+                        // Do not race a still fallback with a first frame
+                        // that has not passed the settling check above.
+                        self.source = None;
+                    }
                     self.content_pending = placeholder;
                     let note = if placeholder {
                         Some("content_pending: The response did not finish drawing before the deadline. This view is unconfirmed. Do not replay the input.".into())
@@ -1159,6 +1185,37 @@ mod tests {
         }
         assert!(shot.confirm_surface(&win, None, Some(46)).is_err());
         assert!(shot.confirm_surface(&win, Some(&win), None).is_err());
+    }
+
+    #[test]
+    fn a_new_surface_waits_for_its_own_stream_within_the_input_deadline() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let until = start + DEADLINE;
+        let since = at(1000);
+        let late = Some(at(1390));
+        assert!(!surface_settled(since, None, true, since + RESUME, until));
+        assert!(!surface_settled(since, late, true, at(1539), until));
+        assert!(surface_settled(since, late, true, at(1540), until));
+        // A quick frame does not incur the cold-start wait.
+        assert!(surface_settled(
+            since,
+            Some(at(1010)),
+            true,
+            at(1160),
+            until
+        ));
+        assert!(surface_settled(since, None, false, at(1150), until));
+        assert!(surface_settled(
+            start,
+            None,
+            true,
+            start + COLD_STARTUP,
+            until
+        ));
+        assert!(surface_settled(since, None, true, at(1650), until));
+        assert!(!surface_settled(at(1700), None, false, until, until));
+        assert!(!surface_settled(since, Some(at(1700)), true, until, until));
     }
 
     #[test]
