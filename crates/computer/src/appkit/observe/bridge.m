@@ -25,6 +25,7 @@ API_AVAILABLE(macos(12.3))
     dispatch_queue_t queue;
     atomic_bool stopped;
     atomic_bool suspended;
+    atomic_bool probing;
     atomic_uint_fast64_t heartbeat;
     atomic_uint_fast64_t latestProbe;
 @private
@@ -32,14 +33,13 @@ API_AVAILABLE(macos(12.3))
     SCStream *running;
     SCContentFilter *target;
     SCStreamConfiguration *format;
-    BOOL probing;
     uint64_t lastDisplayTime;
     CGFloat lastScale;
     BOOL scanNext;
 }
 - (void)start:(SCWindow *)window fps:(uint32_t)fps;
 - (void)stop;
-- (void)probe:(BOOL)awaitingPanel verifyOnly:(BOOL)verifyOnly;
+- (BOOL)probe:(BOOL)awaitingPanel verifyOnly:(BOOL)verifyOnly;
 @end
 
 @implementation KoreiWindowObserver
@@ -50,21 +50,21 @@ API_AVAILABLE(macos(12.3))
 // A background stream can be throttled even when its surface is changing.
 // Allow one sample in flight when the stream has missed a heartbeat,
 // or when a specific transition or press still needs fresh pixels.
-- (void)probe:(BOOL)awaitingPanel verifyOnly:(BOOL)verifyOnly {
+- (BOOL)probe:(BOOL)awaitingPanel verifyOnly:(BOOL)verifyOnly {
     if (@available(macOS 14.0, *)) {
         uint64_t now = mach_absolute_time();
         // A fully covered window can send idle heartbeats even while a
         // sheet is appearing. During an expected transition only, measure
         // cadence from the last usable pixels, with one probe in flight.
         uint64_t last = awaitingPanel ? lastDisplayTime : MAX(heartbeat, latestProbe);
-        if (stopped || !running || probing || suspended || !last ||
-            now <= last || korei_observer_millis(now - last) < 2 * interval) return;
-        probing = YES;
+        if (stopped || !running || suspended || !last || now <= last) return NO;
+        // A press already checked the idle interval before reserving
+        // this slot. A newer rounded frame can still need corroboration.
+        if (!verifyOnly && korei_observer_millis(now - last) < 2 * interval) return NO;
         [SCScreenshotManager captureSampleBufferWithFilter:target configuration:format
             completionHandler:^(CMSampleBufferRef sample, NSError *error) {
                 if (sample) CFRetain(sample);
                 dispatch_async(self->queue, ^{
-                    self->probing = NO;
                     // A late response must never overwrite a newer stream
                     // frame or cross an input boundary with a new timestamp.
                     if (!error && sample && CMSampleBufferIsValid(sample) && !self->stopped &&
@@ -84,9 +84,12 @@ API_AVAILABLE(macos(12.3))
                         }
                     }
                     if (sample) CFRelease(sample);
+                    self->probing = NO;
                 });
             }];
+        return YES;
     }
+    return NO;
 }
 
 - (void)stop {
@@ -238,6 +241,7 @@ void *korei_observer_start(pid_t pid, CGWindowID window, size_t width, size_t he
             KoreiWindowObserver *observer = [KoreiWindowObserver new];
             atomic_init(&observer->stopped, false);
             atomic_init(&observer->suspended, false);
+            atomic_init(&observer->probing, false);
             atomic_init(&observer->heartbeat, 0);
             atomic_init(&observer->latestProbe, 0);
             observer->context = context;
@@ -288,13 +292,21 @@ bool korei_observer_fresh(void *handle) {
     return false;
 }
 
-void korei_observer_probe(void *handle, bool awaitingPanel, bool verifyOnly) {
-    if (@available(macOS 12.3, *)) {
+// Reserve the slot before enqueueing. A press that finds a busy stream
+// must not install a waiter for a request that was never issued.
+bool korei_observer_probe(void *handle, bool awaitingPanel, bool verifyOnly) {
+    if (@available(macOS 14.0, *)) {
         KoreiWindowObserver *observer = (__bridge KoreiWindowObserver *)handle;
         const uint64_t heartbeat = atomic_load(&observer->heartbeat);
-        if (awaitingPanel || (heartbeat && korei_observer_millis(mach_absolute_time() - heartbeat) >= 2 * observer->interval))
-            dispatch_async(observer->queue, ^{ [observer probe:awaitingPanel verifyOnly:verifyOnly]; });
+        if (!awaitingPanel && (!heartbeat ||
+            korei_observer_millis(mach_absolute_time() - heartbeat) < 2 * observer->interval)) return false;
+        if (observer->stopped || observer->suspended || atomic_exchange(&observer->probing, true)) return false;
+        dispatch_async(observer->queue, ^{
+            if (![observer probe:awaitingPanel verifyOnly:verifyOnly]) observer->probing = NO;
+        });
+        return true;
     }
+    return false;
 }
 
 void korei_observer_stop(void *handle) {

@@ -45,7 +45,7 @@ unsafe extern "C" {
     fn korei_observer_valid(handle: *mut c_void) -> bool;
     fn korei_observer_suspended(handle: *mut c_void) -> bool;
     fn korei_observer_fresh(handle: *mut c_void) -> bool;
-    fn korei_observer_probe(handle: *mut c_void, awaiting_panel: bool, verify_only: bool);
+    fn korei_observer_probe(handle: *mut c_void, awaiting_panel: bool, verify_only: bool) -> bool;
     fn korei_observer_stop(handle: *mut c_void);
 }
 
@@ -69,6 +69,27 @@ struct PendingPress {
 }
 type PressWaiter = Arc<Mutex<Option<PendingPress>>>;
 pub(super) struct Stream(NonNull<c_void>, PressWaiter);
+
+fn reserve_press(
+    waiter: &PressWaiter,
+    reserve: impl FnOnce() -> bool,
+    wake: impl FnOnce() + Send + 'static,
+) -> Option<mpsc::Receiver<Sample>> {
+    // Hold the slot until registration so a fast asynchronous response
+    // cannot race the waiter. Busy checks leave the old request intact.
+    let mut pending = waiter.lock().unwrap();
+    let start = now();
+    if !reserve() {
+        return None;
+    }
+    let (tx, rx) = mpsc::sync_channel(1);
+    *pending = Some(PendingPress {
+        start,
+        tx,
+        wake: Box::new(wake),
+    });
+    Some(rx)
+}
 
 // SAFETY: the retained native handle uses atomic cancellation and a serial
 // queue for all stream state. Dropping the handle has no thread affinity.
@@ -124,22 +145,21 @@ impl Stream {
 
     pub(super) fn probe(&self, awaiting_panel: bool) {
         // SAFETY: the native bridge serializes refresh changes with stop.
-        unsafe { korei_observer_probe(self.0.as_ptr(), awaiting_panel, false) }
+        unsafe {
+            korei_observer_probe(self.0.as_ptr(), awaiting_panel, false);
+        }
     }
 
     pub(super) fn verify_press(
         &self,
         wake: impl FnOnce() + Send + 'static,
-    ) -> mpsc::Receiver<Sample> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        *self.1.lock().unwrap() = Some(PendingPress {
-            start: now(),
-            tx,
-            wake: Box::new(wake),
-        });
-        // SAFETY: as in probe(). Only the waiting caller receives this frame.
-        unsafe { korei_observer_probe(self.0.as_ptr(), true, true) }
-        rx
+    ) -> Option<mpsc::Receiver<Sample>> {
+        reserve_press(
+            &self.1,
+            // SAFETY: as in probe(). The bridge only queues asynchronous work.
+            || unsafe { korei_observer_probe(self.0.as_ptr(), true, true) },
+            wake,
+        )
     }
 
     /// Includes pending startup and the short suspension recovery period.
@@ -262,6 +282,23 @@ unsafe extern "C" fn frame<F: Fn(Sample) -> bool>(
 unsafe extern "C" fn release<F>(context: *mut c_void) {
     // SAFETY: unique final release of the callback pair allocated in start().
     unsafe { drop(Box::from_raw(context.cast::<(F, PressWaiter)>())) };
+}
+
+#[test]
+fn a_busy_probe_cannot_replace_the_outstanding_press_waiter() {
+    let waiter = PressWaiter::default();
+    assert!(reserve_press(&waiter, || false, || {}).is_none());
+    assert!(waiter.lock().unwrap().is_none());
+    let first = reserve_press(&waiter, || true, || {}).unwrap();
+    assert!(reserve_press(&waiter, || false, || {}).is_none());
+    let outstanding = waiter.lock().unwrap().take().unwrap();
+    outstanding
+        .tx
+        .try_send(tracked_sample(7, Arc::new(())))
+        .unwrap();
+    assert_eq!(first.try_recv().unwrap().tick, 7);
+    let next = reserve_press(&waiter, || true, || {}).unwrap();
+    assert!(next.try_recv().is_err());
 }
 
 #[test]

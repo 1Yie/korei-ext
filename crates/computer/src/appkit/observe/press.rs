@@ -34,7 +34,7 @@ impl Watch {
         let Some(source) = &self.source else {
             return Ok(None);
         };
-        let deadline = Instant::now() + POLL * 6;
+        let mut deadline = Instant::now() + POLL * 6;
         let mut probe = None;
         loop {
             self.grant.check()?;
@@ -47,23 +47,30 @@ impl Watch {
                 if (!state.armed || state.after_dispatch()) && !recheck(&state) {
                     return Ok(Some((state, None)));
                 }
-                // The bridge accepts a probe after two frame intervals.
-                // Give the continuous stream priority, and probe only once
-                // if it is idle. No PNG or new observation grant is needed.
+                // Let the stream answer first. A busy bridge hasn't started
+                // this check. Poll for a free slot within the original budget.
                 let old = state.last.is_some_and(|tick| {
                     stream::elapsed_ms(tick, stream::now())
                         >= 2 * 1000u64.div_ceil(CAPTURE_FPS as u64)
                 });
                 if probe.is_none() && old && Instant::now() < deadline {
                     let wake = Arc::downgrade(&source.samples);
-                    probe = Some(source.stream.verify_press(move || {
+                    probe = source.stream.verify_press(move || {
                         if let Some(samples) = wake.upgrade() {
                             samples.1.notify_all();
                         }
-                    }));
+                    });
+                    if probe.is_some() {
+                        // A single accepted raw check can take longer than
+                        // the slot wait. Bound it like a stream resume, still
+                        // checking revocation and newer frames every poll.
+                        deadline = Instant::now() + RESUME;
+                    }
                 }
                 if let Some(sample) = probe.as_ref().and_then(|rx| rx.try_recv().ok()) {
-                    return Ok(Some((state, Some(sample))));
+                    // The callback may wake a thread that was descheduled
+                    // past its deadline. Never carry that sample forward.
+                    return Ok((Instant::now() < deadline).then_some((state, Some(sample))));
                 }
             }
             let delay = deadline.saturating_duration_since(Instant::now()).min(POLL);
