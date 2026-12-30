@@ -285,6 +285,23 @@ impl Samples {
         self.first.get_or_insert_with(Instant::now);
     }
 
+    fn scroll_ready(&mut self, now: Instant, elapsed: u64, current: bool) -> bool {
+        let ms = stream::elapsed_ms(self.epoch, stream::now());
+        let redraw = self.grid.scroll_redraw_age(ms);
+        // Only a quiet, unchanged viewport gets the short no-op timeout.
+        // A small post-wheel update can precede the actual document, and
+        // an idle heartbeat does not cover a queued or in-flight sample.
+        // Respect the existing local response limit for unrelated animation.
+        if elapsed < 1050
+            && self.matrix.scroll_deadline().is_none()
+            && redraw.is_none()
+            && (!current || self.grid.status(ms).changed)
+        {
+            return false;
+        }
+        self.matrix.scroll_ready(now, elapsed, redraw)
+    }
+
     // Only carry a recovered region across actual actions in this batch.
     // Changes while the stream was warming up preceded the first input.
     fn arm(&mut self, tick: u64) -> bool {
@@ -806,10 +823,9 @@ impl Watch {
                         && self.expect == Expect::Ordinary
                         && self.feedback.activity == Activity::Scroll
                     {
-                        let ms = stream::elapsed_ms(s.epoch, stream::now());
-                        let redraw_age = s.grid.scroll_redraw_age(ms);
                         surface_wake = s.matrix.scroll_deadline().filter(|&at| at > now);
-                        return Some(s.matrix.scroll_ready(now, elapsed, redraw_age));
+                        let current = src.worker.current(&s);
+                        return Some(s.scroll_ready(now, elapsed, current));
                     }
                     let relevant = s.matrix.changed_since(s.action_revision, s.target);
                     let ready = s.matrix.response_ready(now);
@@ -1025,7 +1041,10 @@ impl Watch {
             && self.pending.is_some()
             && selected.id == original
             && !self.transition.restored
-            && self.expect == Expect::Response
+            && (self.expect == Expect::Response
+                || (self.feedback.activity == Activity::Scroll
+                    && !selected.timed_out
+                    && self.started.elapsed() < DEADLINE))
             && state
                 .as_ref()
                 .is_some_and(|s| s.grid.layout_changed_during_capture())
@@ -1704,6 +1723,33 @@ mod tests {
         assert!(!state
             .matrix
             .scroll_ready(now + Duration::from_millis(200), 200, None));
+    }
+
+    #[test]
+    fn scroll_with_only_a_status_mark_or_pending_sample_is_not_a_noop() {
+        let mut s = Samples::new(64, 64);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut pixels = vec![255; 64 * 64 * 4];
+        s.grid.sample(&pixels, 256, 0);
+        s.arm(stream::now());
+        assert!(s.scroll_ready(at(300), 300, true));
+        assert!(!s.scroll_ready(at(300), 300, false));
+        for row in pixels.chunks_exact_mut(256).take(8) {
+            row[..32].fill(0);
+        }
+        s.grid.sample(&pixels, 256, 12);
+        assert!(s.grid.status(302).changed);
+        for ms in [302, 308, 317, 450, 1049] {
+            assert!(!s.scroll_ready(at(ms), ms, true));
+        }
+        assert!(s.scroll_ready(at(1050), 1050, true));
+        pixels.fill(255);
+        s.grid.sample(&pixels, 256, 1100);
+        assert!(!s.grid.status(1100).changed);
+        assert!(s.scroll_ready(at(1100), 1100, true));
+        s.arm(stream::now());
+        assert!(s.scroll_ready(at(300), 300, true));
     }
 
     #[test]
