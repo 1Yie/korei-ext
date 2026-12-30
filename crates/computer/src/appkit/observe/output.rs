@@ -2,7 +2,7 @@
 //! give their offsets in the original screenshot grid. The packed image is
 //! never used as the input coordinate system.
 use super::*;
-use image::{imageops, ImageEncoder, RgbaImage};
+use image::{ImageEncoder, RgbaImage};
 use serde_json::json;
 use spatial::Rect;
 
@@ -65,6 +65,104 @@ fn needs_full(plan: &Plan) -> bool {
     plan.regions.len() > 8 || width * height >= w * h || height > crate::MAX_EDGE as usize
 }
 
+// SCStream supplies premultiplied BGRA. Opaque grey behind transparent
+// corners keeps hidden RGB out of both the image and its filtered edges.
+#[inline]
+fn opaque([blue, green, red, alpha]: [u8; 4]) -> [u8; 4] {
+    if alpha == 255 {
+        return [red, green, blue, 255];
+    }
+    let grey = (255 - alpha) / 2;
+    // Each premultiplied component plus this background is at most 255.
+    let channel = |c: u8| c.min(alpha) + grey;
+    [channel(red), channel(green), channel(blue), 255]
+}
+
+// For each destination pixel, keep the first source index and the range
+// of normalized triangle weights. Share the weight buffer between axes.
+fn triangle(
+    source: usize,
+    target: usize,
+    weights: &mut Vec<f32>,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let ratio = source as f32 / target as f32;
+    let radius = ratio.max(1.);
+    (0..target)
+        .map(|i| {
+            let center = (i as f32 + 0.5) * ratio;
+            let left = (center - radius).floor() as usize;
+            let right = source.min((center + radius).ceil() as usize);
+            let first = weights.len();
+            let mut sum = 0.;
+            for x in left..right {
+                let distance = (x as f32 - (center - 0.5)) / radius;
+                let weight = (1. - distance.abs()).max(0.);
+                weights.push(weight);
+                sum += weight;
+            }
+            for w in &mut weights[first..] {
+                *w /= sum;
+            }
+            (left, first..weights.len())
+        })
+        .collect()
+}
+
+// Keep the vertical pass in a single row. This preserves the filter order
+// of imageops::resize(Triangle) without materializing a second capture, an
+// intermediate RGBA32F image and a resized crop for each atlas entry.
+fn paint_crop(plan: &Plan, b: Rect, at: Rect, dest: &mut [u8], stride: usize) {
+    let source = |row: usize| {
+        let start = ((b.y + row) * plan.width + b.x) * 4;
+        plan.pixels[start..start + b.width * 4].as_chunks::<4>().0
+    };
+    if (b.width, b.height) == (at.width, at.height) {
+        for (y, line) in dest.chunks_exact_mut(stride).enumerate() {
+            let row = source(y);
+            let pixels = line.as_chunks_mut::<4>().0.iter_mut().zip(row);
+            // Most rows are completely opaque. A single alpha reduction lets
+            // the channel shuffle below run without a per-pixel branch.
+            if row.iter().fold(255, |a, px| a & px[3]) == 255 {
+                for (out, &[blue, green, red, _]) in pixels {
+                    *out = [red, green, blue, 255];
+                }
+            } else {
+                for (out, px) in pixels {
+                    *out = opaque(*px);
+                }
+            }
+        }
+        return;
+    }
+    let mut weights = Vec::with_capacity((b.width + b.height + at.width + at.height) * 2);
+    let columns = triangle(b.width, at.width, &mut weights);
+    let rows = triangle(b.height, at.height, &mut weights);
+    let mut row = vec![[0f32; 3]; b.width];
+    for (line, (top, span)) in dest.chunks_exact_mut(stride).zip(rows) {
+        row.fill([0.; 3]);
+        for (dy, &w) in weights[span].iter().enumerate() {
+            if w == 0. {
+                continue;
+            }
+            for (sum, px) in row.iter_mut().zip(source(top + dy)) {
+                let [r, g, b, _] = opaque(*px);
+                sum[0] += r as f32 * w;
+                sum[1] += g as f32 * w;
+                sum[2] += b as f32 * w;
+            }
+        }
+        for (out, (left, span)) in line.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            let [mut r, mut g, mut b] = [0f32; 3];
+            for (px, &w) in row[*left..].iter().zip(&weights[span.clone()]) {
+                r += px[0] * w;
+                g += px[1] * w;
+                b += px[2] * w;
+            }
+            *out = [r.round() as u8, g.round() as u8, b.round() as u8, 255];
+        }
+    }
+}
+
 fn paint(plan: &Plan, info: &mut serde_json::Value) -> Result<Vec<u8>> {
     let (w, h) = packing(plan);
     let mut atlas = RgbaImage::new(w as u32, h as u32);
@@ -73,50 +171,8 @@ fn paint(plan: &Plan, info: &mut serde_json::Value) -> Result<Vec<u8>> {
     for region in &plan.regions {
         let b = region.context_bounds;
         let at = scaled(plan, b);
-        // Write unscaled crops straight into the atlas. In particular,
-        // a full frame must not allocate another window-sized RGBA image.
         let dest = &mut atlas.as_mut()[offset * w * 4..][..at.height * w * 4];
-        let convert = |output: &mut [u8], stride: usize| {
-            for (y, line) in output.chunks_exact_mut(stride).enumerate() {
-                let start = ((b.y + y) * plan.width + b.x) * 4;
-                let row = &plan.pixels[start..start + b.width * 4];
-                for (out, px) in line
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(row.as_chunks::<4>().0)
-                {
-                    let [blue, green, red, alpha] = *px;
-                    *out = if alpha == 255 {
-                        [red, green, blue, 255]
-                    } else {
-                        // SCStream is premultiplied BGRA. Composite over grey
-                        // so RGB outside transparent corners cannot escape.
-                        let bg = (255 - alpha) / 2;
-                        let channel = |c: u8| c.min(alpha).saturating_add(bg);
-                        [channel(red), channel(green), channel(blue), 255]
-                    };
-                }
-            }
-        };
-        if (b.width, b.height) == (at.width, at.height) {
-            convert(dest, w * 4);
-        } else {
-            let mut crop = RgbaImage::new(b.width as u32, b.height as u32);
-            convert(crop.as_mut(), b.width * 4);
-            let resized = imageops::resize(
-                &crop,
-                at.width as u32,
-                at.height as u32,
-                imageops::FilterType::Triangle,
-            );
-            for (line, row) in dest
-                .chunks_exact_mut(w * 4)
-                .zip(resized.as_raw().chunks_exact(at.width * 4))
-            {
-                line[..row.len()].copy_from_slice(row);
-            }
-        }
+        paint_crop(plan, b, at, dest, w * 4);
         let dirty = scaled(plan, region.dirty_bounds);
         if !plan.keyframe || region.changed_pixels > 0 {
             regions.push(json!({
@@ -655,6 +711,62 @@ mod tests {
             append_scroll_hint(&mut info, activity);
             assert_eq!(info.get("hint").is_some(), hinted);
             assert_eq!(info["scroll_progress"] == "no_visible_change", hinted);
+        }
+    }
+
+    #[test]
+    fn row_filter_matches_the_triangle_reference_at_crop_edges() {
+        use image::imageops;
+        let start = Instant::now();
+        let mut matrix = Matrix::new(47, 41, spatial::Config::default());
+        let mut seed = 7763u32;
+        let pixels: Vec<_> = (0..47 * 41 * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        assert!(matrix.sample(&pixels, 47 * 4, None, start));
+        let plan = matrix.plan(start, true, None).unwrap();
+        for (width, height, w, h) in [
+            (44, 34, 23, 19),
+            (19, 31, 19, 16),
+            (43, 1, 1, 1),
+            (1, 34, 1, 7),
+            (17, 17, 9, 9),
+            (3, 5, 4, 6),
+            (12, 17, 12, 17),
+        ] {
+            let b = Rect {
+                x: 3,
+                y: 7,
+                width,
+                height,
+            };
+            let at = Rect {
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+            };
+            let crop = RgbaImage::from_fn(width as u32, height as u32, |x, y| {
+                let i = ((b.y + y as usize) * plan.width + b.x + x as usize) * 4;
+                let [blue, green, red, alpha] = <[u8; 4]>::try_from(&pixels[i..i + 4]).unwrap();
+                let channel = |c: u8| c.min(alpha).saturating_add((255 - alpha) / 2);
+                image::Rgba([channel(red), channel(green), channel(blue), 255])
+            });
+            let expected =
+                imageops::resize(&crop, w as u32, h as u32, imageops::FilterType::Triangle);
+            let stride = (w + 5) * 4;
+            let mut dest = vec![77; stride * h];
+            paint_crop(&plan, b, at, &mut dest, stride);
+            for (line, reference) in dest
+                .chunks_exact(stride)
+                .zip(expected.as_raw().chunks_exact(w * 4))
+            {
+                assert_eq!(&line[..w * 4], reference);
+                assert_eq!(&line[w * 4..], &[77; 20]);
+            }
         }
     }
 
