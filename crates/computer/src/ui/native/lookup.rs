@@ -58,7 +58,7 @@ pub(super) fn find(
             for role in [&e.role, &e.platform_role] {
                 let role = role.to_ascii_lowercase();
                 anyhow::ensure!(
-                    !role.contains("secure") && !role.contains("password") && role != "axtextfield",
+                    !role.contains("secure") && !role.contains("password"),
                     "cannot safely rebind a sensitive field"
                 );
             }
@@ -68,6 +68,42 @@ pub(super) fn find(
             );
             Ok(guard.editor_matches(b, state, e).then_some(e.index))
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn wait_visual_editor(
+    b: &Binding,
+    guard: &BatchGuard,
+    ms: u64,
+    lifetime: &tokio::sync::oneshot::Sender<()>,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<crate::appkit::hit::Focus> {
+    use crate::appkit::{focused_window_id, hit::Focus, sheet};
+    anyhow::ensure!((1..=10000).contains(&ms), "invalid target timeout");
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    loop {
+        anyhow::ensure!(
+            !lifetime.is_closed() && !cancel.is_some_and(|c| c.load(Ordering::Acquire)),
+            "lookup cancelled"
+        );
+        sheet::check_unblocked(b.pid, b.window.id)?;
+        if b.window.id.is_some() && focused_window_id(b.pid) == b.window.id {
+            if let Some(focus) = Focus::read(b.pid, &b.window) {
+                if guard.local_editor(b, focus)? && focus.unobscured(b.pid, &b.window) {
+                    anyhow::ensure!(Instant::now() < deadline, BatchFailure::LookupTimeout);
+                    return Ok(focus);
+                }
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!left.is_zero(), BatchFailure::LookupTimeout);
+        sleep_blocking(
+            (left.as_millis() as u64).clamp(1, 30),
+            lifetime,
+            cancel,
+            "lookup",
+        )?;
     }
 }
 
@@ -99,6 +135,24 @@ pub(super) fn resolve<B: computer_use::Backend>(
         let state = c.get_app_state(&app, &opts)?;
         check()?;
         if let Some(i) = find(b, guard, state, target)? {
+            #[cfg(target_os = "macos")]
+            let visual_focus = if matches!(target, ControlTarget::FocusedEditor) {
+                use crate::appkit::hit::Focus;
+                let focus = Focus::read(b.pid, &state.window).ok_or_else(|| {
+                    anyhow::anyhow!("Cannot verify the editor's protection attributes.")
+                })?;
+                focus.check_editor()?;
+                anyhow::ensure!(
+                    focus.in_document(b.browser_document)
+                        && focus.bounds == state.element(i).and_then(|e| e.frame)
+                        && focus.unobscured(b.pid, &state.window),
+                    "The editor or document changed during lookup."
+                );
+                check()?;
+                Some(focus)
+            } else {
+                b.visual_focus
+            };
             return Ok((
                 Binding {
                     id: b.id,
@@ -112,9 +166,9 @@ pub(super) fn resolve<B: computer_use::Backend>(
                     #[cfg(target_os = "macos")]
                     click_evidence: None,
                     #[cfg(target_os = "macos")]
-                    visual_focus: None,
+                    visual_focus,
                     #[cfg(target_os = "macos")]
-                    browser_document: None,
+                    browser_document: b.browser_document,
                     elements: state.elements.iter().map(Identity::from).collect(),
                     image: None,
                     dynamic: false,

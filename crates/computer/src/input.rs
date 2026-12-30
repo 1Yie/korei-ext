@@ -87,7 +87,19 @@ pub(crate) fn scroll_delta(dir: ScrollDir, amount: i32) -> (f64, f64) {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl Input {
+    #[cfg(any(not(target_os = "macos"), test))]
     pub async fn send(self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        return self.send_bound(None, Default::default()).await;
+        #[cfg(not(target_os = "macos"))]
+        self.send_bound().await
+    }
+
+    pub(crate) async fn send_bound(
+        self,
+        #[cfg(target_os = "macos")] expected: Option<(u32, u64)>,
+        #[cfg(target_os = "macos")] dispatch: crate::ui::DispatchGuard,
+    ) -> Result<()> {
         use computer_use::{Backend, Delivery, InputTarget, Point};
         let (lifetime, _guard) = tokio::sync::oneshot::channel::<()>();
         #[cfg(target_os = "macos")]
@@ -96,9 +108,12 @@ impl Input {
         let _stop = CancelOnDrop(cancel.clone());
         tokio::task::spawn_blocking(move || {
             #[cfg(target_os = "macos")]
-            let computer = computer_use::Computer::with_backend(
-                crate::appkit::GuiBackend::default().with_cancel(cancel),
-            );
+            let computer = {
+                let mut backend = crate::appkit::GuiBackend::default().with_cancel(cancel);
+                backend.foreground = expected;
+                backend.dispatch = dispatch;
+                computer_use::Computer::with_backend(backend)
+            };
             #[cfg(not(target_os = "macos"))]
             let computer = crate::ui::native::computer()?;
             // An X11 desktop target has no PID. Passing the foreground PID
@@ -107,6 +122,15 @@ impl Input {
             let active = computer_use::AppInfo::new("X11 desktop");
             #[cfg(target_os = "macos")]
             let active = crate::appkit::global_target(computer.backend().list_apps()?)?;
+            #[cfg(target_os = "macos")]
+            if let Some(expected) = expected {
+                crate::macos::verify_global(
+                    expected,
+                    active.pid.unwrap_or_default(),
+                    crate::appkit::foreground_window(expected.0),
+                )?;
+                computer.backend().check_running()?;
+            }
             #[cfg(target_os = "windows")]
             let active = computer
                 .backend()
@@ -140,7 +164,7 @@ impl Input {
                         point(from),
                         point(to),
                         duration_ms,
-                        || lifetime.is_closed(),
+                        || lifetime.is_closed() || backend.check_running().is_err(),
                     )?;
                 }
                 #[cfg(all(feature = "check-macos", not(target_os = "macos")))]

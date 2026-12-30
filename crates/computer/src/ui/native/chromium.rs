@@ -53,7 +53,7 @@ fn rebind_click(binding: &mut Arc<Binding>, state: &AppState, action: &mut Actio
     anyhow::ensure!(
         is_chromium_browser(&binding.name)
             && state.app.pid == Some(binding.pid)
-            && state.app.name == binding.name
+            && app_matches(&state.app, &binding.name)
             && binding.window.id.is_some()
             && state.window == binding.window,
         "Browser window changed before input. Refresh the application snapshot."

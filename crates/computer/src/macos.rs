@@ -29,11 +29,33 @@ use crate::traits::{
 
 // Held chords and pointer movement bypass Input::send.
 #[cfg(target_os = "macos")]
-async fn require_external_target() -> Result<()> {
+async fn require_external_target() -> Result<u32> {
     tokio::task::spawn_blocking(|| {
-        crate::appkit::global_target(crate::ui::native::computer()?.list_apps()?).map(|_| ())
+        crate::appkit::global_target(crate::ui::native::computer()?.list_apps()?)?
+            .pid
+            .ok_or_else(|| anyhow!("missing external foreground process"))
     })
     .await?
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_global(expected: (u32, u64), active: u32, window: Option<u64>) -> Result<()> {
+    anyhow::ensure!(
+        active != std::process::id() && expected.0 == active && window == Some(expected.1),
+        "foreground window changed before dispatch"
+    );
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn global_sender_requires_the_original_process_and_window() {
+    let a = std::process::id() + 1;
+    assert!(verify_global((a, 101), a, Some(101)).is_ok());
+    assert!(verify_global((a, 101), a + 1, Some(101)).is_err());
+    assert!(verify_global((a, 101), a, Some(202)).is_err());
+    assert!(verify_global((a, 101), a, None).is_err());
+    assert!(verify_global((a, 101), std::process::id(), Some(101)).is_err());
 }
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -43,6 +65,9 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(20);
 /// image→display coordinate map.
 pub struct MacBackend {
     last: Mutex<Option<Capture>>,
+    #[cfg(target_os = "macos")]
+    expected: Option<(u32, u64)>,
+    dispatch: crate::ui::DispatchGuard,
 }
 
 impl MacBackend {
@@ -50,7 +75,25 @@ impl MacBackend {
         // Merely opening a chat must not request screen recording.
         Ok(Self {
             last: Mutex::new(None),
+            #[cfg(target_os = "macos")]
+            expected: None,
+            dispatch: Default::default(),
         })
+    }
+
+    async fn send(&self, input: Input) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        return input.send_bound(self.expected, self.dispatch.clone()).await;
+        #[cfg(not(target_os = "macos"))]
+        input.send().await
+    }
+
+    fn check_external(&self, _pid: u32) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if let Some(expected) = self.expected {
+            verify_global(expected, _pid, crate::appkit::foreground_window(expected.0))?;
+        }
+        self.dispatch.check()
     }
 
     fn last_capture(&self) -> Option<Capture> {
@@ -72,6 +115,19 @@ impl MacBackend {
 
 #[async_trait::async_trait]
 impl DesktopBackend for MacBackend {
+    #[cfg(target_os = "macos")]
+    fn bind_global(
+        &self,
+        window: Option<(u32, u64)>,
+        dispatch: crate::ui::DispatchGuard,
+    ) -> Option<std::sync::Arc<dyn DesktopBackend>> {
+        Some(std::sync::Arc::new(Self {
+            last: Mutex::new(self.last_capture()),
+            expected: window,
+            dispatch,
+        }))
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     async fn foreground_window(&self) -> Result<(u32, u64)> {
         crate::ui::native::foreground_window().await
@@ -130,20 +186,21 @@ impl DesktopBackend for MacBackend {
     }
 
     async fn click(&self, button: MouseButton, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at)?, button, 1).send().await
+        self.send(Input::Click(self.map(at)?, button, 1)).await
     }
 
     async fn double_click(&self, at: [i32; 2]) -> Result<()> {
-        Input::Click(self.map(at)?, MouseButton::Left, 2)
-            .send()
+        self.send(Input::Click(self.map(at)?, MouseButton::Left, 2))
             .await
     }
 
     async fn move_to(&self, at: [i32; 2]) -> Result<()> {
         #[cfg(target_os = "macos")]
-        require_external_target().await?;
+        let pid = require_external_target().await?;
+        #[cfg(not(target_os = "macos"))]
+        let pid = 0;
         let [x, y] = self.map(at)?;
-        cg_move(x, y)
+        cg_move(x, y, || self.check_external(pid))
     }
 
     async fn drag(&self, from: [i32; 2], to: [i32; 2]) -> Result<()> {
@@ -156,18 +213,17 @@ impl DesktopBackend for MacBackend {
         to: [i32; 2],
         duration_ms: Option<u64>,
     ) -> Result<()> {
-        Input::Drag(self.map(from)?, self.map(to)?, duration_ms)
-            .send()
+        self.send(Input::Drag(self.map(from)?, self.map(to)?, duration_ms))
             .await
     }
 
     async fn type_text(&self, text: &str) -> Result<()> {
-        Input::Type(text.to_owned()).send().await
+        self.send(Input::Type(text.to_owned())).await
     }
 
     async fn key(&self, combo: &str, hold_ms: Option<u64>) -> Result<()> {
         let Some(ms) = hold_ms else {
-            return Input::Key(combo.to_owned()).send().await;
+            return self.send(Input::Key(combo.to_owned())).await;
         };
         let parts: Vec<&str> = combo
             .split('+')
@@ -178,10 +234,13 @@ impl DesktopBackend for MacBackend {
             bail!("empty key combo");
         }
         #[cfg(target_os = "macos")]
-        require_external_target().await?;
-        crate::keys::hold_chord(
+        let pid = require_external_target().await?;
+        #[cfg(not(target_os = "macos"))]
+        let pid = 0;
+        crate::keys::hold_checked(
             &parts,
             Duration::from_millis(ms),
+            || self.check_external(pid),
             |k| cg_key(k, true),
             |k| {
                 let _ = cg_key(k, false);
@@ -195,7 +254,7 @@ impl DesktopBackend for MacBackend {
             Some(point) => self.map(point)?,
             None => cg_cursor()?,
         };
-        Input::Scroll(point, dir, amount).send().await
+        self.send(Input::Scroll(point, dir, amount)).await
     }
 
     async fn cursor_position(&self) -> Result<[i32; 2]> {
@@ -211,7 +270,10 @@ impl DesktopBackend for MacBackend {
         // A command-line tool on PATH (`code`, `kwrite`) is exec'd directly,
         // like on Linux. Anything else is an application name or bundle
         // (`Safari`, `/Applications/Foo.app`) — LaunchServices resolves those.
-        if !spec.program.ends_with(".app") && crate::launch::program_exists(&spec.program) {
+        let executable =
+            !spec.program.ends_with(".app") && crate::launch::program_exists(&spec.program);
+        self.dispatch.check()?;
+        if executable {
             return crate::launch::spawn_detached(&spec).await;
         }
         let mut args: Vec<&str> = vec!["-a", &spec.program];
@@ -329,7 +391,7 @@ fn point(x: i32, y: i32) -> CGPoint {
     CGPoint::new(x as f64, y as f64)
 }
 
-fn cg_move(x: i32, y: i32) -> Result<()> {
+fn cg_move(x: i32, y: i32, check: impl FnOnce() -> Result<()>) -> Result<()> {
     let ev = CGEvent::new_mouse_event(
         event_source()?,
         CGEventType::MouseMoved,
@@ -337,6 +399,7 @@ fn cg_move(x: i32, y: i32) -> Result<()> {
         CGMouseButton::Left,
     )
     .map_err(|_| anyhow!("CGEvent mousemove"))?;
+    check()?;
     post(ev)
 }
 

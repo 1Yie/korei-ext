@@ -33,9 +33,20 @@ impl<U: Fn(&str)> Drop for ReleaseGuard<'_, U> {
 /// Press `parts` in order through `down`, hold for `hold`, then release in
 /// reverse through `up` — releasing even if a later `down` fails or the
 /// returned future is dropped.
-pub(crate) async fn hold_chord<'a>(
-    parts: &[&'a str],
+#[cfg(any(not(target_os = "macos"), test))]
+pub(crate) async fn hold_chord(
+    parts: &[&str],
     hold: Duration,
+    down: impl FnMut(&str) -> Result<()>,
+    up: impl Fn(&str),
+) -> Result<()> {
+    hold_checked(parts, hold, || Ok(()), down, up).await
+}
+
+pub(crate) async fn hold_checked(
+    parts: &[&str],
+    hold: Duration,
+    check: impl Fn() -> Result<()>,
     mut down: impl FnMut(&str) -> Result<()>,
     up: impl Fn(&str),
 ) -> Result<()> {
@@ -44,6 +55,8 @@ pub(crate) async fn hold_chord<'a>(
         up,
     };
     for p in parts {
+        // A refused press must not synthesize a release in a different app.
+        check()?;
         // Recorded BEFORE the call: a `down` that half-succeeded (the key went
         // down, the reply timed out) must still be released.
         guard.pressed.push(p);
@@ -83,6 +96,27 @@ impl<F: FnOnce() -> Result<()>> Drop for Release<F> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[tokio::test]
+    async fn foreground_change_releases_only_keys_already_sent() {
+        let sent = RefCell::new(Vec::new());
+        let result = hold_checked(
+            &["Shift", "a"],
+            Duration::ZERO,
+            || {
+                anyhow::ensure!(sent.borrow().is_empty(), "changed");
+                Ok(())
+            },
+            |k| {
+                sent.borrow_mut().push(format!("down {k}"));
+                Ok(())
+            },
+            |k| sent.borrow_mut().push(format!("up {k}")),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(*sent.borrow(), ["down Shift", "up Shift"]);
+    }
 
     #[tokio::test]
     async fn drag_release_runs_once_on_success_and_cancel() {

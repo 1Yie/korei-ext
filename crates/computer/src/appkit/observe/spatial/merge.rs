@@ -73,6 +73,9 @@ impl Rect {
         if self.width == 0 || self.height == 0 {
             return other;
         }
+        if other.width == 0 || other.height == 0 {
+            return self;
+        }
         let x = self.x.min(other.x);
         let y = self.y.min(other.y);
         Self {

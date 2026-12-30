@@ -1,6 +1,6 @@
 [package]
 name = "agent-computer"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Desktop-control backends for computer-use tools: screenshot capture + synthetic input"
 license = "MIT"

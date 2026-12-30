@@ -216,6 +216,45 @@ impl Watch {
         Some(super::super::ClickEvidence::Physical(map, plan.reference()))
     }
 
+    pub(super) fn press_samples(&self) -> Result<Option<MutexGuard<'_, Samples>>> {
+        let state = if let Some(source) = &self.source {
+            let deadline = Instant::now() + POLL * 6;
+            loop {
+                self.grant.check()?;
+                if let Some(state) = source.current_samples() {
+                    if !state.armed || state.after_dispatch() {
+                        break Some(state);
+                    }
+                }
+                if !source.stream.valid() || Instant::now() >= deadline {
+                    break None;
+                }
+                // An idle heartbeat carries no pixels. Request one fresh
+                // sample from the existing grant, without encoding a PNG.
+                source.stream.probe(true);
+                let state = source.samples.0.lock().unwrap();
+                if !source.worker.current(&state)
+                    || !state.after_dispatch()
+                    || source.stream.suspended()
+                {
+                    drop(
+                        source
+                            .samples
+                            .1
+                            .wait_timeout(
+                                state,
+                                deadline.saturating_duration_since(Instant::now()).min(POLL),
+                            )
+                            .unwrap(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        Ok(state)
+    }
+
     pub(crate) fn check_bgra(
         &self,
         map: &super::super::patch::PixelMap,
@@ -226,10 +265,8 @@ impl Watch {
     ) -> Result<()> {
         self.check_window(window)?;
         let valid = self
-            .source
-            .as_ref()
-            .and_then(Source::current_samples)
-            .map(|mut s| s.verify_point(map, view, window, point, check));
+            .press_samples()?
+            .map(|mut state| state.verify_point(map, view, window, point, check));
         self.grant.check()?;
         ensure!(
             valid.is_some(),
@@ -356,6 +393,9 @@ impl Watch {
             let Some(plan) = plan else {
                 return Ok(None);
             };
+            if !plan.keyframe {
+                info["base_snapshot_id"] = json!(state.delivered_snapshot);
+            }
             let ms = stream::elapsed_ms(state.epoch, stream::now());
             state
                 .grid
@@ -394,7 +434,7 @@ impl Watch {
     pub(super) fn acknowledge(&mut self) -> Result<()> {
         let source = self.source.as_ref().unwrap();
         ensure!(
-            source.commit(&self.pending.take().unwrap()),
+            source.commit(&self.pending.take().unwrap(), 1),
             "invalidated test frame"
         );
         Ok(())
@@ -402,12 +442,13 @@ impl Watch {
 }
 
 impl Source {
-    pub(super) fn commit(&self, plan: &Plan) -> bool {
+    pub(super) fn commit(&self, plan: &Plan, snapshot: u64) -> bool {
         let Some(mut state) = self.ready_samples() else {
             return false;
         };
         let accepted = state.matrix.commit(plan, Instant::now());
         state.delivered = accepted;
+        state.delivered_snapshot = accepted.then_some(snapshot);
         drop(state);
         self.worker.reschedule();
         accepted
@@ -415,6 +456,10 @@ impl Source {
 }
 
 impl Samples {
+    fn after_dispatch(&self) -> bool {
+        self.armed && self.last.is_some_and(|tick| tick > self.last_input)
+    }
+
     fn verify_point(
         &mut self,
         map: &super::super::patch::PixelMap,
@@ -424,6 +469,11 @@ impl Samples {
         check: super::super::ClickCheck,
     ) -> bool {
         use super::super::ClickCheck;
+        // Fingerprints and exact pixels share the same dispatch boundary.
+        // Detailed covers subsequent drags and non-primary presses too.
+        if (self.armed || check == ClickCheck::Batch) && !self.after_dispatch() {
+            return false;
+        }
         if !map.covers(window, point, self.size) {
             return false;
         }
@@ -441,18 +491,9 @@ impl Samples {
         // neighbourhood once a post-input frame has actually arrived.
         let exact = match check {
             ClickCheck::Direct => self.matrix.stable_reference(view, &checked, None),
-            ClickCheck::Dynamic => {
+            ClickCheck::Dynamic | ClickCheck::Batch => {
                 self.matrix
                     .stable_reference(view, &checked, Some(Duration::from_millis(QUIET_MS)))
-            }
-            ClickCheck::Batch => {
-                self.armed
-                    && self.last.is_some_and(|tick| tick > self.last_input)
-                    && self.matrix.stable_reference(
-                        view,
-                        &checked,
-                        Some(Duration::from_millis(QUIET_MS)),
-                    )
             }
             ClickCheck::Detailed => false,
         };
@@ -763,5 +804,78 @@ mod tests {
             assert_ne!(info["focus_changed"], true);
             assert!(info.get("event").is_none());
         }
+    }
+    #[test]
+    fn a_textured_pre_dispatch_frame_cannot_authorize_a_second_click() {
+        use crate::appkit::{patch::PixelMap, ClickCheck};
+        let window = WindowInfo::new(Some(93), None, computer_use::Rect::new(0., 0., 240., 160.));
+        let point = Point::new(120., 80.);
+        let mut s = Samples::new(240, 160);
+        s.size = [240, 160];
+        s.matrix = Matrix::new(240, 160, spatial::Config::default());
+        let mut frame = vec![255; 240 * 160 * 4];
+        for y in 70..90 {
+            for x in 110..120 {
+                frame[(y * 240 + x) * 4] = 0;
+            }
+        }
+        let start = Instant::now();
+        assert!(s.matrix.sample(&frame, 240 * 4, None, start));
+        let plan = s.matrix.plan(start, true, None).unwrap();
+        let view = plan.reference();
+        let map = PixelMap::from_bgra(&window, &plan.pixels, s.size).unwrap();
+        assert!(s.matrix.commit(&plan, start));
+        s.arm(100);
+        s.last = Some(99);
+        assert!(
+            !s.verify_point(&map, &view, &window, point, ClickCheck::Batch),
+            "pre-input textured frame accepted"
+        );
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Detailed));
+        s.last = Some(101);
+        s.last_input = 102; // entered pointer hover at 100, completed press at 102
+        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
+        s.last = Some(103);
+        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
+    }
+
+    #[test]
+    fn an_unrelated_pixel_in_the_same_tile_does_not_block_a_flat_button() {
+        use crate::appkit::{patch::PixelMap, ClickCheck};
+        let window = WindowInfo::new(Some(93), None, computer_use::Rect::new(0., 0., 240., 160.));
+        let point = Point::new(100., 100.);
+        let mut s = Samples::new(240, 160);
+        s.size = [240, 160];
+        s.matrix = Matrix::new(240, 160, spatial::Config::default());
+        let mut frame = vec![255; 240 * 160 * 4];
+        for y in 84..116 {
+            for x in 84..116 {
+                frame[(y * 240 + x) * 4] = 128;
+            }
+        }
+        let start = Instant::now();
+        assert!(s.matrix.sample(&frame, 240 * 4, None, start));
+        let quiet = start + Duration::from_millis(500);
+        let plan = s.matrix.plan(quiet, true, None).unwrap();
+        let view = plan.reference();
+        let map = PixelMap::from_bgra(&window, &plan.pixels, s.size).unwrap();
+        assert!(s.matrix.commit(&plan, quiet));
+        s.arm(100);
+        s.last = Some(105);
+        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
+        s.checked.clear();
+        frame[(65 * 240 + 65) * 4] = 0;
+        assert!(s
+            .matrix
+            .sample(&frame, 240 * 4, None, quiet + Duration::from_millis(20)));
+        assert!(s
+            .matrix
+            .sample(&frame, 240 * 4, None, quiet + Duration::from_millis(900)));
+        s.last = Some(120);
+        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Direct));
+        assert!(
+            s.verify_point(&map, &view, &window, point, ClickCheck::Batch),
+            "one unrelated pixel 35 points away rejects a flat button"
+        );
     }
 }

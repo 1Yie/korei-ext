@@ -138,7 +138,7 @@ impl Worker {
                         }
                     }
                     let now = Instant::now();
-                    state.matrix.ready(now);
+                    state.matrix.prepare_regions(now);
                     deadline = state.matrix.next_wakeup(now);
                     drop(state);
                     shared.1.notify_all();

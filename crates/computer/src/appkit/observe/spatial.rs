@@ -89,6 +89,9 @@ const IDLE_CONTRAST: u8 = 96;
 
 #[derive(Default)]
 struct Tile {
+    // Includes reversions since the accepted view. Changes elsewhere in
+    // this tile must not veto a stable, opaque neighbourhood.
+    touched: Rect,
     revision: u64,
     timing: Timing,
     diff: Diff,
@@ -141,7 +144,17 @@ struct Recovery {
     targeted: bool,
 }
 
+// Geometry only. Holding a Plan here would force a full pixel-buffer copy
+// on the next change, including while the model is still thinking.
+struct Prepared {
+    revision: u64,
+    ready: Bitmap,
+    context: Option<Rect>,
+    regions: Vec<Region>,
+}
+
 pub(crate) struct Matrix {
+    prepared: Option<Prepared>,
     config: Config,
     frame: Rect,
     cols: usize,
@@ -171,6 +184,7 @@ impl Matrix {
         let cols = width.div_ceil(config.tile);
         let count = cols * height.div_ceil(config.tile);
         Self {
+            prepared: None,
             config,
             frame: Rect {
                 width,
@@ -201,6 +215,7 @@ impl Matrix {
 
     /// Never let an outstanding encoder confirm a replacement surface.
     pub(crate) fn invalidate(&mut self) {
+        self.prepared = None;
         self.generation = Arc::new(());
         self.latest = Arc::default();
         self.committed = Arc::default();
@@ -229,6 +244,7 @@ impl Matrix {
         if self.last_commit != 0 || self.sampled_at.is_none() {
             return;
         }
+        self.prepared = None;
         self.committed = self.latest.clone();
         self.dirty.0.fill(0);
         self.ready.0.fill(0);
@@ -237,6 +253,7 @@ impl Matrix {
         for tile in &mut self.tiles {
             tile.diff = Diff::default();
             tile.timing = Timing::default();
+            tile.touched = Rect::default();
         }
     }
 
@@ -310,7 +327,14 @@ impl Matrix {
             && quiet.is_none_or(|quiet| {
                 checked.area.indices(self.cols, self.config.tile).all(|i| {
                     let tile = &self.tiles[i];
-                    tile.revision <= view.revision && tile.timing.settled(view.captured_at, quiet)
+                    if tile.revision <= view.revision {
+                        tile.timing.settled(view.captured_at, quiet)
+                    } else {
+                        tile.touched.intersection(checked.area).is_none()
+                            || self
+                                .sampled_at
+                                .is_some_and(|now| tile.timing.settled(now, quiet))
+                    }
                 })
             })
     }
@@ -449,6 +473,7 @@ impl Matrix {
             area.copy(bgra, stride, latest, pitch);
             tile.revision = next;
             self.revision = next;
+            tile.touched = tile.touched.union(tile.diff.bounds).union(diff.bounds);
             let changed = diff.pixels != 0;
             let affected = if changed {
                 diff.bounds
@@ -555,6 +580,29 @@ impl Matrix {
         pending
     }
 
+    fn prepared_for(&self, context: Option<Rect>) -> bool {
+        self.prepared.as_ref().is_some_and(|p| {
+            p.revision == self.revision && p.context == context && p.ready.0 == self.ready.0
+        })
+    }
+
+    /// Called on readiness transitions by the stream worker. No crop,
+    /// encoding, publication or acknowledgement occurs here.
+    pub(super) fn prepare_regions(&mut self, now: Instant) {
+        if !self.response_ready(now) || self.needs_keyframe || self.last_commit == 0 {
+            self.prepared = None;
+            return;
+        }
+        if !self.prepared_for(self.target) {
+            self.prepared = Some(Prepared {
+                revision: self.revision,
+                ready: self.ready.clone(),
+                context: self.target,
+                regions: self.merge(self.target),
+            });
+        }
+    }
+
     pub(crate) fn plan(
         &mut self,
         now: Instant,
@@ -568,7 +616,12 @@ impl Matrix {
         let mut keyframe = force_full || self.needs_keyframe;
         let mut regions = Vec::new();
         if !keyframe {
-            regions = self.merge(context.and_then(|c| c.intersection(self.frame)));
+            let context = context.and_then(|c| c.intersection(self.frame));
+            regions = if self.prepared_for(context) {
+                self.prepared.take().unwrap().regions
+            } else {
+                self.merge(context)
+            };
             let cost: u64 = regions
                 .iter()
                 .map(|r| self.config.cost(r.context_bounds))
@@ -627,6 +680,7 @@ impl Matrix {
         if !Arc::ptr_eq(&self.generation, &plan.generation) || plan.serial <= self.last_commit {
             return false;
         }
+        self.prepared = None;
         self.last_commit = plan.serial;
         self.needs_keyframe = false;
         self.keyframe_ready = false;
@@ -655,6 +709,9 @@ impl Matrix {
         for i in self.candidates.indices().take_while(|&i| i < count) {
             let tile = &mut self.tiles[i];
             let current = tile.revision <= plan.revision;
+            if current {
+                tile.touched = Rect::default();
+            }
             if current && !self.dirty.contains(i) {
                 continue;
             }

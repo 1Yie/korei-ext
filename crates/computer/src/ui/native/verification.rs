@@ -167,6 +167,10 @@ impl BatchGuard {
                 self.clicked = Some(at);
             }
             Action::SelectText(i, _) => {
+                #[cfg(target_os = "macos")]
+                if self.expected_focus != Some(i) {
+                    self.visual_focus = None;
+                }
                 self.expected_focus = Some(i);
                 self.clicked = None;
             }
@@ -277,7 +281,7 @@ impl BatchGuard {
         use crate::appkit::hit;
         let visual = b.image.is_some() && b.elements.is_empty();
         *backend.expected_focus.lock().unwrap() =
-            if visual && matches!(action, Action::Type(_) | Action::Key(_)) {
+            if matches!(action, Action::Type(_) | Action::Key(_)) {
                 self.visual_focus
             } else {
                 None
@@ -339,11 +343,11 @@ impl BatchGuard {
         action: &Action,
         key_window: Option<u64>,
     ) -> Result<bool> {
-        use crate::appkit::{browser_window_command, is_chromium_browser};
+        use crate::appkit::{browser_window_command, hit::browser_window};
         let Action::Key(key) = action else {
             return Ok(false);
         };
-        if !is_chromium_browser(&b.name)
+        if !browser_window(&b.name)
             || b.window != live.window
             || !browser_window_command(&key.parse()?)
         {
@@ -385,8 +389,11 @@ impl BatchGuard {
                 "The bound window exposes no keyboard destination. No input sent for this step. Inspect the intended control inside the app."
             )
         })?;
+        if matches!(action, Action::Type(_)) && focus.editable {
+            focus.check_editor()?;
+        }
         anyhow::ensure!(
-            focus.accepts(
+            focus.in_document(b.browser_document) && focus.accepts(
                 self.visual_focus,
                 clicked,
                 matches!(action, Action::Type(_))
@@ -395,6 +402,55 @@ impl BatchGuard {
         );
         self.visual_focus = Some(focus);
         self.clicked = None;
+        Ok(())
+    }
+
+    // A visual click can reveal a new editor. A tree target still requires
+    // the original ancestry/identity verification, even at the same point.
+    #[cfg(target_os = "macos")]
+    pub(super) fn local_editor(
+        &self,
+        b: &Binding,
+        focus: crate::appkit::hit::Focus,
+    ) -> Result<bool> {
+        if !focus.editable {
+            return Ok(false);
+        }
+        focus.check_editor()?;
+        anyhow::ensure!(
+            focus.in_document(b.browser_document),
+            "Browser document changed while waiting for an editor."
+        );
+        Ok(focus.accepts(
+            self.visual_focus,
+            self.clicked.and_then(|at| b.point(at)),
+            true,
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bind_tree_focus(
+        &mut self,
+        b: &Binding,
+        e: &Element,
+        focus: crate::appkit::hit::Focus,
+        typing: bool,
+    ) -> Result<()> {
+        if typing {
+            focus.check_editor()?;
+        }
+        anyhow::ensure!(
+            focus.in_document(b.browser_document)
+                && focus.bounds == e.frame
+                && (self.clicked.is_some()
+                    || self
+                        .visual_focus
+                        .is_none_or(|old| focus.same_destination(old))),
+            "The bound editor or document changed before keyboard input."
+        );
+        self.visual_focus = Some(focus);
+        self.clicked = None;
+        self.expected_focus = Some(e.index);
         Ok(())
     }
 
@@ -408,7 +464,7 @@ impl BatchGuard {
                     action,
                     Action::Click(Location::Pixel(_), crate::MouseButton::Left, 1)
                 );
-            if self.batch_press {
+            if b.requires_visual_verification(action) {
                 if let Some(document) = b.browser_document {
                     let current = crate::appkit::hit::Focus::browser_document(
                         &b.name, b.pid, &b.window, None,
@@ -417,7 +473,7 @@ impl BatchGuard {
                         current.is_none_or(|now| now == document),
                         "stale_target: the bound browser document changed. No press sent."
                     );
-                    self.batch_press = current.is_some();
+                    self.batch_press &= current.is_some();
                 }
             }
             anyhow::ensure!(
@@ -469,6 +525,17 @@ impl BatchGuard {
                 b.window.id.is_some() && key_window == b.window.id,
                 "target window does not own keyboard focus; take a fresh ui_snapshot"
             );
+            #[cfg(target_os = "macos")]
+            {
+                let focus = crate::appkit::hit::Focus::read(b.pid, &b.window)
+                    .ok_or_else(|| anyhow::anyhow!("The bound keyboard control is unavailable."))?;
+                self.bind_tree_focus(
+                    b,
+                    live.focused_element().ok_or_else(stale)?,
+                    focus,
+                    matches!(action, Action::Type(_)),
+                )?;
+            }
             // Pin subsequent type/key requests to this particular editor.
             self.expected_focus = live.focused;
             self.clicked = None;
@@ -695,6 +762,73 @@ mod tests {
         (live, b)
     }
 
+    #[test]
+    fn a_document_bound_without_an_editor_cannot_type_into_another_document() {
+        let (live, mut b) = background_tab();
+        b.browser_document = Some(24);
+        let mut guard = BatchGuard::new(&b);
+        let at = Location::Pixel([100, 100]);
+        let p = b.point(at).unwrap();
+        guard.record(&b, &Action::Click(at, crate::MouseButton::Left, 1));
+        let focus = Focus::editor_fixture(Rect::new(p.x, p.y, 100., 30.));
+        assert!(guard.local_editor(&b, focus).is_err());
+        assert!(guard
+            .check_visual_keyboard(
+                &b,
+                &live,
+                &Action::Type("abc".into()),
+                b.window.id,
+                || Some(focus)
+            )
+            .is_err());
+        b.browser_document = Some(23);
+        assert!(guard.local_editor(&b, focus).unwrap());
+    }
+
+    #[test]
+    fn tree_keyboard_steps_keep_native_focus_across_chunks_and_waits() {
+        let (c, mut b) = targeting_tests::fixture(false, true);
+        let live = c.state("Editor").unwrap();
+        let e = &live.elements[2];
+        let focus = Focus::editor_fixture(e.frame.unwrap());
+        b.visual_focus = Some(focus);
+        b.browser_document = Some(23);
+        let mut guard = BatchGuard::new(&b);
+        guard.bind_tree_focus(&b, e, focus, true).unwrap();
+        let backend = crate::appkit::GuiBackend::default();
+        guard
+            .check_visual(&backend, &b, &Action::Type("a\tb".into()), None)
+            .unwrap();
+        assert!(backend
+            .expected_focus
+            .lock()
+            .unwrap()
+            .is_some_and(|f| f.same_destination(focus)));
+        let sibling = Focus::editor_fixture(e.frame.unwrap().offset(0., 25.));
+        assert!(guard.bind_tree_focus(&b, e, sibling, true).is_err());
+        b.browser_document = Some(24);
+        assert!(guard.bind_tree_focus(&b, e, focus, true).is_err());
+    }
+
+    #[test]
+    fn window_zoom_in_a_background_browser_without_an_editor() {
+        for name in ["Google Chrome", "Safari", "Firefox"] {
+            let (mut live, mut b) = background_tab();
+            b.name = name.to_owned();
+            live.app = AppInfo::new(name).with_pid(b.pid).with_active(false);
+            let mut guard = BatchGuard::new(&b);
+            let zoom = Action::Key("cmd+-".into());
+            guard.check_window(&b, &live, &zoom).unwrap();
+            assert!(guard
+                .check_visual_keyboard(&b, &live, &zoom, Some(9999), || None)
+                .is_err());
+            let answer = guard.check_visual_keyboard(&b, &live, &zoom, b.window.id, || None);
+            assert!(
+                answer.is_ok(),
+                "{name} zoom in the verified key window: {answer:?}"
+            );
+        }
+    }
     #[test]
     fn session_93_tree_shortcuts_use_the_same_window_proof_as_pixels() {
         let (mut live, mut b) = background_tab();

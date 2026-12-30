@@ -297,7 +297,12 @@ fn a_sibling_hit_or_ambiguous_overlap_never_becomes_a_pointer_click() {
     let p = Point::new(30., 40.);
     assert!(check_hit_window(&target, p, Some(42), || unreachable!()).is_err());
     assert!(check_hit_window(&target, p, Some(41), || unreachable!()).is_ok());
-    assert!(check_hit_window(&target, p, None, || Ok(vec![target.clone(), sibling])).is_err());
+    assert!(check_hit_window(&target, p, None, || Ok(vec![
+        target.clone(),
+        sibling.clone()
+    ]))
+    .is_ok());
+    assert!(check_hit_window(&target, p, None, || Ok(vec![sibling, target.clone()])).is_err());
     assert!(check_hit_window(&target, p, None, || Ok(Vec::new())).is_err());
     assert!(check_hit_window(&target, p, None, || Ok(vec![target.clone()])).is_ok());
 }

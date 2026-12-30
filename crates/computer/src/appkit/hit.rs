@@ -43,19 +43,24 @@ fn application(pid: u32) -> Option<CFType> {
     }
 }
 
-fn attribute(element: &CFType, name: &str) -> Option<CFType> {
+// Unsupported/absent is different from an AX timeout or a lost handle.
+// Security-sensitive editor checks must preserve that distinction.
+fn query_attribute(element: &CFType, name: &str) -> std::result::Result<Option<CFType>, i32> {
     let attr = CFString::new(name);
     let mut raw = std::ptr::null();
-    // SAFETY: element and attribute remain live for the call. A successful
-    // copy returns an owned CF object.
+    // SAFETY: arguments remain live through the copy. Only a successful
+    // copy transfers ownership of a non-null CF object.
     unsafe {
-        if AXUIElementCopyAttributeValue(element.as_CFTypeRef(), attr.as_CFTypeRef(), &mut raw) != 0
-            || raw.is_null()
-        {
-            return None;
+        match AXUIElementCopyAttributeValue(element.as_CFTypeRef(), attr.as_CFTypeRef(), &mut raw) {
+            0 if !raw.is_null() => Ok(Some(CFType::wrap_under_create_rule(raw))),
+            -25205 | -25212 => Ok(None), // kAXErrorAttributeUnsupported / kAXErrorNoValue
+            err => Err(err),
         }
-        Some(CFType::wrap_under_create_rule(raw))
     }
+}
+
+fn attribute(element: &CFType, name: &str) -> Option<CFType> {
+    query_attribute(element, name).ok().flatten()
 }
 
 fn element_attribute(element: &CFType, name: &str) -> Option<CFType> {
@@ -135,6 +140,20 @@ pub(crate) fn is_chromium_browser(name: &str) -> bool {
         )
 }
 
+// Window commands address the browser's own keyboard window. They don't
+// need Chromium's renderer activation workaround in other browsers.
+pub(crate) fn browser_window(name: &str) -> bool {
+    is_chromium_browser(name)
+        || matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "safari"
+                | "safari technology preview"
+                | "firefox"
+                | "firefox developer edition"
+                | "firefox nightly"
+        )
+}
+
 /// Chrome only exposes its renderer `AXWebArea` tree once
 /// `AXEnhancedUserInterface` is enabled (`AXManualAccessibility` alone only
 /// satisfies Electron). Returns `true` when this call flipped the attribute on.
@@ -202,14 +221,7 @@ fn check_hit_window(
     // window-directed pointer fallback if a sibling cannot be the hit.
     let matches = match hit_id {
         Some(id) => window.id == Some(id),
-        None => {
-            let live = windows()?;
-            live.iter()
-                .any(|w| w.id == window.id && w.frame == window.frame)
-                && !live
-                    .iter()
-                    .any(|other| other.id != window.id && other.frame.contains(point))
-        }
+        None => visible_at(&windows()?, window, point),
     };
     anyhow::ensure!(
         matches,

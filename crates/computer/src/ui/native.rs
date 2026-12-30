@@ -39,10 +39,31 @@ fn requires_appkit(pid: u32, action: &Action) -> bool {
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+// macOS presents a localized running name but exposes the bundle name
+// on disk. An exact alias is useful only when it identifies one owner.
+#[cfg(target_os = "macos")]
+fn bundle_name_matches(path: &std::path::Path, name: &str) -> bool {
+    !name.is_empty()
+        && path.extension().is_some_and(|ext| ext == "app")
+        && path.file_stem().is_some_and(|stem| stem == name)
+}
+
+fn app_matches(app: &AppInfo, name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    if app
+        .path
+        .as_deref()
+        .is_some_and(|path| bundle_name_matches(path, name))
+    {
+        return true;
+    }
+    !name.is_empty() && app.name == name
+}
+
 fn target(apps: &[AppInfo], name: &str) -> Result<u32> {
     // The crate also accepts window-title substrings. Only capture the exact
     // running application named on the approval card.
-    let mut matches = apps.iter().filter(|a| a.is_running && a.name == name);
+    let mut matches = apps.iter().filter(|a| a.is_running && app_matches(a, name));
     let Some(app) = matches.next() else {
         bail!("{name} is not running")
     };
@@ -64,20 +85,13 @@ fn observation_owner(name: &str) -> Result<(u32, bool)> {
     let mut matches = running.iter().filter(|app| {
         app.activationPolicy() == NSApplicationActivationPolicy::Regular
             && !app.isTerminated()
-            && app
-                .localizedName()
-                .map(|n| n.to_string())
-                .or_else(|| {
-                    let path = app.bundleURL()?.path()?.to_string();
-                    Some(
-                        std::path::Path::new(&path)
-                            .file_stem()?
-                            .to_str()?
-                            .to_owned(),
-                    )
-                })
-                .as_deref()
-                == Some(name)
+            && (app.localizedName().is_some_and(|n| n.to_string() == name)
+                || app
+                    .bundleURL()
+                    .and_then(|url| url.path())
+                    .is_some_and(|path| {
+                        bundle_name_matches(std::path::Path::new(&path.to_string()), name)
+                    }))
     });
     let owner = matches
         .next()
@@ -144,13 +158,28 @@ use std::sync::Mutex;
 // Either view may address the next batch, never two separate batches.
 #[derive(Default)]
 struct Bindings {
+    // A request-time refresh remains invisible to input until transport
+    // confirms it. Dropping that read leaves the previous grant intact.
+    #[cfg(target_os = "macos")]
+    proposed: Option<Binding>,
     image: Option<Binding>,
     tree: Option<Binding>,
     consumed: Option<u64>,
 }
 
 impl Bindings {
+    #[cfg(target_os = "macos")]
+    fn acknowledge(&mut self, snapshot: u64) {
+        if let Some(binding) = self.proposed.take_if(|b| b.id == snapshot) {
+            self.replace(binding);
+        }
+    }
+
     fn replace(&mut self, binding: Binding) {
+        #[cfg(target_os = "macos")]
+        {
+            self.proposed = None;
+        }
         self.consumed = None;
         if binding.image.is_some() {
             self.image = Some(binding);
@@ -177,6 +206,10 @@ impl Bindings {
     }
 
     fn consume(&mut self, id: u64) -> Option<Binding> {
+        #[cfg(target_os = "macos")]
+        {
+            self.proposed = None;
+        }
         let image = self.image.take();
         let tree = self.tree.take();
         self.consumed = Some(id);
@@ -281,7 +314,7 @@ impl From<&Element> for Identity {
 
 impl Binding {
     fn check_window(&self, state: &AppState, mutated: bool) -> Result<()> {
-        let reason = if state.app.name != self.name || state.app.pid != Some(self.pid) {
+        let reason = if !app_matches(&state.app, &self.name) || state.app.pid != Some(self.pid) {
             "application changed"
         } else if state.window.id != self.window.id {
             "window ID changed"
@@ -631,14 +664,14 @@ fn capture(
         id
     };
     let state = computer.state(&app).ok_or_else(stale)?;
-    if state.app.name != name
+    if !app_matches(&state.app, name)
         || state.app.pid != Some(pid)
         || (id.is_some() && state.window.id != id)
     {
         return Err(stale());
     }
     #[cfg(target_os = "macos")]
-    let visual_focus = image
+    let visual_focus = (image || state.focused.is_some())
         .then(|| crate::appkit::hit::Focus::read(pid, &state.window))
         .flatten();
     Ok(Binding {
@@ -722,6 +755,41 @@ impl Native {
     }
 }
 
+fn check_launch(lifetime: &tokio::sync::oneshot::Sender<()>, guard: &DispatchGuard) -> Result<()> {
+    guard.check()?;
+    anyhow::ensure!(!lifetime.is_closed(), "launch cancelled");
+    Ok(())
+}
+
+#[test]
+fn stopping_during_lookup_blocks_launch_even_if_the_caller_is_still_alive() {
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let guard = DispatchGuard {
+        cancel: Some(cancel.clone()),
+        feedback: None,
+    };
+    let (life, rx) = tokio::sync::oneshot::channel();
+    assert!(check_launch(&life, &guard).is_ok());
+    cancel.store(true, Ordering::Release);
+    assert!(check_launch(&life, &guard).is_err());
+    cancel.store(false, Ordering::Release);
+    drop(rx);
+    assert!(check_launch(&life, &guard).is_err());
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn localized_running_app_uses_unambiguous_exact_bundle_name() {
+    let finder = AppInfo::new("访达")
+        .with_pid(42)
+        .with_path("/System/Library/CoreServices/Finder.app");
+    let only = std::slice::from_ref(&finder);
+    assert_eq!(target(only, "访达").unwrap(), 42);
+    assert_eq!(target(only, "Finder").unwrap(), 42);
+    assert!(target(only, "Find").is_err());
+    assert!(target(&[finder, AppInfo::new("Finder").with_pid(55)], "Finder").is_err());
+}
+
 #[async_trait]
 impl UiBackend for Native {
     async fn apps(&self) -> Result<Vec<UiApp>> {
@@ -740,6 +808,11 @@ impl UiBackend for Native {
     }
 
     async fn launch(&self, app: &str) -> Result<()> {
+        self.launch_guarded(app, DispatchGuard::default()).await
+    }
+
+    async fn launch_guarded(&self, app: &str, guard: DispatchGuard) -> Result<()> {
+        guard.check()?;
         #[cfg(not(target_os = "macos"))]
         use computer_use::Backend;
         let name = app.to_owned();
@@ -747,7 +820,7 @@ impl UiBackend for Native {
         tokio::task::spawn_blocking(move || {
             let c = computer()?;
             let apps = c.list_apps()?;
-            let mut exact = apps.iter().filter(|a| a.name == name);
+            let mut exact = apps.iter().filter(|a| app_matches(a, &name));
             let app = exact
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("no installed app named {name:?}"))?;
@@ -757,11 +830,11 @@ impl UiBackend for Native {
             if app.is_running {
                 bail!("{name} is already running")
             }
-            if lifetime.is_closed() {
-                bail!("launch cancelled")
-            }
             #[cfg(not(target_os = "macos"))]
-            c.backend().launch_app(app)?;
+            {
+                check_launch(&lifetime, &guard)?;
+                c.backend().launch_app(app)?;
+            }
             // The crate's macOS launch loop polls AXFocusedApplication for
             // up to ten seconds. Keep that wait off the UI thread.
             #[cfg(target_os = "macos")]
@@ -770,6 +843,7 @@ impl UiBackend for Native {
                     .path
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("missing app bundle"))?;
+                check_launch(&lifetime, &guard)?;
                 let status = std::process::Command::new("/usr/bin/open")
                     .arg("-g")
                     .arg("-a")
@@ -1040,7 +1114,7 @@ impl UiBackend for Native {
             return Ok(None);
         };
         watch.park(Some(binding.id));
-        self.bind(binding);
+        self.0.lock().unwrap().proposed = Some(binding);
         Ok(Some((image, info)))
     }
 
@@ -1071,6 +1145,10 @@ impl UiBackend for Native {
             for _ in 0..4 {
                 let mut selected = watch.wait(original, &before, || lifetime.is_closed())?;
                 anyhow::ensure!(!lifetime.is_closed(), "observation cancelled");
+                if let Err(err) = watch.require_content() {
+                    watch.park(None);
+                    return Err(err);
+                }
                 before.check_background()?;
                 let (mut b, image, view) = if let Some((png,size,info)) = watch.encode(&selected)? {
                     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -1132,6 +1210,20 @@ impl UiBackend for Native {
     #[cfg(target_os = "macos")]
     fn acknowledge_image(&self, snapshot: u64) {
         self.1.acknowledge(snapshot);
+        self.0.lock().unwrap().acknowledge(snapshot);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn discard_image(&self, snapshot: u64) {
+        let mut slot = self.0.lock().unwrap();
+        if slot.proposed.take_if(|b| b.id == snapshot).is_some() {
+            drop(slot);
+            self.1.discard(snapshot);
+        } else if slot.image.as_ref().is_some_and(|b| b.id == snapshot) {
+            *slot = Bindings::default();
+            drop(slot);
+            self.stop_observing();
+        }
     }
 
     fn stop_observing(&self) {
@@ -1248,6 +1340,7 @@ impl Native {
                     .and_then(|p| p.sink.background_focus())
                     .unwrap_or_default();
                 let mut backend = Platform::with_focus(focus, cancel.clone(), lifetime.clone());
+                backend.dispatch.feedback = progress.as_ref().map(|p| p.sink.clone());
                 backend.background = background;
                 backend.browser_document = b.browser_document;
                 backend.visual = b.image.is_some();
@@ -1346,6 +1439,13 @@ impl Native {
                             named = true;
                             Action::Click(at, crate::MouseButton::Left, 1)
                         }
+                        #[cfg(target_os = "macos")]
+                        Action::WaitFor(ControlTarget::FocusedEditor, ms) if b.image.is_some() && b.elements.is_empty() => {
+                            let focus = lookup::wait_visual_editor(&b, &guard, ms, &lifetime, cancel.as_ref())?;
+                            Arc::make_mut(&mut b).visual_focus = Some(focus);
+                            guard = BatchGuard::new(&b);
+                            Action::Wait(0)
+                        }
                         Action::WaitFor(target, ms) => {
                             let (fresh, _) = lookup::resolve(
                                 c.as_mut().unwrap(),
@@ -1399,6 +1499,10 @@ impl Native {
                                     original,
                                     &before.ids,
                                 )?;
+                                if original_binding.image.is_some() && original_binding.elements.is_empty()
+                                    && original_binding.click_evidence.is_some() {
+                                    before.previous = Some(PreviousImage{slot:image_slot.clone(),image:original_binding.clone()});
+                                }
                                 before.watch = Some(watch);
                             }
                         }
@@ -1429,6 +1533,10 @@ impl Native {
                         )
                         .map_err(classify_action_error)
                         .map(|(mut worker, probe, delivery)| {
+                            #[cfg(target_os = "macos")]
+                            if let Some(watch) = report.window_before.as_ref().and_then(|base| base.watch.as_ref()) {
+                                watch.dispatched();
+                            }
                             // The backend has accepted the input. A late observation
                             // failure cannot undo delivery or justify a second click.
                             let effect = observe_effect(
@@ -1481,13 +1589,6 @@ impl Native {
                         report.error = Some(failure);
                         return Ok(report);
                     }
-                }
-            }
-            #[cfg(target_os = "macos")]
-            if original_binding.image.is_some() && original_binding.elements.is_empty()
-                && original_binding.click_evidence.is_some() {
-                if let Some(before) = report.window_before.as_mut().filter(|b|b.watch.is_some()) {
-                    before.previous = Some(PreviousImage{slot:image_slot,image:original_binding});
                 }
             }
             Ok(report)
@@ -1690,7 +1791,7 @@ fn observe_effect(
             continue;
         };
         if live.app.pid != Some(b.pid)
-            || live.app.name != b.name
+            || !app_matches(&live.app, &b.name)
             || !same_window(&live.window, &b.window, true)
         {
             return Effect::Unverified;
@@ -2049,6 +2150,20 @@ fn run_app_action(
                     match amount {
                         ScrollAmount::Pages(pages) => {
                             let target = b.scroll_target(state, at, direction, pages)?;
+                            #[cfg(target_os = "macos")]
+                            let stopped = {
+                                let point = resolve_point(&b, state, at)?;
+                                let pid = b.pid;
+                                let window = b.window.clone();
+                                move || {
+                                    stopped()
+                                        || !crate::appkit::hit::visible_at(
+                                            &crate::appkit::sheet::stack(pid),
+                                            &window,
+                                            point,
+                                        )
+                                }
+                            };
                             method = scroll_pages(&mut c, &app, target, direction, pages, stopped)?;
                         }
                         ScrollAmount::Steps(steps) => {
@@ -2087,6 +2202,7 @@ fn run_app_action(
                         };
                         crate::appkit::drag(&focus, target, start, end, duration_ms, || {
                             lifetime.is_closed()
+                                || c.backend().check_running().is_err()
                                 || background.is_some_and(|target| target.check().is_err())
                                 || cancel
                                     .as_ref()
@@ -2913,6 +3029,54 @@ pub(crate) mod targeting_tests {
                 vec![Event::Action(i, "AXPress".into())]
             );
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn only_acknowledged_replacements_can_change_the_input_binding() {
+        let (_, mut b) = fixture(false, true);
+        b.image = Some([800, 600]);
+        b.id = 11;
+        let backend = Native::default();
+        backend.bind(b.clone());
+        b.id = 12;
+        backend.0.lock().unwrap().proposed = Some(b.clone());
+        assert!(backend.0.lock().unwrap().get(&b.name, 12).is_none());
+        backend.discard_image(12);
+        assert!(backend.0.lock().unwrap().get(&b.name, 11).is_some());
+        b.id = 13;
+        backend.0.lock().unwrap().proposed = Some(b.clone());
+        backend.acknowledge_image(12);
+        assert!(backend.0.lock().unwrap().get(&b.name, 11).is_some());
+        backend.acknowledge_image(13);
+        backend.discard_image(12);
+        assert!(backend.0.lock().unwrap().get(&b.name, 13).is_some());
+        assert!(backend.0.lock().unwrap().get(&b.name, 11).is_none());
+    }
+
+    #[test]
+    fn ordinary_ax_text_field_is_an_editor_candidate() {
+        let (c, mut b) = fixture(false, true);
+        b.image = Some([800, 600]);
+        b.elements.clear();
+        let mut state = c.state("Editor").unwrap().clone();
+        let mut guard = BatchGuard::new(&b);
+        guard.record(
+            &b,
+            &Action::Click(Location::Pixel([60, 70]), crate::MouseButton::Left, 1),
+        );
+        state.focused = Some(2);
+        let editor = &mut state.elements[2];
+        editor
+            .states
+            .insert(ElementStates::EDITABLE | ElementStates::FOCUSED);
+        editor.role = "text field".into();
+        editor.platform_role = "AXTextField".into();
+        assert!(guard.editor_matches(&b, &state, &state.elements[2]));
+        assert_eq!(
+            lookup::find(&b, &guard, &state, &ControlTarget::FocusedEditor).unwrap(),
+            Some(2)
+        );
     }
 
     #[test]

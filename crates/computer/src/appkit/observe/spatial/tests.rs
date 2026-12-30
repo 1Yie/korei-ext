@@ -662,3 +662,32 @@ fn session_89_an_earlier_background_tile_cannot_release_a_pending_scroll() {
     assert_eq!(s.matrix.next_wakeup(s.at(51)), Some(s.at(81)));
     assert!(s.matrix.response_ready(s.at(81)));
 }
+
+#[test]
+fn prepared_regions_are_geometry_only_and_expire_on_change_or_commit() {
+    let mut s = Fixture::new(640, 480, Config::default());
+    let base = s.matrix.plan(s.at(1), true, None).unwrap();
+    assert!(s.matrix.commit(&base, s.at(2)));
+    s.matrix.prepare_regions(s.at(3));
+    assert!(s.matrix.prepared.is_none());
+    let a = rect(40, 50, 12, 12);
+    let b = rect(450, 240, 10, 8);
+    s.paint(a, 255);
+    s.sample(10, Some(&[a]));
+    s.matrix.prepare_regions(s.at(80));
+    assert!(s.matrix.prepared_for(None));
+    assert_eq!(Arc::strong_count(&s.matrix.latest), 1);
+    assert!(!s.matrix.prepared_for(Some(b)));
+    s.paint(b, 255);
+    s.sample(100, Some(&[b]));
+    assert!(!s.matrix.prepared_for(None));
+    s.matrix.prepare_regions(s.at(170));
+    let p = s.plan(171);
+    assert!(!p.keyframe);
+    assert_eq!(p.changed_pixels, 12 * 12 + 10 * 8);
+    s.matrix.prepare_regions(s.at(172));
+    assert!(s.matrix.commit(&p, s.at(173)));
+    assert!(s.matrix.prepared.is_none());
+    s.matrix.invalidate();
+    assert!(!s.matrix.prepared_for(None));
+}

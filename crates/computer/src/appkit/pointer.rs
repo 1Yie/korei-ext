@@ -503,11 +503,22 @@ fn is_front(app: &computer_use::AppInfo) -> bool {
     let Ok(pid) = target_pid(app) else {
         return false;
     };
+    front_pid(pid)
+}
+
+fn front_pid(pid: i32) -> bool {
     // AXFocusedApplication can reflect synthetic activation. Prefer the
     // real foreground process and only use AX when the PSN API is absent.
     skylight()
         .is_front(pid)
         .unwrap_or_else(|| frontmost_pid() == Some(pid))
+}
+
+/// Read the key window of the original process before rechecking the real
+/// foreground. An AX read can block while the user moves to another app.
+pub(crate) fn foreground_window(pid: u32) -> Option<u64> {
+    let id = super::focused_window_id(pid)?;
+    front_pid(i32::try_from(pid).ok()?).then_some(id)
 }
 
 pub(super) fn check_target(target: InputTarget<'_>, stopped: bool) -> Result<()> {

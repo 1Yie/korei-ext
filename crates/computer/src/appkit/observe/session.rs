@@ -51,8 +51,16 @@ impl Session {
         let mut slot = self.0.lock().unwrap();
         if let Some(idle) = &mut slot.idle {
             if let Some((_, plan)) = idle.pending.take_if(|(id, _)| *id == snapshot) {
-                idle.source.commit(&plan);
+                idle.source.commit(&plan, snapshot);
             }
+        }
+    }
+
+    // A timed out read never advances the receiver mosaic. Leave the
+    // stream dirty for the next decision, with the original binding valid.
+    pub(crate) fn discard(&self, snapshot: u64) {
+        if let Some(idle) = &mut self.0.lock().unwrap().idle {
+            idle.pending.take_if(|(id, _)| *id == snapshot);
         }
     }
 

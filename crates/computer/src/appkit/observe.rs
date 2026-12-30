@@ -144,6 +144,7 @@ struct Samples {
     checked: Vec<spatial::CheckedPoint>,
     opening_panel: bool,
     delivered: bool,
+    delivered_snapshot: Option<u64>,
     action_revision: u64,
     target: Option<spatial::Rect>,
     grid: Grid,
@@ -164,6 +165,7 @@ impl Samples {
             checked: Vec::new(),
             opening_panel: false,
             delivered: false,
+            delivered_snapshot: None,
             action_revision: 0,
             target: None,
             grid: Grid::new(w, h),
@@ -463,9 +465,7 @@ impl Watch {
     ) -> Result<()> {
         self.check_window(window)?;
         let matches = self
-            .source
-            .as_ref()
-            .and_then(Source::current_samples)
+            .press_samples()?
             .is_some_and(|state| tiles.matches(window, point, &state.grid));
         self.grant.check()?;
         ensure!(
@@ -475,12 +475,31 @@ impl Watch {
         Ok(())
     }
 
+    // Do not reset the pre-action baseline. We only advance the lower bound
+    // for evidence that can authorize a *subsequent* coordinate.
+    pub(crate) fn dispatched(&self) {
+        let tick = stream::now();
+        if let Some(source) = &self.source {
+            let mut state = source.samples.0.lock().unwrap();
+            state.last_input = tick;
+        }
+    }
+
     pub(crate) fn arm(&mut self, expect: Expect) -> Result<()> {
         self.grant.check()?;
         if let Some(s) = &self.source {
-            let mut state = s.current_samples().ok_or_else(|| {
-                anyhow::anyhow!("stale_target: the window stream is behind. No input sent.")
-            })?;
+            let Some(mut state) = s.current_samples() else {
+                if self.feedback.activity == Activity::Scroll {
+                    // Per-tick window checks remain mandatory, even when
+                    // the observer is temporarily unable to supply pixels.
+                    self.grant.check()?;
+                    self.source = None;
+                    self.expect = expect;
+                    self.started = Instant::now();
+                    return Ok(());
+                }
+                anyhow::bail!("stale_target: the window stream is behind. No input sent.");
+            };
             for checked in std::mem::take(&mut state.checked) {
                 ensure!(
                     state.matrix.still_matches(&checked),
@@ -511,6 +530,14 @@ impl Watch {
         }
         self.expect = expect;
         self.started = Instant::now();
+        Ok(())
+    }
+
+    pub(crate) fn require_content(&self) -> Result<()> {
+        ensure!(
+            !self.content_pending,
+            "content_pending: input outcome unconfirmed. Do not replay the input."
+        );
         Ok(())
     }
 
@@ -837,6 +864,21 @@ impl Watch {
             .source
             .as_ref()
             .and_then(|src| src.current_samples().or_else(|| src.ready_samples()));
+        // Loading can begin after selection, while AX or PNG work is in
+        // progress. Rejoin the existing watch, never bind that placeholder.
+        if selected.id == original
+            && self.expect == Expect::Response
+            && !self.transition.restored
+            && state.as_ref().is_some_and(|s| {
+                s.grid
+                    .status(stream::elapsed_ms(s.epoch, stream::now()))
+                    .placeholder()
+            })
+        {
+            self.pending = None;
+            self.content_pending = true;
+            return Ok(false);
+        }
         self.confirm_pixels(selected, captured, current.as_ref(), state.as_deref())?;
         // Resize/PNG encoding runs concurrently with the diff worker. If a
         // new layout replaced the chosen one, discard the uncommitted PNG

@@ -20,7 +20,7 @@ pub(crate) use hit::{
     ensure_chromium_accessibility, focused_window_id, is_chromium_browser, resolve as resolve_press,
 };
 pub use pointer::BackgroundFocus;
-pub(crate) use pointer::{drag, hover};
+pub(crate) use pointer::{drag, foreground_window, hover};
 
 pub(crate) enum ClickEvidence {
     Still(patch::PixelMap),
@@ -84,6 +84,8 @@ pub(crate) struct GuiBackend {
     // Standalone window screenshots are encoded by computer-use. Borrow
     // their raw pixels once before encoding and hand only a summary to Binding.
     pixels: Option<std::sync::Mutex<Option<patch::PixelMap>>>,
+    pub(crate) dispatch: crate::ui::DispatchGuard,
+    pub(crate) foreground: Option<(u32, u64)>,
     cancel: Option<Arc<AtomicBool>>,
     lifetime: Option<Arc<tokio::sync::oneshot::Sender<()>>>,
 }
@@ -110,6 +112,8 @@ impl GuiBackend {
             background: None,
             visual: false,
             pixels: None,
+            dispatch: Default::default(),
+            foreground: None,
             cancel,
             lifetime: Some(lifetime),
         }
@@ -140,8 +144,18 @@ impl GuiBackend {
         if self.stopped() {
             return Err(Error::Platform("desktop control stopped".into()));
         }
+        if let Some(expected) = self.foreground {
+            crate::macos::verify_global(expected, expected.0, foreground_window(expected.0))
+                .map_err(|e| Error::Platform(e.to_string()))?;
+        }
         if let Some(target) = self.background {
             target.check().map_err(|e| Error::Platform(e.to_string()))?;
+        }
+        self.dispatch
+            .check()
+            .map_err(|e| Error::Platform(e.to_string()))?;
+        if self.stopped() {
+            return Err(Error::Platform("desktop control stopped".into()));
         }
         Ok(())
     }
@@ -489,7 +503,10 @@ impl Backend for GuiBackend {
         let target = pointer::keyboard_target(&self.focus, t)?;
         target.check_focus()?;
         let expected = *self.expected_focus.lock().unwrap();
-        if self.background.is_some() && browser_window_command(chord) {
+        if target.input.window.is_some()
+            && hit::browser_window(&target.input.app.name)
+            && browser_window_command(chord)
+        {
             target.check_window_command(expected, self.browser_document, self.visual)?;
         } else {
             target.check_visual_focus(expected)?;
@@ -506,7 +523,7 @@ impl Backend for GuiBackend {
     }
 }
 
-// Chromium's zoom and Find commands belong to a browser window. They
+// Zoom and Find commands belong to a browser window. They
 // work even on a canvas that exposes no AXFocusedUIElement. Selection,
 // clipboard, submission and arbitrary key chords remain control-specific.
 pub(crate) fn browser_window_command(chord: &KeyChord) -> bool {

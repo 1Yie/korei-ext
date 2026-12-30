@@ -76,12 +76,48 @@ fn role_name(role: &str) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Protection {
+    Ordinary,
+    Sensitive,
+    Unknown,
+}
+
+fn protection(role: &str, subrole: Option<&str>, protected: Option<bool>) -> Protection {
+    let sensitive = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        s.contains("secure") || s.contains("password")
+    };
+    if sensitive(role) || subrole.is_some_and(sensitive) || protected == Some(true) {
+        Protection::Sensitive
+    } else if subrole.is_none() || protected.is_none() {
+        Protection::Unknown
+    } else {
+        Protection::Ordinary
+    }
+}
+
+fn field_protection(element: &CFType, role: &str) -> Protection {
+    let subrole = match query_attribute(element, "AXSubrole") {
+        Ok(Some(value)) => value.downcast::<CFString>().map(|s| s.to_string()),
+        Ok(None) => Some(String::new()),
+        Err(_) => None,
+    };
+    let protected = match query_attribute(element, "AXProtectedContent") {
+        Ok(Some(value)) => ax_enabled(value),
+        Ok(None) => Some(false),
+        Err(_) => None,
+    };
+    protection(role, subrole.as_deref(), protected)
+}
+
 /// Compact identity for checking keyboard continuity without retaining
 /// an AX handle, selected text or a copy of an editor's contents.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Focus {
     identity: (usize, Option<usize>),
     document: Option<usize>,
+    protection: Protection,
     pub(crate) role: &'static str,
     pub(crate) editable: bool,
     pub(crate) bounds: Option<Rect>,
@@ -94,7 +130,7 @@ impl Focus {
         window: &WindowInfo,
         focus: Option<Self>,
     ) -> Option<usize> {
-        if !is_chromium_browser(app) || pid == std::process::id() {
+        if !browser_window(app) || pid == std::process::id() {
             return None;
         }
         if let Some(doc) = focus.and_then(|focused| focused.document) {
@@ -140,6 +176,7 @@ impl Focus {
         self.same_element(other)
             && self.document == other.document
             && self.editable == other.editable
+            && self.protection == other.protection
             && self.bounds.is_some() == other.bounds.is_some()
     }
 
@@ -148,6 +185,7 @@ impl Focus {
         Self {
             identity: (8, Some(19)),
             document: Some(23),
+            protection: Protection::Ordinary,
             role: "text_field",
             editable: true,
             bounds: Some(bounds),
@@ -185,14 +223,20 @@ impl Focus {
                 .and_then(|w| attribute(&w, "AXDocument"))
                 .as_ref()
                 .map(hash);
+            let editable = editable(&hit, &role);
             Some(Self {
+                protection: if editable || editor(&role) {
+                    field_protection(&hit, &role)
+                } else {
+                    Protection::Ordinary
+                },
                 identity: (
                     hash(&hit),
                     attribute(&hit, "AXIdentifier").as_ref().map(hash),
                 ),
                 document,
                 role: role_name(&role),
-                editable: editable(&hit, &role),
+                editable,
                 bounds,
             })
         };
@@ -212,13 +256,30 @@ impl Focus {
         visible_at(&sheet::stack(pid), window, visible.center())
     }
 
+    pub(crate) fn in_document(self, expected: Option<usize>) -> bool {
+        expected.is_none_or(|doc| self.document == Some(doc))
+    }
+
+    pub(crate) fn check_editor(self) -> Result<()> {
+        ensure!(self.editable, "The current control is not editable.");
+        match self.protection {
+            Protection::Ordinary => Ok(()),
+            Protection::Sensitive => anyhow::bail!("Cannot rebind a sensitive field."),
+            Protection::Unknown => {
+                anyhow::bail!("Cannot verify the field's protection attributes.")
+            }
+        }
+    }
+
     pub(crate) fn accepts(
         self,
         expected: Option<Self>,
         clicked: Option<Point>,
         typing: bool,
     ) -> bool {
-        if typing && !self.editable {
+        if !self.in_document(expected.and_then(|old| old.document))
+            || typing && self.check_editor().is_err()
+        {
             return false;
         }
         match clicked {
@@ -741,5 +802,44 @@ mod tests {
         assert!(!permitted_text("AXTextField", ""));
         assert!(!permitted_text("AXTextArea", "AXSecureTextField"));
         assert!(!permitted_text("Password", ""));
+    }
+    #[test]
+    fn field_protection_distinguishes_missing_attributes_from_timeouts() {
+        use Protection::*;
+        assert_eq!(protection("AXTextField", Some(""), Some(false)), Ordinary);
+        assert_eq!(
+            protection("AXTextField", Some("AXSecureTextField"), None),
+            Sensitive
+        );
+        assert_eq!(protection("AXTextArea", Some(""), Some(true)), Sensitive);
+        assert_eq!(protection("AXPasswordField", None, None), Sensitive);
+        assert_eq!(protection("AXTextField", None, Some(false)), Unknown);
+        assert_eq!(protection("AXTextField", Some(""), None), Unknown);
+        let frame = Rect::new(10., 40., 200., 40.);
+        for protection in [Sensitive, Unknown] {
+            let f = Focus {
+                protection,
+                ..Focus::editor_fixture(frame)
+            };
+            assert!(!f.accepts(None, Some(frame.center()), true));
+            assert!(f.check_editor().is_err());
+        }
+    }
+
+    #[test]
+    fn typing_rejects_different_document_at_clicked_position() {
+        let bounds = Rect::new(10., 40., 200., 40.);
+        let prev = Focus::editor_fixture(bounds);
+        let now = Focus {
+            identity: (150, Some(120)),
+            document: Some(34),
+            ..prev
+        };
+        assert_ne!(now.document, prev.document);
+        assert!(!now.accepts(Some(prev), None, true));
+        assert!(
+            !now.accepts(Some(prev), Some(bounds.center()), true),
+            "different document accepted after click"
+        );
     }
 }

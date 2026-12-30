@@ -35,6 +35,10 @@ pub trait Feedback: Send + Sync {
     fn background_focus(&self) -> Option<Arc<BackgroundFocus>> {
         None
     }
+    /// Recheck the host lease synchronously on the native dispatch thread.
+    fn check_input(&self) -> Result<()> {
+        Ok(())
+    }
     async fn before(&self, index: usize) -> Result<()>;
     async fn before_resolved(&self, index: usize, _point: ScreenPoint) -> Result<()> {
         self.before(index).await
@@ -43,6 +47,30 @@ pub trait Feedback: Send + Sync {
     async fn before_observe(&self, screenshot: bool) -> Result<Box<dyn Send>>;
     /// Recheck a host's grant after a potentially slow window transition.
     fn check_observe(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A cancellation signal is independent of dropping the caller future.
+/// Keep both checks at the point of dispatch, after any blocking lookup.
+#[derive(Clone, Default)]
+pub struct DispatchGuard {
+    pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub feedback: Option<Arc<dyn Feedback>>,
+}
+
+impl DispatchGuard {
+    pub fn check(&self) -> Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            bail!("desktop control stopped");
+        }
+        if let Some(host) = &self.feedback {
+            host.check_input()?;
+        }
         Ok(())
     }
 }
@@ -87,6 +115,10 @@ pub trait UiBackend: Send + Sync {
     }
     async fn launch(&self, _app: &str) -> Result<()> {
         bail!("application launch unavailable")
+    }
+    async fn launch_guarded(&self, app: &str, guard: DispatchGuard) -> Result<()> {
+        guard.check()?;
+        self.launch(app).await
     }
     async fn windows(&self, _app: &str) -> Result<Vec<UiWindow>> {
         bail!("window enumeration unavailable")
@@ -206,6 +238,10 @@ pub trait UiBackend: Send + Sync {
     }
     /// Acknowledge only after the receiving host accepts the image.
     fn acknowledge_image(&self, _snapshot: u64) {}
+    /// A late read-only replacement can be rolled back independently.
+    fn discard_image(&self, _snapshot: u64) {
+        self.clear();
+    }
     fn stop_observing(&self) {}
     fn clear(&self) {}
 }
@@ -299,7 +335,10 @@ impl WindowBaseline {
                 let mut info = watch.status()?;
                 // A short press animation may have fully reverted. Report
                 // the transient event while reusing the exact delivered view.
-                if info["screen_changed"].is_boolean() && info["target_changed"] != true {
+                if info["content_pending"] != true
+                    && info["screen_changed"].is_boolean()
+                    && info["target_changed"] != true
+                {
                     if let Some(id) =
                         previous.and_then(|p| p.renew(&watch, info["screen_changed"] == true))
                     {

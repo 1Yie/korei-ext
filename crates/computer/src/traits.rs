@@ -279,6 +279,16 @@ pub trait DesktopBackend: Send + Sync {
         anyhow::bail!("cannot verify foreground window; use app and snapshot_id")
     }
 
+    /// Return a per-call sender when the backend queues native work. It must
+    /// carry the original foreground identity across the queue, not reselect it.
+    fn bind_global(
+        &self,
+        _window: Option<(u32, u64)>,
+        _guard: crate::ui::DispatchGuard,
+    ) -> Option<std::sync::Arc<dyn DesktopBackend>> {
+        None
+    }
+
     /// Validate every endpoint before the first input and again after preview.
     fn validate_point(&self, point: [i32; 2]) -> Result<()> {
         anyhow::ensure!(point.iter().all(|&v| v >= 0), "point outside screenshot");
