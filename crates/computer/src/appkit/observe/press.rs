@@ -311,9 +311,7 @@ mod tests {
         assert!(s.matrix.commit(&plan, start));
         frame[0] = 0;
         assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
-        assert!(!s
-            .matrix
-            .settled_at_capture(&plan, Duration::from_millis(QUIET_MS)));
+        assert!(!s.matrix.settled_at_capture(&plan));
         assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Detailed, None));
         // A later batch click needs a real sample captured after the
         // previous dispatch, even if the old point is entirely flat.

@@ -25,6 +25,7 @@ pub(crate) struct Plan {
     pub(crate) keyframe: bool,
     pub(crate) tile_count: usize,
     pub(crate) changed_pixels: usize,
+    settled: bool,
     generation: Arc<()>,
     captured_at: Instant,
     serial: u64,
@@ -724,7 +725,9 @@ impl Matrix {
         let tile_count = regions.iter().map(|r| r.tile_ids.len()).sum();
         let base = (!keyframe && tile_count < self.dirty.indices().count())
             .then(|| self.committed.clone());
+        let quiet = std::time::Duration::from_millis(super::QUIET_MS);
         Some(Plan {
+            settled: self.tiles.iter().all(|t| t.timing.settled(now, quiet)),
             pixels,
             base,
             width: self.frame.width,
@@ -740,16 +743,85 @@ impl Matrix {
         })
     }
 
-    /// Evaluate the exact frozen frame, not the time at which encoding
-    /// completed. A newer generation can reuse the same revision number.
-    pub(super) fn settled_at_capture(&self, plan: &Plan, quiet: std::time::Duration) -> bool {
-        !self.needs_keyframe
+    /// Report motion against the frozen frame. A newer generation can
+    /// reuse a revision number. Never infer stability from encoding time.
+    pub(super) fn settled_at_capture(&self, plan: &Plan) -> bool {
+        plan.settled
+            && !self.needs_keyframe
             && Arc::ptr_eq(&self.generation, &plan.generation)
-            && self.revision == plan.revision
-            && self
-                .tiles
-                .iter()
-                .all(|t| t.timing.settled(plan.captured_at, quiet))
+            && (self.revision == plan.revision
+                || (self.revision == plan.revision + 1
+                    && plan.base.is_none()
+                    && self.activity == Activity::Scroll
+                    && self.only_window_mask_changed(plan)))
+    }
+
+    // When a cold stream goes idle macOS can redraw all four rounded
+    // corners together and round RGB elsewhere. Only suppress the motion
+    // hint for that exact pattern. Do not modify revisions or hit evidence.
+    fn only_window_mask_changed(&self, plan: &Plan) -> bool {
+        let (w, h) = (plan.width, plan.height);
+        let pitch = w * 4;
+        let Some(target) = self.target else {
+            return false;
+        };
+        const CORNER: usize = 64; // Upper bound in physical pixels.
+        if w < CORNER * 2
+            || h < CORNER * 2
+            || target
+                .rows()
+                .any(|y| target.line(&plan.pixels, pitch, y) != target.line(&self.latest, pitch, y))
+        {
+            return false;
+        }
+        let mut mask_pixels = 0;
+        for (i, tile) in self.tiles.iter().enumerate() {
+            if tile.revision <= plan.revision {
+                continue;
+            }
+            let area = self.frame.tile(i, self.cols, self.config.tile);
+            for y in area.rows() {
+                let before = area.line(&plan.pixels, pitch, y);
+                let after = area.line(&self.latest, pitch, y);
+                if before == after {
+                    continue;
+                }
+                for (dx, (a, b)) in before
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(after.as_chunks::<4>().0)
+                    .enumerate()
+                {
+                    if a == b {
+                        continue;
+                    }
+                    let alpha = a[3].abs_diff(b[3]);
+                    if (0..3).any(|c| a[c].abs_diff(b[c]) > alpha.max(1)) {
+                        return false;
+                    }
+                    if alpha == 0 {
+                        continue;
+                    }
+                    // A translucent edge must have the same old and new
+                    // alpha at both mirrors. An isolated edit never qualifies.
+                    let x = area.x + dx;
+                    let (mx, my) = (w - 1 - x, h - 1 - y);
+                    if x.min(mx) >= CORNER
+                        || y.min(my) >= CORNER
+                        || a[3].max(b[3]) == 255
+                        || [(mx, y), (x, my)].into_iter().any(|(u, v)| {
+                            let j = (v * w + u) * 4 + 3;
+                            self.latest[j] != b[3] || plan.pixels[j] != a[3]
+                        })
+                    {
+                        return false;
+                    }
+                    mask_pixels += 1;
+                }
+            }
+        }
+        mask_pixels >= 4 * 8
     }
 
     /// Acknowledge only transmitted pixels. Padding may have exposed part of

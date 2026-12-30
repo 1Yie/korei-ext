@@ -988,19 +988,18 @@ impl Watch {
         state: Option<&Samples>,
     ) -> Result<()> {
         let latest = state.map(|s| s.matrix.revision());
-        if let Some(plan) = &self.pending {
-            // wait() can precede the focus query and actual frame selection.
-            // Keep that earlier movement for input guards only. Fallback
-            // screenshots without an immutable stream plan stay conservative.
-            selected.recent_motion |= selected.dynamic || selected.revision != Some(plan.revision);
-            selected.revision = Some(plan.revision);
-            selected.dynamic = selected.timed_out
-                || !state.is_some_and(|s| {
-                    s.matrix
-                        .settled_at_capture(plan, Duration::from_millis(QUIET_MS))
-                });
-        }
-        selected.confirm_surface(captured, current, latest)
+        let Some(plan) = &self.pending else {
+            return selected.confirm_surface(captured, current, latest);
+        };
+        // Validate the real revision even when only the compositor mask
+        // changed. Earlier and later movement both tighten the next press.
+        selected.recent_motion |= selected.revision != Some(plan.revision);
+        selected.revision = Some(plan.revision);
+        selected.confirm_surface(captured, current, latest)?;
+        selected.recent_motion |= selected.dynamic;
+        selected.dynamic =
+            selected.timed_out || !state.is_some_and(|s| s.matrix.settled_at_capture(plan));
+        Ok(())
     }
 }
 
@@ -1190,6 +1189,85 @@ mod tests {
         watch.confirm_pixels(&mut replaced, &win, Some(&win), Some(&state))?;
         assert!(replaced.dynamic && replaced.requires_detail());
         Ok(())
+    }
+
+    #[test]
+    fn a_single_window_mask_repaint_is_not_scroll_motion_or_new_press_evidence() -> Result<()> {
+        let win = WindowInfo::new(Some(89), None, Rect::new(0., 0., 192., 192.));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut watch = test_watch(&win);
+        let mut state = Samples::new(192, 192);
+        let mut pixels = vec![255; 192 * 192 * 4];
+        let offset = |x: usize, y: usize| 4 * (192 * y + x);
+        let center = offset(96, 96);
+        let mut corners = Vec::new();
+        for x in 0..16 {
+            for col in [x, 191 - x] {
+                for row in [15 - x, 176 + x] {
+                    let i = offset(col, row);
+                    pixels[i..i + 4].fill(80);
+                    corners.push(i);
+                }
+            }
+        }
+        let target = spatial::Rect {
+            x: 88,
+            y: 88,
+            width: 16,
+            height: 16,
+        };
+        state.matrix = Matrix::new(192, 192, spatial::Config::default());
+        state.matrix.target(Some(target), Activity::Scroll);
+        assert!(state.matrix.sample(&pixels, 768, None, at(0)));
+        pixels[center] = 128;
+        assert!(state.matrix.sample(&pixels, 768, None, at(10)));
+        let early = state.matrix.plan(at(20), true, None);
+        watch.pending = state.matrix.plan(at(100), true, None);
+        let plan = watch.pending.as_ref().unwrap();
+        let revision = plan.revision;
+        let view = plan.reference();
+        let check = |watch: &Watch, state: &Samples, expected: bool| -> Result<()> {
+            let mut shot = selected(&win, Some(revision));
+            watch.confirm_pixels(&mut shot, &win, Some(&win), Some(state))?;
+            assert_eq!(shot.dynamic, expected);
+            assert!(shot.requires_detail());
+            assert_eq!(shot.revision, Some(revision));
+            Ok(())
+        };
+        pixels[offset(70, 60)] -= 1;
+        for i in corners {
+            pixels[i..i + 4].fill(81);
+        }
+        assert!(state.matrix.sample(&pixels, 768, None, at(1010)));
+        check(&watch, &state, false)?;
+        let mut other = test_watch(&win);
+        other.pending = early;
+        check(&other, &state, true)?;
+        // A real change in the same frame as the mask must still win.
+        for (i, value) in [
+            (center, 129),
+            (offset(51, 75), 252),
+            (offset(0, 15) + 3, 82),
+            (offset(72, 75) + 3, 254),
+        ] {
+            let mut changed = Samples::new(192, 192);
+            changed.matrix = Matrix::new(192, 192, spatial::Config::default());
+            changed.matrix.target(Some(target), Activity::Scroll);
+            assert!(changed.matrix.sample(&plan.pixels, 768, None, at(0)));
+            let mut other = test_watch(&win);
+            other.pending = changed.matrix.plan(at(100), true, None);
+            let mut live = pixels.clone();
+            live[i] = value;
+            assert!(changed.matrix.sample(&live, 768, None, at(1010)));
+            let mut shot = selected(&win, Some(1));
+            other.confirm_pixels(&mut shot, &win, Some(&win), Some(&changed))?;
+            assert!(shot.dynamic && shot.requires_detail());
+        }
+        assert!(state.matrix.commit(plan, at(1020)));
+        assert!(!state.matrix.matches_delivery(&view));
+        assert!(state.matrix.sample(&plan.pixels, 768, None, at(1030)));
+        check(&watch, &state, true)
     }
 
     #[test]
