@@ -39,6 +39,10 @@ const POLL: Duration = Duration::from_millis(33);
 // startup costs. Always wake early on the first usable frame.
 const RESUME: Duration = Duration::from_millis(330);
 const COLD_STARTUP: Duration = Duration::from_millis(850);
+const FIRST_VIEW_STARTUP: Duration = Duration::from_secs(3);
+// The first Complete sample of a newly opened window can lack controls.
+// Only a requested cold view gets extra time for a distinct revision.
+const FIRST_DRAW: Duration = Duration::from_millis(600);
 const DEADLINE: Duration = Duration::from_millis(1800);
 // Only a visibly incomplete response gets extra time. This absolute limit
 // belongs to the original input, even when more steps follow in its batch.
@@ -47,6 +51,15 @@ const MIN_PANEL_TILES: usize = 12;
 // A single changing tile can be a caret or a window-server startup artifact.
 // Retain it for hit checks without paying for a PNG on every such change.
 const MIN_VIEW_TILES: usize = 4;
+
+fn startup_ready_at(first: Instant, lone_view: bool, until: Instant) -> Instant {
+    let earliest = first + POLL * 2;
+    if lone_view {
+        earliest.max((first + FIRST_DRAW).min(until))
+    } else {
+        earliest
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SurfaceFrame {
@@ -452,20 +465,30 @@ impl Watch {
     // Wait for a real pre-input frame. Never backfill a missing baseline
     // with the first image after dispatch. Fail over to window metadata.
     pub(crate) fn prepare(&mut self, stopped: impl Fn() -> bool) -> Result<()> {
-        self.prepare_with_timeout(stopped, COLD_STARTUP)
+        self.prepare_source(stopped, false)
     }
 
     pub(crate) fn prepare_first_view(&mut self, stopped: impl Fn() -> bool) -> Result<()> {
         // In a fresh host process ScreenCaptureKit may spend over a second
         // constructing the first content filter, before it submits a frame.
         // Only a requested initial image gets this cold-start budget.
-        self.prepare_with_timeout(stopped, Duration::from_secs(3))
+        self.prepare_source(stopped, true)
     }
 
-    fn prepare_with_timeout(&mut self, stopped: impl Fn() -> bool, cold: Duration) -> Result<()> {
+    fn prepare_source(&mut self, stopped: impl Fn() -> bool, first_view: bool) -> Result<()> {
         if let Some(source) = &self.source {
+            let cold = if first_view {
+                FIRST_VIEW_STARTUP
+            } else {
+                COLD_STARTUP
+            };
             let until = self.started + if self.resumed { RESUME } else { cold };
             let mut state = source.samples.0.lock().unwrap();
+            let ready_at = |s: &Samples| {
+                s.first.filter(|_| !self.resumed).map(|first| {
+                    startup_ready_at(first, first_view && s.matrix.revision() == 1, until)
+                })
+            };
             // Idle frames are heartbeats, never replacement pixels. If the
             // stream lost its cadence, wait for a fresh sample on resume.
             let missing = |s: &Samples| {
@@ -473,7 +496,7 @@ impl Watch {
                     // Started and the first Complete frame can both precede
                     // the fully composited surface. A second revision alone
                     // is not proof that compositor startup has finished.
-                    || (!self.resumed && s.first.is_some_and(|t| t.elapsed() < POLL * 2))
+                    || ready_at(s).is_some_and(|t| Instant::now() < t)
                     || source.stream.suspended()
                     || !source.worker.current(s)
                     || (self.resumed && !source.stream.fresh())
@@ -489,7 +512,9 @@ impl Watch {
                 if !missing(&state) {
                     break;
                 }
-                let wait = until.saturating_duration_since(Instant::now()).min(POLL);
+                let now = Instant::now();
+                let next = ready_at(&state).filter(|&t| t > now).unwrap_or(until);
+                let wait = next.min(until).saturating_duration_since(now).min(POLL);
                 state = source.samples.1.wait_timeout(state, wait).unwrap().0;
             }
             let missing = missing(&state) || !source.stream.valid();
@@ -1351,6 +1376,18 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_first_view_waits_for_drawing_without_extending_the_grant() {
+        let first = Instant::now();
+        let at = |ms| first + Duration::from_millis(ms);
+        // Identical samples do not establish a new revision. A real redraw
+        // can release the wait immediately after the compositor barrier.
+        assert_eq!(startup_ready_at(first, true, at(3000)), at(600));
+        assert_eq!(startup_ready_at(first, false, at(3000)), at(66));
+        assert_eq!(startup_ready_at(first, true, at(260)), at(260));
+        assert!(startup_ready_at(first, true, at(30)) > at(30));
+    }
+
+    #[test]
     fn a_new_surface_waits_for_its_own_stream_within_the_input_deadline() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
@@ -1898,7 +1935,12 @@ mod tests {
             )
         };
         let mut watch = start(&window)?;
-        watch.prepare(|| false)?;
+        let between = std::env::var_os("HUSK_TEST_IDLE").is_some();
+        if between {
+            watch.prepare_first_view(|| false)?;
+        } else {
+            watch.prepare(|| false)?;
+        }
         assert!(
             watch.source.as_ref().and_then(Source::stats).is_some(),
             "missing a real pre-action frame after {:?}",
@@ -1906,7 +1948,6 @@ mod tests {
         );
         let startup = watch.started.elapsed();
         let first = Arc::downgrade(&watch.source.as_ref().unwrap().samples);
-        let between = std::env::var_os("HUSK_TEST_IDLE").is_some();
         if between {
             // ScreenCaptureKit changes the alpha and color of the entire
             // fixture about a second after startup. Test a *first* view
