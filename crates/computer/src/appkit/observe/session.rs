@@ -51,7 +51,7 @@ impl Session {
         let mut slot = self.0.lock().unwrap();
         if let Some(idle) = &mut slot.idle {
             if let Some((_, plan)) = idle.pending.take_if(|(id, _)| *id == snapshot) {
-                if idle.source.commit(&plan, snapshot, idle.content_pending) {
+                if idle.source.commit(&plan, snapshot) {
                     idle.content_pending = false;
                 }
             }
@@ -325,9 +325,10 @@ impl Watch {
             let Some(mut state) = source.ready_samples() else {
                 return;
             };
-            // Start measuring the gap at the last *delivered* frame. A
-            // queued frame from the end of this action must not be lost.
-            if !self.content_pending {
+            // A read or an unacknowledged proposal cannot become a new
+            // baseline. Only an action with no more feedback can finish
+            // its comparison here. Images advance the grid on ACK.
+            if snapshot.is_none() && state.armed && !self.content_pending {
                 state.epoch = state.last.unwrap();
                 state.grid.reset();
             }

@@ -329,6 +329,28 @@ impl Grid {
         // Keep revision monotonic across action boundaries.
     }
 
+    /// Recompute only the net transition from the accepted view. Preserve
+    /// the latest tile features when a render raced encoding or delivery.
+    pub(super) fn delivered(&mut self, base: Option<&[u8]>, size: [usize; 2]) {
+        self.reset();
+        let Some(base) = base else {
+            return;
+        };
+        let cols = self.cols;
+        let width = cols * SIDE;
+        let height = self.tiles.len() / cols * SIDE;
+        let stride = width * 4;
+        let mut preview = vec![0; stride * height];
+        super::worker::summarize(base, size[0] * 4, size, [width, height], &mut preview);
+        for (i, tile) in self.tiles.iter_mut().enumerate() {
+            let current = tile.previous;
+            let start = (i / cols) * SIDE * stride + (i % cols) * SIDE * 4;
+            *tile = Tile::new(Features::read(&preview[start..], stride));
+            tile.update(current, 0);
+        }
+        self.regions(0);
+    }
+
     #[cfg(test)]
     pub(super) fn revision(&self) -> u64 {
         self.revision

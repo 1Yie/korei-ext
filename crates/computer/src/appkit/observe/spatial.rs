@@ -236,6 +236,15 @@ impl Matrix {
         self.revision
     }
 
+    /// Only the slow path with pixels racing or deferred by delivery
+    /// needs a new thumbnail of the receiver's actual mosaic.
+    pub(super) fn dirty_base(&self) -> Option<&[u8]> {
+        self.dirty
+            .indices()
+            .next()
+            .map(|_| self.committed.as_slice())
+    }
+
     pub(crate) fn pixels(&self) -> Option<Arc<Vec<u8>>> {
         self.sampled_at.map(|_| self.latest.clone())
     }

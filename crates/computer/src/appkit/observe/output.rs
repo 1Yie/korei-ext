@@ -393,7 +393,7 @@ impl Watch {
     pub(super) fn acknowledge(&mut self) -> Result<()> {
         let source = self.source.as_ref().unwrap();
         ensure!(
-            source.commit(&self.pending.take().unwrap(), 1, false),
+            source.commit(&self.pending.take().unwrap(), 1),
             "invalidated test frame"
         );
         Ok(())
@@ -401,17 +401,11 @@ impl Watch {
 }
 
 impl Source {
-    pub(super) fn commit(&self, plan: &Plan, snapshot: u64, pending_response: bool) -> bool {
+    pub(super) fn commit(&self, plan: &Plan, snapshot: u64) -> bool {
         let Some(mut state) = self.ready_samples() else {
             return false;
         };
-        let accepted = state.matrix.commit(plan, Instant::now());
-        state.delivered = accepted;
-        state.delivered_snapshot = accepted.then_some(snapshot);
-        if accepted && pending_response && state.matrix.revision() == plan.revision {
-            state.epoch = state.last.unwrap_or_else(stream::now);
-            state.grid.reset();
-        }
+        let accepted = state.commit(plan, snapshot);
         drop(state);
         self.worker.reschedule();
         accepted
@@ -419,6 +413,17 @@ impl Source {
 }
 
 impl Samples {
+    fn commit(&mut self, plan: &Plan, snapshot: u64) -> bool {
+        let accepted = self.matrix.commit(plan, Instant::now());
+        self.delivered = accepted;
+        self.delivered_snapshot = accepted.then_some(snapshot);
+        if accepted {
+            self.epoch = self.last.unwrap_or_else(stream::now);
+            self.grid.delivered(self.matrix.dirty_base(), self.size);
+        }
+        accepted
+    }
+
     pub(super) fn target(&mut self, window: &WindowInfo, action: &ActionState) {
         self.target = action.bounds.and_then(|r| physical(window, self.size, r));
         self.matrix.target(self.target, action.activity);
@@ -455,6 +460,73 @@ fn append_focus(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_racing_frame_is_compared_with_the_acknowledged_document() {
+        // Model a late document, then an idle compositor pass, a new
+        // loading screen or a different document before the first ACK.
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let draw = |phase| {
+            let mut bytes = Vec::with_capacity(128 * 96 * 4);
+            for y in 0..96 {
+                let v = match phase {
+                    0 => 100,
+                    1 | 2 if y % 6 == 0 => 20 + phase,
+                    1 | 2 => 210 + phase,
+                    3 => 255,
+                    _ if y % 5 == 0 => 40,
+                    _ => 140,
+                };
+                for _ in 0..128 {
+                    bytes.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            bytes
+        };
+        for phase in [2, 3, 4] {
+            let mut state = Samples::new(128, 96);
+            state.size = [128, 96];
+            state.matrix = Matrix::new(128, 96, spatial::Config::default());
+            let sample = |state: &mut Samples, phase, ms| {
+                let bytes = draw(phase);
+                assert!(state.matrix.sample(&bytes, 512, None, at(ms)));
+                state.grid.sample(&bytes, 512, ms);
+            };
+            sample(&mut state, 0, 0);
+            let base = state.matrix.plan(at(0), true, None).unwrap();
+            assert!(state.commit(&base, 1));
+            state.arm(stream::now());
+            sample(&mut state, 1, 100);
+            let ready = state.grid.status(300);
+            assert!(ready.response_ready(300, false) && view_changed(ready));
+            let doc = state.matrix.plan(at(300), true, None).unwrap();
+            sample(&mut state, phase, 400);
+            assert!(state.matrix.revision() > doc.revision);
+            assert!(state.commit(&doc, 2));
+            let status = state.grid.status(300);
+            assert_eq!(state.delivered_snapshot, Some(2));
+            // Even a one-level difference remains visible to input guards.
+            assert!(state.matrix.pending_at(Rect {
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4
+            }));
+            match phase {
+                2 => {
+                    assert!(!state.matrix.significant_dirty());
+                    assert!(!view_changed(status), "{status:?}");
+                }
+                3 => assert!(status.placeholder(), "{status:?}"),
+                _ => {
+                    assert!(view_changed(status));
+                    assert!(status.response_ready(300, false), "{status:?}");
+                    assert!(state.matrix.response_ready(at(800)));
+                }
+            }
+        }
+    }
 
     // Replay only synthetic AppKit views. This exercises the real preview,
     // diff, selection and PNG paths even on a locked test machine.
