@@ -52,7 +52,6 @@ fn drag_plan(duration_ms: Option<u64>) -> (u32, Duration) {
 const FOCUS_SETTLE: Duration = Duration::from_millis(25);
 const CLICK_DOWN_MS: u64 = 15;
 const DOUBLE_CLICK_GAP_MS: u64 = 60;
-const FOCUS_RELEASE_DELAY: Duration = Duration::from_millis(80);
 
 const SKYLIGHT_PATH: &CStr = c"/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight";
 const APP_SERVICES_PATH: &CStr =
@@ -864,10 +863,6 @@ pub(super) fn click(
         |event| sink.post(&event),
         thread::sleep,
     )?;
-    // Let asynchronous renderers consume the final mouse-up before observation.
-    if sink.window.is_some() {
-        thread::sleep(FOCUS_RELEASE_DELAY);
-    }
     Ok(())
 }
 
@@ -942,20 +937,23 @@ pub(crate) fn drag(
             sink.mouse(kind, point, MouseButton::Left, clicks)
         },
     )?;
-    if sink.window.is_some() {
-        thread::sleep(FOCUS_RELEASE_DELAY);
-    }
     Ok(())
 }
 
 /// Emit a background pointer move targeted at a specific window without
 /// moving the user's real cursor or stealing focus.
-pub(crate) fn hover(app: &computer_use::AppInfo, window: &WindowInfo, point: Point) -> Result<()> {
+pub(crate) fn hover(
+    app: &computer_use::AppInfo,
+    window: &WindowInfo,
+    point: Point,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let sink = Sink::new(InputTarget {
         app,
         window: Some(window),
         delivery: Delivery::Background,
     })?;
+    check()?;
     sink.mouse(CGEventType::MouseMoved, point, MouseButton::Left, 0)
 }
 

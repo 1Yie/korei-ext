@@ -89,11 +89,12 @@ impl MacBackend {
     }
 
     fn check_external(&self, _pid: u32) -> Result<()> {
+        self.dispatch.check()?;
         #[cfg(target_os = "macos")]
         if let Some(expected) = self.expected {
             verify_global(expected, _pid, crate::appkit::foreground_window(expected.0))?;
         }
-        self.dispatch.check()
+        Ok(())
     }
 
     fn last_capture(&self) -> Option<Capture> {

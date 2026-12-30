@@ -12,6 +12,9 @@ use std::time::Duration;
 pub(super) struct GlobalGuard {
     desktop: Arc<dyn DesktopBackend>,
     window: Option<(u32, u64)>,
+    // Some desktop backends cannot carry a claim into native dispatch.
+    // Recheck it here for each mutating step on those backends.
+    fallback: Option<agent_computer::ui::DispatchGuard>,
     clicked: Option<[i32; 2]>,
 }
 
@@ -43,10 +46,14 @@ impl GlobalGuard {
         } else {
             None
         };
-        let desktop = desktop.bind_global(window, guard).unwrap_or(desktop);
+        let (desktop, fallback) = match desktop.bind_global(window, guard.clone()) {
+            Some(bound) => (bound, None),
+            None => (desktop, Some(guard)),
+        };
         Ok(Self {
             desktop,
             window,
+            fallback,
             clicked: None,
         })
     }
@@ -79,6 +86,11 @@ impl GlobalGuard {
         let cancelled = || ToolError::Failed(format!("{action} cancelled by user"));
         if stopped() {
             return Err(cancelled());
+        }
+        if !matches!(action, "wait" | "cursor_position") {
+            if let Some(guard) = &self.fallback {
+                guard.check().map_err(fail)?;
+            }
         }
         self.check_window().await?;
         validate_points(self.desktop.as_ref(), step)?;

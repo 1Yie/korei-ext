@@ -61,15 +61,20 @@ pub struct DispatchGuard {
 
 impl DispatchGuard {
     pub fn check(&self) -> Result<()> {
-        if self
-            .cancel
-            .as_ref()
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-        {
-            bail!("desktop control stopped");
-        }
+        let active = || {
+            anyhow::ensure!(
+                !self
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)),
+                "desktop control stopped"
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        active()?;
         if let Some(host) = &self.feedback {
             host.check_input()?;
+            active()?;
         }
         Ok(())
     }

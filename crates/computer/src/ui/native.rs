@@ -1515,6 +1515,8 @@ impl Native {
                             }
                         })
                     } else {
+                        #[cfg(target_os = "macos")]
+                        let press = matches!(action, Action::Click(..) | Action::Drag(..));
                         run_app_action(
                             c.take().unwrap(),
                             &mut b,
@@ -1536,6 +1538,13 @@ impl Native {
                             #[cfg(target_os = "macos")]
                             if let Some(watch) = report.window_before.as_ref().and_then(|base| base.watch.as_ref()) {
                                 watch.dispatched();
+                            }
+                            // Count frames received during the renderer's release
+                            // delay as post-input evidence. Keep the delay off the
+                            // AppKit thread and never fail an already sent press.
+                            #[cfg(target_os = "macos")]
+                            if press && delivery == "pointer" {
+                                let _ = sleep_blocking(80, &lifetime, cancel.as_ref(), "mouse release");
                             }
                             // The backend has accepted the input. A late observation
                             // failure cannot undo delivery or justify a second click.
@@ -2094,7 +2103,9 @@ fn run_app_action(
                     #[cfg(target_os = "macos")]
                     {
                         crate::macos::input_access()?;
-                        crate::appkit::hover(&state.app, &b_window, point)?;
+                        crate::appkit::hover(&state.app, &b_window, point, || {
+                            c.backend().check_running()
+                        })?;
                     }
                     #[cfg(not(target_os = "macos"))]
                     {

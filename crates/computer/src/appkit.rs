@@ -140,10 +140,23 @@ impl GuiBackend {
             || self.lifetime.as_ref().is_some_and(|tx| tx.is_closed())
     }
 
-    pub(crate) fn check_running(&self) -> Result<()> {
+    fn check_authorization(&self) -> Result<()> {
         if self.stopped() {
             return Err(Error::Platform("desktop control stopped".into()));
         }
+        self.dispatch
+            .check()
+            .map_err(|e| Error::Platform(e.to_string()))
+    }
+
+    // A managed lease may require a round trip to the session owner. Check
+    // the foreground, keyboard destination and local stop after that trip.
+    pub(crate) fn check_running(&self) -> Result<()> {
+        self.check_authorization()?;
+        self.check_target()
+    }
+
+    fn check_target(&self) -> Result<()> {
         if let Some(expected) = self.foreground {
             crate::macos::verify_global(expected, expected.0, foreground_window(expected.0))
                 .map_err(|e| Error::Platform(e.to_string()))?;
@@ -151,9 +164,6 @@ impl GuiBackend {
         if let Some(target) = self.background {
             target.check().map_err(|e| Error::Platform(e.to_string()))?;
         }
-        self.dispatch
-            .check()
-            .map_err(|e| Error::Platform(e.to_string()))?;
         if self.stopped() {
             return Err(Error::Platform("desktop control stopped".into()));
         }
@@ -485,9 +495,10 @@ impl Backend for GuiBackend {
         // Match the native UTF-16 event size. A Tab/Return can change focus,
         // so check it again before sending any following text.
         type_chunks(text, |chunk| {
+            self.check_authorization()?;
             target.check_focus()?;
             target.check_visual_focus(*self.expected_focus.lock().unwrap())?;
-            self.check_running()?;
+            self.check_target()?;
             self.native
                 .type_text(target.input, chunk)
                 .map_err(keyboard_error)
@@ -501,6 +512,7 @@ impl Backend for GuiBackend {
             && matches!(chord.key, computer_use::keys::Key::Char(_));
         // Chromium already holds a verified key-window lease for this step.
         let target = pointer::keyboard_target(&self.focus, t)?;
+        self.check_authorization()?;
         target.check_focus()?;
         let expected = *self.expected_focus.lock().unwrap();
         if target.input.window.is_some()
@@ -511,7 +523,7 @@ impl Backend for GuiBackend {
         } else {
             target.check_visual_focus(expected)?;
         }
-        self.check_running()?;
+        self.check_target()?;
         let result = self
             .native
             .press_key(target.input, chord)
