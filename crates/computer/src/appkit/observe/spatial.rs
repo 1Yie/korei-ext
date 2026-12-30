@@ -654,6 +654,15 @@ impl Matrix {
         })
     }
 
+    fn remember_target_regions(&mut self, regions: Option<Vec<Region>>) {
+        self.prepared = Some(Prepared {
+            revision: self.revision,
+            ready: self.ready.clone(),
+            context: self.target,
+            regions,
+        });
+    }
+
     /// Called on readiness transitions by the stream worker. No crop,
     /// encoding, publication or acknowledgement occurs here.
     pub(super) fn prepare_regions(&mut self, now: Instant) {
@@ -662,12 +671,7 @@ impl Matrix {
             return;
         }
         if !self.prepared_for(self.target) {
-            self.prepared = Some(Prepared {
-                revision: self.revision,
-                ready: self.ready.clone(),
-                context: self.target,
-                regions: Some(self.merge(self.target)),
-            });
+            self.remember_target_regions(Some(self.merge(self.target)));
         }
     }
 
@@ -688,6 +692,12 @@ impl Matrix {
             let prepared = if self.prepared_for(context) {
                 self.prepared.as_mut().and_then(|p| p.regions.take())
             } else {
+                // The consumer may acquire the lock at the deadline before
+                // the worker. Leave the same consumed signature in either
+                // order, without evicting a different target's geometry.
+                if context == self.target {
+                    self.remember_target_regions(None);
+                }
                 None
             };
             regions = prepared.unwrap_or_else(|| self.merge(context));

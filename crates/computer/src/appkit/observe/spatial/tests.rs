@@ -664,6 +664,36 @@ fn session_89_an_earlier_background_tile_cannot_release_a_pending_scroll() {
 }
 
 #[test]
+fn a_late_worker_does_not_merge_the_plan_already_being_encoded() {
+    let mut s = Fixture::new(640, 480, Config::default());
+    let base = s.matrix.plan(s.at(1), true, None).unwrap();
+    assert!(s.matrix.commit(&base, s.at(2)));
+    let area = rect(40, 50, 12, 12);
+    s.paint(area, 255);
+    s.sample(10, Some(&[area]));
+
+    // The consumer and deadline worker can wake in either order.
+    let first = s.plan(80);
+    assert!(!first.keyframe);
+    s.matrix.prepare_regions(s.at(81));
+    assert!(s.matrix.prepared_for(None));
+    assert!(s.matrix.prepared.as_ref().unwrap().regions.is_none());
+    // A dropped encoder may retry. The signature must not consume pixels
+    // or prevent a subsequent revision from being prepared.
+    drop(first);
+    let retry = s.plan(82);
+    assert_eq!(retry.changed_pixels, area.area());
+    s.paint(area, 80);
+    s.sample(90, Some(&[area]));
+    s.matrix.prepare_regions(s.at(160));
+    assert!(s.matrix.prepared.as_ref().unwrap().regions.is_some());
+    assert!(s.matrix.commit(&retry, s.at(161)));
+    let latest = s.plan(162);
+    assert_eq!(latest.changed_pixels, area.area());
+    assert_ne!(latest.revision, retry.revision);
+}
+
+#[test]
 fn prepared_regions_are_geometry_only_and_expire_on_change_or_commit() {
     let mut s = Fixture::new(640, 480, Config::default());
     let base = s.matrix.plan(s.at(1), true, None).unwrap();
