@@ -2804,7 +2804,8 @@ pub(crate) mod targeting_tests {
         let backend = Native::default();
         let mut image = backend.screenshot(&app, Some(original)).await?;
         let trigger = std::env::var("HUSK_TEST_TRIGGER")?;
-        for (x, pages) in [(500, 0.7), (500, 0.7), (600, 0.8)] {
+        let indicator = std::env::var_os("HUSK_TEST_SCROLL_INDICATOR").is_some();
+        for (x, pages, blue) in [(500, 0.7, false), (500, 0.7, true), (600, 0.8, false)] {
             let at = Location::Pixel([x, 400]);
             let request = Request {
                 app: app.clone(),
@@ -2839,6 +2840,17 @@ pub(crate) mod targeting_tests {
             assert_eq!(next.window_id, Some(original));
             assert_ne!(next.snapshot_id, image.snapshot_id);
             assert!(next.png != image.png);
+            if indicator {
+                // The top-left status mark also changes the PNG. Only the
+                // viewport itself alternates green, blue and green here.
+                let frame = image::load_from_memory(&next.png)?.into_rgb8();
+                let [r, g, b] = frame.get_pixel(frame.width() / 2, frame.height() * 3 / 4).0;
+                let (body, other) = if blue { (b, g) } else { (g, b) };
+                assert!(
+                    body.saturating_sub(other.max(r)) > 30,
+                    "expected the updated document below the indicator"
+                );
+            }
             let note = note.unwrap_or_default();
             assert!(note.contains(r#""screen_changed":true"#), "{note}");
             assert!(backend.screen_point(&app, image.snapshot_id, at).is_none());

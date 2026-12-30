@@ -244,6 +244,7 @@ impl Samples {
             self.grid.reset();
             self.action_revision = self.matrix.revision();
             self.matrix.begin_input();
+            self.matrix.rebase_scroll();
         }
         self.last = Some(tick);
         self.first.get_or_insert_with(Instant::now);
@@ -745,22 +746,37 @@ impl Watch {
                 }
                 let progress = self.source.as_ref().and_then(|src| {
                     let mut s = src.ready_samples()?;
+                    if !settling
+                        && self.expect == Expect::Ordinary
+                        && self.feedback.activity == Activity::Scroll
+                    {
+                        let ms = stream::elapsed_ms(s.epoch, stream::now());
+                        let redraw_age = s.grid.scroll_redraw_age(ms);
+                        surface_wake = s.matrix.scroll_deadline().filter(|&at| at > now);
+                        return Some(s.matrix.scroll_ready(now, elapsed, redraw_age));
+                    }
                     let relevant = s.matrix.changed_since(s.action_revision, s.target);
                     let ready = s.matrix.response_ready(now);
                     let event = src.events.focus_changed_since(self.feedback.cursor)
                         || src.events.value_changed_since(self.feedback.cursor)
                         || src.events.invalidated_since(self.feedback.cursor);
                     let activity = s.matrix.changed_since(s.action_revision, None);
-                    Some((
-                        ready && (relevant || (activity && elapsed >= 80)),
-                        event,
-                        s.matrix.recovered_since(s.action_revision),
-                        relevant
-                            && s.target.map_or_else(
-                                || !ready && s.matrix.deadline().is_some(),
-                                |area| s.matrix.needs_context(area),
-                            ),
-                    ))
+                    let due = ready && (relevant || (activity && elapsed >= 80));
+                    let recovered = s.matrix.recovered_since(s.action_revision);
+                    let pending = relevant
+                        && s.target.map_or_else(
+                            || !ready && s.matrix.deadline().is_some(),
+                            |area| s.matrix.needs_context(area),
+                        );
+                    Some(if self.expect == Expect::Response {
+                        status.is_some_and(|s| s.response_ready(elapsed, editor))
+                            && !pending
+                            && (due || event || recovered || elapsed >= 1350)
+                    } else {
+                        due || (event && elapsed >= 80 && !pending)
+                            || (recovered && elapsed >= QUIET_MS && !pending)
+                            || elapsed >= if pending { 1050 } else { 300 }
+                    })
                 });
                 let panel_placeholder = new && status.is_some_and(Status::placeholder);
                 let ready = surface_ready
@@ -774,18 +790,8 @@ impl Watch {
                                     && !s.moving
                                     && s.largest < MIN_VIEW_TILES
                             })
-                    } else if let Some((due, event, recovered, pending)) = progress {
-                        if self.expect == Expect::Response {
-                            status.is_some_and(|s| s.response_ready(elapsed, editor))
-                                && !pending
-                                && (due || event || recovered || elapsed >= 1350)
-                        } else {
-                            due || (event && elapsed >= 80 && !pending)
-                                || (recovered && elapsed >= QUIET_MS && !pending)
-                                || elapsed >= if pending { 1050 } else { 300 }
-                        }
                     } else {
-                        self.expect.ready(elapsed, status)
+                        progress.unwrap_or_else(|| self.expect.ready(elapsed, status))
                     };
                 if ready || now >= until {
                     // The new window is identified and stationary but its
@@ -1582,6 +1588,51 @@ mod tests {
         s.arm(2_000_000);
         s.sample(&pixels, 32, 3_000_000);
         assert!(!s.grid.status(300).changed);
+    }
+
+    #[test]
+    fn a_late_pre_wheel_sample_is_the_origin_not_scroll_evidence() {
+        let mut state = Samples::new(8, 8);
+        let now = Instant::now();
+        state.matrix = Matrix::new(8, 8, spatial::Config::default());
+        assert!(state.matrix.sample(&[255; 256], 32, None, now));
+        state.sample(&[255; 256], 32, 1);
+        state.arm(5);
+        state.matrix.target(
+            Some(spatial::Rect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }),
+            Activity::Scroll,
+        );
+        assert!(state.matrix.sample(&[100; 256], 32, None, now));
+        assert!(state.matrix.scroll_deadline().is_some());
+        state.sample(&[100; 256], 32, 4);
+        assert_eq!(state.matrix.scroll_deadline(), None);
+        assert!(!state
+            .matrix
+            .scroll_ready(now + Duration::from_millis(200), 200, None));
+    }
+
+    #[test]
+    fn a_reverted_redraw_and_small_indicator_do_not_move_the_viewport() {
+        let mut grid = Grid::new(64, 64);
+        let mut surface = vec![255; 64 * 64 * 4];
+        grid.sample(&surface, 256, 0);
+        grid.reset();
+        grid.sample(&vec![0; 64 * 64 * 4], 256, 10);
+        assert_eq!(grid.scroll_redraw_age(160), Some(150));
+        for y in 0..16 {
+            for x in 0..16 {
+                surface[(y * 64 + x) * 4..][..3].fill(0);
+            }
+        }
+        grid.sample(&surface, 256, 200);
+        assert!(grid.status(250).changed);
+        assert!(grid.status(250).recovered);
+        assert_eq!(grid.scroll_redraw_age(400), None);
     }
 
     #[test]

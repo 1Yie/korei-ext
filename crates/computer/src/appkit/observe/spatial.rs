@@ -76,6 +76,16 @@ pub(super) struct CheckedPoint {
     confirmed_at: Instant,
 }
 
+struct ScrollResponse {
+    origin: CheckedPoint,
+    motion: Option<ScrollMotion>,
+}
+
+struct ScrollMotion {
+    first: Instant,
+    due: Instant,
+}
+
 #[derive(Default, Clone, Copy)]
 struct Diff {
     bounds: Rect,
@@ -183,6 +193,8 @@ pub(crate) struct Matrix {
     keyframe_ready: bool,
     activity: Activity,
     target: Option<Rect>,
+    // Only the wheel's 24-point neighbourhood, never an entire frame.
+    scroll: Option<ScrollResponse>,
     recoveries: VecDeque<Recovery>,
 }
 
@@ -218,6 +230,7 @@ impl Matrix {
             keyframe_ready: false,
             activity: Activity::Ordinary,
             target: None,
+            scroll: None,
             recoveries: VecDeque::with_capacity(HISTORY),
         }
     }
@@ -427,6 +440,17 @@ impl Matrix {
     pub(crate) fn target(&mut self, bounds: Option<Rect>, activity: Activity) {
         self.target = bounds.and_then(|b| b.intersection(self.frame));
         self.activity = activity;
+        self.rebase_scroll();
+    }
+
+    pub(super) fn rebase_scroll(&mut self) {
+        self.scroll = match (self.activity, self.target, self.sampled_at) {
+            (Activity::Scroll, Some(area), Some(at)) => Some(ScrollResponse {
+                origin: self.remember_point(area, at),
+                motion: None,
+            }),
+            _ => None,
+        };
     }
 
     pub(crate) fn changed_since(&self, revision: u64, rect: Option<Rect>) -> bool {
@@ -509,6 +533,7 @@ impl Matrix {
         // animation across separate actions. Never move an existing deadline.
         let first_response = self.input_revision == Some(self.revision);
         let next = self.revision + 1;
+        let mut scrolled = false;
         let mut recovered = Recovery {
             revision: next,
             bounds: Rect::default(),
@@ -527,6 +552,17 @@ impl Matrix {
                 .all(|y| area.line(&self.latest, pitch, y) == area.line(bgra, stride, y))
             {
                 continue;
+            }
+            if !scrolled {
+                if let Some(local) = self
+                    .scroll
+                    .as_ref()
+                    .and_then(|s| s.origin.area.intersection(area))
+                {
+                    scrolled = local
+                        .rows()
+                        .any(|y| local.line(&self.latest, pitch, y) != local.line(bgra, stride, y));
+                }
             }
             let latest = Arc::make_mut(&mut self.latest);
             let diff = compare(area, bgra, stride, &self.committed, pitch);
@@ -561,6 +597,9 @@ impl Matrix {
             self.dirty.mark(i, changed);
             self.urgent.mark(i, changed && activity == Activity::Panel);
             self.ready.mark(i, false);
+        }
+        if scrolled {
+            self.update_scroll(now);
         }
         if recovered.pixels > 0 {
             if self.recoveries.len() == HISTORY {
@@ -626,6 +665,78 @@ impl Matrix {
             return false;
         }
         self.keyframe_ready || self.target.is_none_or(|area| !self.needs_context(area))
+    }
+
+    fn update_scroll(&mut self, now: Instant) {
+        let Some(mut scroll) = self.scroll.take() else {
+            return;
+        };
+        // An older mark in the same tile owns its emission deadline. The
+        // wheel clock starts only when the actual neighbourhood changes.
+        scroll.motion =
+            if self.still_matches(&scroll.origin) || !self.pending_at(scroll.origin.area) {
+                None
+            } else {
+                let first = scroll.motion.map_or(now, |m| m.first);
+                let [_, stable, limit] = Activity::Scroll.intervals();
+                let quiet = std::time::Duration::from_millis(super::QUIET_MS);
+                // A redraw can repaint the indicator too. Honor the capture
+                // stability of this revision, without following unrelated later
+                // motion or extending the scroll burst's maximum deadline.
+                let repeated = self
+                    .tiles
+                    .iter()
+                    .any(|t| t.revision == self.revision && !t.timing.settled(now + stable, quiet));
+                let due = now + if repeated { stable.max(quiet) } else { stable };
+                Some(ScrollMotion {
+                    first,
+                    due: due.min(first + limit),
+                })
+            };
+        self.scroll = Some(scroll);
+    }
+
+    pub(super) fn scroll_deadline(&self) -> Option<Instant> {
+        Some(self.scroll.as_ref()?.motion.as_ref()?.due)
+    }
+
+    // An indicator or an AX event can precede the first scrolled frame.
+    // Check against the actual pre-wheel pixels as well as the delivered
+    // mosaic. A pre-existing dirty tile or a flash that reverted is neither
+    // sufficient evidence nor a reason to extend the no-change timeout.
+    pub(super) fn scroll_ready(
+        &mut self,
+        now: Instant,
+        elapsed: u64,
+        redraw_age: Option<u64>,
+    ) -> bool {
+        let ready = self.ready(now);
+        if let Some(scroll) = self.scroll.as_ref() {
+            if let Some(motion) = &scroll.motion {
+                let origin = &scroll.origin;
+                // Wait for *all* changed pieces under the wheel. The first
+                // tile can mature while another part of the target is moving.
+                return elapsed >= 1050
+                    || (now >= motion.due
+                        && ready
+                        && origin.area.indices(self.cols, self.config.tile).all(|i| {
+                            self.ready.contains(i)
+                                || !self.dirty.contains(i)
+                                || self.tiles[i]
+                                    .diff
+                                    .bounds
+                                    .intersection(origin.area)
+                                    .is_none_or(|area| !self.pending_at(area))
+                        }));
+            }
+        }
+        // A wheel over a blank gutter may move the document without
+        // changing the point. Allow one quiet interval for a late redraw,
+        // without letting unrelated motion park a scroll indefinitely.
+        match redraw_age {
+            Some(age) => (ready && age >= super::QUIET_MS) || elapsed >= 300 + super::QUIET_MS,
+            None => elapsed >= 300,
+        }
     }
 
     // Call after ready(). A newly focused field can differ from the opener.

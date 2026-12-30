@@ -16,7 +16,7 @@ pub(crate) enum Activity {
 }
 
 impl Activity {
-    fn intervals(self) -> [Duration; 3] {
+    pub(super) fn intervals(self) -> [Duration; 3] {
         match self {
             Self::Target => [16, 16, 50],
             Self::Panel => [0, 0, 0],

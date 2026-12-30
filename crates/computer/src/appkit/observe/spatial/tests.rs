@@ -664,6 +664,107 @@ fn session_89_an_earlier_background_tile_cannot_release_a_pending_scroll() {
 }
 
 #[test]
+fn scroll_waits_for_the_viewport_after_an_early_indicator() {
+    let mut s = Fixture::new(512, 128, Config::default());
+    let viewport = rect(15, 16, 16, 16);
+    s.matrix.begin_input();
+    s.matrix.target(Some(viewport), Activity::Scroll);
+    s.paint(rect(400, 0, 48, 24), 42);
+    // Even changes in the same tile can span an unchanged target.
+    s.paint(rect(0, 16, 4, 16), 42);
+    s.paint(rect(40, 16, 4, 16), 42);
+    s.sample(12, None);
+    assert!(s.matrix.response_ready(s.at(100)));
+    assert!(!s.matrix.scroll_ready(s.at(100), 100, None));
+    s.paint(viewport, 224);
+    s.sample(149, None);
+    assert!(!s.matrix.scroll_ready(s.at(228), 228, Some(79)));
+    // This redraw touched the previously changing tile too. Its capture
+    // stability requires a full quiet period, bounded by the burst limit.
+    assert_eq!(s.matrix.scroll_deadline(), Some(s.at(299)));
+    assert!(!s.matrix.scroll_ready(s.at(298), 298, Some(149)));
+    assert!(s.matrix.scroll_ready(s.at(299), 299, Some(150)));
+    assert!(s.plan(299).settled);
+}
+
+#[test]
+fn scroll_does_not_wait_on_a_separate_indicator_or_starve_during_a_burst() {
+    let mut s = Fixture::new(512, 128, Config::default());
+    let viewport = rect(12, 8, 24, 20);
+    s.matrix.begin_input();
+    s.matrix.target(Some(viewport), Activity::Scroll);
+    s.paint(rect(400, 0, 48, 24), 42);
+    s.sample(10, None);
+    assert!(!s.matrix.scroll_ready(s.at(100), 100, None));
+    s.paint(viewport, 128);
+    s.sample(140, None);
+    s.paint(rect(400, 0, 48, 24), 20);
+    s.sample(210, None);
+    assert_eq!(s.matrix.scroll_deadline(), Some(s.at(220)));
+    assert!(s.matrix.scroll_ready(s.at(220), 220, Some(80)));
+
+    for ms in (230..=290).step_by(10) {
+        s.paint(viewport, (ms - 200) as u8);
+        s.sample(ms, None);
+        assert_eq!(s.matrix.scroll_deadline(), Some(s.at(290)));
+        assert_eq!(s.matrix.scroll_ready(s.at(ms), ms, Some(0)), ms == 290);
+    }
+    assert!(!s.plan(290).settled);
+}
+
+#[test]
+fn scroll_does_not_release_half_of_a_late_target() {
+    let mut s = Fixture::new(320, 128, Config::default());
+    let viewport = rect(52, 8, 24, 20);
+    s.matrix.begin_input();
+    s.matrix.target(Some(viewport), Activity::Scroll);
+    s.paint(rect(52, 8, 12, 20), 45);
+    s.sample(220, None);
+    s.paint(rect(64, 8, 12, 20), 80);
+    s.sample(290, None);
+    assert!(s.matrix.response_ready(s.at(300)));
+    assert!(!s.matrix.scroll_ready(s.at(300), 300, Some(150)));
+    assert!(!s.matrix.scroll_ready(s.at(369), 369, Some(219)));
+    s.paint(rect(255, 8, 4, 4), 99);
+    s.sample(370, None);
+    assert!(s.matrix.scroll_ready(s.at(370), 370, Some(220)));
+    assert_eq!(s.plan(370).changed_pixels, viewport.area());
+}
+
+#[test]
+fn a_previous_scroll_or_reverted_flash_cannot_release_the_next_one() {
+    let mut s = Fixture::new(256, 128, Config::default());
+    let viewport = rect(8, 8, 16, 16);
+    s.paint(viewport, 100);
+    s.sample(10, None);
+    s.matrix.begin_input();
+    s.matrix.target(Some(viewport), Activity::Scroll);
+    s.paint(rect(36, 8, 8, 8), 42);
+    s.sample(25, None);
+    assert!(!s.matrix.scroll_ready(s.at(115), 100, None));
+    s.paint(viewport, 220);
+    s.sample(125, None);
+    s.paint(viewport, 100);
+    s.sample(140, None);
+    assert!(!s.matrix.scroll_ready(s.at(240), 225, None));
+    assert!(s.matrix.scroll_ready(s.at(315), 300, None));
+}
+
+#[test]
+fn a_scroll_over_a_gutter_uses_a_settled_redraw_or_a_bounded_wait() {
+    let mut s = Fixture::new(512, 128, Config::default());
+    s.matrix.begin_input();
+    s.matrix.target(Some(rect(0, 0, 24, 24)), Activity::Scroll);
+    assert!(!s.matrix.scroll_ready(s.at(299), 299, None));
+    assert!(s.matrix.scroll_ready(s.at(300), 300, None));
+    s.paint(rect(64, 0, 448, 128), 128);
+    s.sample(310, None);
+    assert!(!s.matrix.scroll_ready(s.at(410), 410, Some(100)));
+    assert!(s.matrix.scroll_ready(s.at(460), 460, Some(150)));
+    assert!(s.matrix.scroll_ready(s.at(490), 490, Some(10)));
+}
+
+#[test]
 fn a_late_worker_does_not_merge_the_plan_already_being_encoded() {
     let mut s = Fixture::new(640, 480, Config::default());
     let base = s.matrix.plan(s.at(1), true, None).unwrap();

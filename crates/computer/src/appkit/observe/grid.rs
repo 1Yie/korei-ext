@@ -405,6 +405,22 @@ impl Grid {
             .is_some()
     }
 
+    fn redraw_threshold(&self) -> usize {
+        (self.tiles.len() / 48).max(8)
+    }
+
+    /// A gutter can stay still during a large scroll. Require the broad
+    /// change to still be present, not just a timestamp from a reversion.
+    pub(super) fn scroll_redraw_age(&self, elapsed_ms: u64) -> Option<u64> {
+        if self.largest < self.redraw_threshold()
+            && !self.presentation.content
+            && !self.presentation.blank
+        {
+            return None;
+        }
+        Some(elapsed_ms.saturating_sub(self.presentation.changed_at?))
+    }
+
     pub(super) fn status(&self, elapsed_ms: u64) -> Status {
         Status {
             changed: self.largest > 0,
@@ -567,7 +583,7 @@ impl Grid {
         // Ignore a small spinner, focus ring or caret even on a large
         // uniform fill. Text or controls distributed across the changed
         // surface can settle independently of such animation.
-        let threshold = (self.tiles.len() / 48).max(8);
+        let threshold = self.redraw_threshold();
         // A single rectangular border crossing many rows and columns
         // cannot substitute for detail inside the viewport.
         let content = textured >= threshold && rows.iter().filter(|&&n| n >= 3).count() >= 3;
