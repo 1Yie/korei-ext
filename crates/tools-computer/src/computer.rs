@@ -477,6 +477,10 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
     let mut window_id = None;
     let mut window_before = None;
     let mut mutated = false;
+    let dispatch = agent_computer::ui::DispatchGuard {
+        cancel: ctx.cancel_flag(),
+        feedback: feedback.clone(),
+    };
     if application {
         let backend = ctx.ui_backend()?;
         let (app_name, requests, ends) = match build_app_plan(&parsed)? {
@@ -490,7 +494,7 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
                 {
                     return Err(ToolError::Failed("launch cancelled by user".into()));
                 }
-                let launch = backend.launch(&name).await;
+                let launch = backend.launch_guarded(&name, dispatch).await;
                 if let Some(f) = &feedback {
                     f.after(0, launch.is_ok());
                 }
@@ -596,7 +600,7 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
             normalized_action(&steps[0].action)
         );
     } else {
-        let mut guard = guard::GlobalGuard::prepare(ctx.desktop()?, &steps).await?;
+        let mut guard = guard::GlobalGuard::prepare(ctx.desktop()?, &steps, dispatch).await?;
         for (idx, step) in steps.iter().enumerate() {
             let run = async {
                 if let Some(f) = &feedback {
@@ -651,14 +655,15 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
             // Older tool instructions made models attach "screenshot" to
             // every actions[] call. Under an ongoing grant, let the existing
             // window watch choose the evidence. Keep the explicit review,
-            // one-shot, single-action and interrupted recovery paths intact.
+            // one-shot and single-action paths intact. An interruption
+            // uses exactly the same content readiness and delta selection.
             if observe.live_batch(
                 is_batch,
                 feedback.as_ref().is_some_and(|f| f.automatic_observation()),
                 window_before
                     .as_ref()
                     .is_some_and(|w| w.observing_screenshot()),
-                failure.is_none(),
+                failure.is_none() || observe_failure,
             ) {
                 auto = Some(AutoOutput::Changes);
                 observe = ObserveMode::Auto;
@@ -682,7 +687,7 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
                         Some(AutoOutput::Changes | AutoOutput::Image),
                         Some(before),
                         Some(original),
-                    ) if !observe_failure && before.observing_screenshot() => {
+                    ) if before.observing_screenshot() => {
                         if !before.visual_change(original).await.map_err(fail)? {
                             let note = before.feedback().await.map_err(fail)?;
                             before.finish_observation();
@@ -891,13 +896,13 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
 async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
     step: &ActionStep,
     ctx: &Arc<C>,
+    desktop: &dyn agent_computer::DesktopBackend,
 ) -> Result<(String, bool, Option<u64>), ToolError> {
     let action = normalized_action(&step.action);
     // Every action goes through the desktop backend, `wait` included: on a
     // host with no desktop a wait is still a lie ("I waited for the screen").
     let out = match action.as_str() {
         "left_click" | "right_click" | "middle_click" => {
-            let desktop = ctx.desktop()?;
             let at = need_coordinate(step, &action)?;
             let button = match action.as_str() {
                 "left_click" => agent_computer::MouseButton::Left,
@@ -912,7 +917,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "double_click" => {
-            let desktop = ctx.desktop()?;
             let at = need_coordinate(step, &action)?;
             desktop.double_click(at).await.map_err(fail)?;
             (
@@ -922,7 +926,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "mouse_move" => {
-            let desktop = ctx.desktop()?;
             let at = need_coordinate(step, &action)?;
             desktop.move_to(at).await.map_err(fail)?;
             (
@@ -932,7 +935,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "hover" => {
-            let desktop = ctx.desktop()?;
             let at = need_coordinate(step, &action)?;
             let ms = hover_duration(step.duration_ms)?;
             desktop.move_to(at).await.map_err(fail)?;
@@ -944,7 +946,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "left_click_drag" => {
-            let desktop = ctx.desktop()?;
             let to = need_coordinate(step, &action)?;
             let from = step.start_coordinate.ok_or_else(|| {
                 ToolError::Args(
@@ -968,7 +969,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "type" => {
-            let desktop = ctx.desktop()?;
             let text = need_text(step, &action)?;
             desktop.type_text(text).await.map_err(fail)?;
             (
@@ -978,7 +978,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "key" => {
-            let desktop = ctx.desktop()?;
             let combo = need_text(step, &action)?;
             desktop.key(combo, None).await.map_err(fail)?;
             (
@@ -988,7 +987,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "hold_key" => {
-            let desktop = ctx.desktop()?;
             let combo = need_text(step, &action)?;
             let hold = step.duration_ms.ok_or_else(|| {
                 ToolError::Args("action `hold_key` needs `duration_ms` — how long to hold".into())
@@ -1006,7 +1004,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "scroll" => {
-            let desktop = ctx.desktop()?;
             let dir = match step.scroll_direction.as_deref().map(str::trim) {
                 Some("up") => agent_computer::ScrollDir::Up,
                 Some("down") => agent_computer::ScrollDir::Down,
@@ -1038,7 +1035,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "wait" => {
-            let desktop = ctx.desktop()?;
             let ms = step.duration_ms.ok_or_else(|| {
                 ToolError::Args("action `wait` needs `duration_ms` — milliseconds to pause".into())
             })?;
@@ -1057,7 +1053,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             (format!("waited {ms}ms"), false, None)
         }
         "cursor_position" => {
-            let desktop = ctx.desktop()?;
             let at = desktop.cursor_position().await.map_err(fail)?;
             (
                 format!(
@@ -1069,7 +1064,6 @@ async fn exec_global_step<C: WorkspaceCtx + DesktopCtx>(
             )
         }
         "launch" => {
-            let desktop = ctx.desktop()?;
             let cmd = need_text(step, &action)?;
             desktop.launch_app(cmd).await.map_err(fail)?;
             (format!("Requested launch of `{cmd}`"), true, None)

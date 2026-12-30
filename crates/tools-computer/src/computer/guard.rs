@@ -26,6 +26,7 @@ impl GlobalGuard {
     pub(super) async fn prepare(
         desktop: Arc<dyn DesktopBackend>,
         steps: &[ActionStep],
+        guard: agent_computer::ui::DispatchGuard,
     ) -> Result<Self, ToolError> {
         desktop.check_available().map_err(fail)?;
         for step in steps {
@@ -42,6 +43,7 @@ impl GlobalGuard {
         } else {
             None
         };
+        let desktop = desktop.bind_global(window, guard).unwrap_or(desktop);
         Ok(Self {
             desktop,
             window,
@@ -100,7 +102,7 @@ impl GlobalGuard {
             "left_click_drag" | "scroll" | "hold_key" | "type" | "hover"
         );
         let (text, mutated, delay) = tokio::select! {
-            result = exec_global_step(step, ctx) => {
+            result = exec_global_step(step, ctx, self.desktop.as_ref()) => {
                 // Preserve the batch receipt after an attempted action. A
                 // failed foreground or focus check never authorizes capture.
                 *observe_failure = result.is_err();

@@ -110,8 +110,8 @@ impl ImageDelivery {
 }
 impl Drop for ImageDelivery {
     fn drop(&mut self) {
-        if let Some((backend, _)) = self.0.take() {
-            backend.clear();
+        if let Some((backend, id)) = self.0.take() {
+            backend.discard_image(id);
         }
     }
 }
@@ -172,11 +172,48 @@ fn window_description(
         "{window}window of {name:?}, image: {w}x{h}. Use app={name:?} and snapshot_id={id} \
              with computer at window pixel coordinates."
     );
-    if let Some(note) = note {
+    // Carry a single versioned descriptor alongside the human-readable
+    // receipt. The coordinate grid is always the full window, including
+    // for packed crops. Never infer a dependency from prose.
+    let note = note.as_deref().unwrap_or_default();
+    let (first, rest) = note.split_once('\n').unwrap_or((note, ""));
+    let (mut frame, extra) = match serde_json::from_str::<serde_json::Value>(first) {
+        Ok(value) if value.is_object() && value.get("view").is_some() => (value, rest),
+        _ => (serde_json::json!({"view":"full"}), note),
+    };
+    frame["window_frame"] = serde_json::json!(1);
+    frame["app"] = serde_json::json!(name);
+    frame["window_id"] = serde_json::json!(window_id);
+    frame["snapshot_id"] = serde_json::json!(id);
+    frame["grid"] = serde_json::json!(size);
+    info.push('\n');
+    info.push_str(&frame.to_string());
+    if !extra.is_empty() {
         info.push('\n');
-        info.push_str(&note);
+        info.push_str(extra);
     }
     info
+}
+
+#[test]
+fn window_descriptor_preserves_an_automatic_delta_and_its_base() {
+    let delta = serde_json::json!({"base_snapshot_id":3,"view":"delta","changed_regions":[{"context":[0,0,5,5],"image_y":0}]});
+    let text = window_description(
+        "Reader",
+        5,
+        Some(29),
+        [240, 160],
+        Some(29),
+        Some(format!("{delta}\nCrops")),
+    );
+    let mapping: serde_json::Value = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(mapping["window_frame"], 1);
+    assert_eq!(mapping["snapshot_id"], 5);
+    assert_eq!(mapping["window_id"], 29);
+    assert_eq!(mapping["base_snapshot_id"], 3);
+    assert_eq!(mapping["changed_regions"], delta["changed_regions"]);
+    assert_eq!(mapping["grid"], serde_json::json!([240, 160]));
+    assert!(text.ends_with("Crops"));
 }
 
 /// Read an existing native stream for the host's request projection. No
