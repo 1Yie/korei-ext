@@ -79,6 +79,11 @@ pub(crate) enum Expect {
 }
 
 impl Status {
+    fn has_panel(self) -> bool {
+        let [cols, rows] = self.largest_span;
+        !self.backdrop_only && self.largest >= MIN_PANEL_TILES && cols >= 4 && rows >= 3
+    }
+
     fn placeholder(self) -> bool {
         self.backdrop_only || self.presentation.blank
     }
@@ -114,6 +119,25 @@ impl Expect {
             }
     }
 
+    // Idle heartbeats can mask an in-window sheet in a covered window.
+    // Give the stream two quiet windows before probing for it. A new
+    // surface, visible panel or captured transient already has evidence.
+    fn needs_probe(
+        self,
+        gap: Duration,
+        fresh: bool,
+        settling: bool,
+        status: Option<Status>,
+    ) -> bool {
+        if !fresh {
+            return gap >= POLL * 3;
+        }
+        self == Self::Panel
+            && !settling
+            && gap >= Duration::from_millis(2 * QUIET_MS)
+            && status.is_some_and(|s| !s.has_panel() && s.recovered_largest < MIN_PANEL_TILES)
+    }
+
     fn ready(self, elapsed: u64, status: Option<Status>) -> bool {
         if elapsed < QUIET_MS
             || status.is_some_and(|s| s.moving && !(self == Self::Panel && s.largest_stable))
@@ -121,10 +145,7 @@ impl Expect {
             return false;
         }
         match self {
-            Self::Panel => status.is_some_and(|s| {
-                let [cols, rows] = s.largest_span;
-                !s.backdrop_only && s.largest >= MIN_PANEL_TILES && cols >= 4 && rows >= 3
-            }),
+            Self::Panel => status.is_some_and(Status::has_panel),
             Self::Response => status.map_or(elapsed >= 1350, |s| s.response_ready(elapsed, false)),
             Self::Ordinary => elapsed >= 300 || status.is_some_and(|s| s.changed),
         }
@@ -598,6 +619,7 @@ impl Watch {
             }
         }
         let mut previous = None;
+        let mut last_probe = self.started;
         let mut checked_focus = None;
         let mut editor = false;
         let mut since = Instant::now();
@@ -642,13 +664,23 @@ impl Watch {
                 if !same {
                     since = now;
                 }
-                if let Some(source) = &self.source {
-                    source.stream.probe(self.expect == Expect::Panel);
-                }
                 let stats = self.source.as_ref().and_then(Source::stats);
                 let status = stats.map(|(s, _, _)| s);
                 let changed_window = id != original;
                 let settling = changed_window || self.transition.restored;
+                if let Some(source) = &self.source {
+                    if self.expect.needs_probe(
+                        now.duration_since(last_probe),
+                        source.stream.fresh(),
+                        settling,
+                        status,
+                    ) {
+                        last_probe = now;
+                        source
+                            .stream
+                            .probe(!settling && self.expect == Expect::Panel);
+                    }
+                }
                 let placeholder = !settling
                     && self.expect == Expect::Response
                     && status.is_some_and(Status::placeholder);
@@ -1213,6 +1245,38 @@ mod tests {
         assert!(surface_settled(since, None, true, at(1650), until));
         assert!(!surface_settled(at(1700), None, false, until, until));
         assert!(!surface_settled(since, Some(at(1700)), true, until, until));
+    }
+
+    #[test]
+    fn panel_waits_use_the_stream_before_falling_back_to_native_probes() {
+        let mut last = 0;
+        let mut probes = 0;
+        let quiet = Status::default();
+        for ms in 0..1000 {
+            let gap = Duration::from_millis(ms - last);
+            assert!(!Expect::Ordinary.needs_probe(gap, true, false, Some(quiet)));
+            assert!(!Expect::Response.needs_probe(gap, true, false, Some(quiet)));
+            if Expect::Panel.needs_probe(gap, true, false, Some(quiet)) {
+                probes += 1;
+                last = ms;
+            }
+        }
+        assert_eq!(probes, 3);
+        let visible = Status {
+            largest: 12,
+            largest_span: [4, 3],
+            ..quiet
+        };
+        let transient = Status {
+            recovered_largest: MIN_PANEL_TILES,
+            ..quiet
+        };
+        for status in [visible, transient] {
+            assert!(!Expect::Panel.needs_probe(DEADLINE, true, false, Some(status)));
+        }
+        assert!(!Expect::Panel.needs_probe(DEADLINE, true, true, Some(quiet)));
+        assert!(Expect::Response.needs_probe(POLL * 3, false, false, Some(quiet)));
+        assert!(!Expect::Response.needs_probe(POLL, false, false, Some(quiet)));
     }
 
     #[test]
