@@ -265,6 +265,19 @@ pub struct UiWindow {
     pub title: Option<String>,
 }
 
+/// The verified input window is still drawing its response. This is a
+/// status-only result, never a capture failure or a new coordinate binding.
+#[derive(Debug)]
+pub struct ContentPending;
+
+impl std::fmt::Display for ContentPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The response is still loading. The input's effect is unconfirmed. Do not replay it or poll with waits and screenshots.")
+    }
+}
+
+impl std::error::Error for ContentPending {}
+
 pub struct WindowImage {
     pub window_id: Option<u64>,
     pub snapshot_id: u64,

@@ -534,10 +534,7 @@ impl Watch {
     }
 
     pub(crate) fn require_content(&self) -> Result<()> {
-        ensure!(
-            !self.content_pending,
-            "content_pending: input outcome unconfirmed. Do not replay the input."
-        );
+        ensure!(!self.content_pending, crate::ui::ContentPending);
         Ok(())
     }
 
@@ -1292,7 +1289,12 @@ mod tests {
     fn pending_content_is_neither_unchanged_nor_confirmed() -> Result<()> {
         let window = WindowInfo::new(None, None, Rect::new(0., 0., 960., 540.));
         let mut watch = test_watch(&window);
+        watch.require_content()?;
         watch.content_pending = true;
+        assert!(watch
+            .require_content()
+            .unwrap_err()
+            .is::<crate::ui::ContentPending>());
         let info = watch.status()?;
         assert_eq!(info["content_pending"], true);
         assert!(info.get("status").is_none());

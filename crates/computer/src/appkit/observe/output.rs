@@ -302,7 +302,7 @@ impl Watch {
         append_scroll_hint(&mut info, self.feedback.activity);
         if self.content_pending {
             info["content_pending"] = json!(true);
-            info["hint"] = json!("The response is still loading. The input's effect is unconfirmed. Do not replay it.");
+            info["hint"] = json!(crate::ui::ContentPending.to_string());
         } else if info["screen_changed"] == false
             && info["focus_changed"] != true
             && info["value_changed"] != true

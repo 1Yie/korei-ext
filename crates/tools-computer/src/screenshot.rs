@@ -288,9 +288,26 @@ pub(crate) async fn capture<C: WorkspaceCtx + DesktopCtx>(
         let backend = ctx.ui_backend()?;
         let (shot, note) = match (window_id, before, observer) {
             (Some(original), Some(before), _) => {
-                backend
+                match backend
                     .screenshot_after_input(name, original, before, check)
                     .await
+                {
+                    // Loading can restart after selection, during encoding.
+                    // Preserve the parked watch for the same request-time
+                    // refresh as an initially pending result. This branch
+                    // must never issue an image, path, or input binding.
+                    Err(e) if e.is::<agent_computer::ui::ContentPending>() => {
+                        permit()?;
+                        return Ok(ToolResult::text(
+                            serde_json::json!({
+                                "content_pending":true,
+                                "hint":agent_computer::ui::ContentPending.to_string()
+                            })
+                            .to_string(),
+                        ));
+                    }
+                    other => other,
+                }
             }
             (_, _, Some(observer)) => backend
                 .observe_window(name, window_id, observer, ctx.cancel_flag())

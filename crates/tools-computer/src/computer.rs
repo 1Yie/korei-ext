@@ -24,9 +24,7 @@ use agent_computer::ui::{
     ScrollAmount,
 };
 use agent_tool::{schema_for, Args, ToolError, ToolResult, ToolSpec};
-use serde_json::json;
-#[cfg(test)]
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Upper bound on `wait` / `hold_key` / `hover` — a model parking the turn for
 /// minutes is a bug, not a strategy.
@@ -801,7 +799,15 @@ pub async fn execute<C: WorkspaceCtx + DesktopCtx>(
             Err(e) => observation_error = Some(e.to_string()),
         }
     }
-    let recovery = if application
+    let pending = application
+        && result.images.is_empty()
+        && observation.as_deref().is_some_and(|text| {
+            text.starts_with('{')
+                && serde_json::from_str::<Value>(text).is_ok_and(|v| v["content_pending"] == true)
+        });
+    let recovery = if pending {
+        Some("The previous snapshot_id is no longer valid. Do not replay completed inputs. Use the latest attached evidence and its new ID when available. While content is pending, do not poll with waits or screenshots.".into())
+    } else if application
         && (observation_error.is_some() || failure.is_some() && (mutated || failed_attempt))
     {
         Some(receipt::app_recovery(failed_attempt, observation.is_some()))
@@ -2651,7 +2657,7 @@ mod tests {
             ) -> anyhow::Result<BatchResult> {
                 assert!(Arc::ptr_eq(&cancel.unwrap(), &self.cancel));
                 let ends = progress.unwrap().ends;
-                let interrupted = matches!(self.case, "panel" | "gone");
+                let interrupted = matches!(self.case, "panel" | "gone" | "late_pending");
                 if interrupted {
                     assert_eq!(ends, [1, 2, 3]);
                     assert!(matches!(requests[0].action, Action::Key(_)));
@@ -2699,6 +2705,9 @@ mod tests {
                 assert_eq!((app, original), ("Editor", 77));
                 check()?;
                 self.calls.lock().unwrap().push("finish");
+                if matches!(self.case, "pending" | "late_pending" | "pending_revoke") {
+                    return Err(agent_computer::ui::ContentPending.into());
+                }
                 if matches!(self.case, "gone" | "batch_error") {
                     anyhow::bail!("Window disappeared before capture");
                 }
@@ -2734,7 +2743,10 @@ mod tests {
             }
             fn check_observe(&self) -> anyhow::Result<()> {
                 let finished = self.calls.lock().unwrap().contains(&"finish");
-                anyhow::ensure!(self.case != "revoke" || !finished, "permission revoked");
+                anyhow::ensure!(
+                    !matches!(self.case, "revoke" | "pending_revoke") || !finished,
+                    "permission revoked"
+                );
                 Ok(())
             }
         }
@@ -2749,6 +2761,9 @@ mod tests {
             "static",
             "panel",
             "gone",
+            "pending",
+            "late_pending",
+            "pending_revoke",
             "batch_error",
         ] {
             let dir = tempfile::tempdir().unwrap();
@@ -2769,7 +2784,7 @@ mod tests {
             let mut args =
                 json!({"app":"Editor","snapshot_id":4,"action":"left_click","element":2});
             match case {
-                "panel" | "gone" => {
+                "panel" | "gone" | "late_pending" => {
                     args = json!({"app":"Editor","snapshot_id":4,"actions":[
                         {"action":"key","text":"Return"},
                         {"action":"wait","duration_ms":100},
@@ -2801,6 +2816,30 @@ mod tests {
                 continue;
             }
             assert_eq!(*watch.calls.lock().unwrap(), ["input", "preview", "finish"]);
+            if matches!(case, "pending" | "late_pending" | "pending_revoke") {
+                assert!(result.images.is_empty() && path.read_dir().unwrap().next().is_none());
+                if case == "pending_revoke" {
+                    assert!(result.content.contains("permission revoked"));
+                    assert!(!result.content.contains("content_pending"));
+                    continue;
+                }
+                let text = if case == "pending" {
+                    result.content.split_once("\n\n").unwrap().1.to_string()
+                } else {
+                    let body: Value = serde_json::from_str(&result.content).unwrap();
+                    assert_eq!(body["status"], "interrupted");
+                    assert_eq!(body["completedSteps"], 1);
+                    assert_eq!(body["steps"][0]["status"], "ok");
+                    assert_eq!(body["steps"][2]["status"], "skipped");
+                    assert!(body["observationError"].is_null());
+                    assert!(!body["next"].as_str().unwrap().contains("screenshot(app)"));
+                    body["observation"].as_str().unwrap().to_owned()
+                };
+                let status: Value = serde_json::from_str(&text).expect("structured pending status");
+                assert_eq!(status["content_pending"], true);
+                assert!(status.get("snapshot_id").is_none());
+                continue;
+            }
             if matches!(case, "panel" | "gone" | "batch_error") {
                 let body: Value = serde_json::from_str(&result.content).unwrap();
                 assert_eq!(body["completedSteps"], 1);
