@@ -51,7 +51,9 @@ impl Session {
         let mut slot = self.0.lock().unwrap();
         if let Some(idle) = &mut slot.idle {
             if let Some((_, plan)) = idle.pending.take_if(|(id, _)| *id == snapshot) {
-                idle.source.commit(&plan, snapshot);
+                if idle.source.commit(&plan, snapshot, idle.content_pending) {
+                    idle.content_pending = false;
+                }
             }
         }
     }
@@ -423,7 +425,10 @@ impl Watch {
             return Ok(None);
         }
         self.window = window.clone();
-        self.incremental = !(repair || replace || self.content_pending);
+        // A pending text receipt did not consume or replace the last
+        // delivered image. Use that base when it is still in the request.
+        // encode() independently rejects changed geometry and stale bases.
+        self.incremental = !(repair || replace);
         let mut selected = Candidate {
             id,
             window: window.clone(),
@@ -444,6 +449,14 @@ impl Watch {
         let Some(state) = self.source.as_ref().and_then(Source::current_samples) else {
             return Ok(None);
         };
+        // A tab can return to a loading state while encoding. Preserve
+        // the old response clock and wait for usable content next time.
+        let elapsed = stream::elapsed_ms(state.epoch, stream::now());
+        if state.grid.status(elapsed).placeholder() {
+            self.content_pending = true;
+            self.pending = None;
+            return Ok(None);
+        }
         // A replacement during encoding must not become a new baseline.
         if state.grid.layout_changed_during_capture()
             || self.pending.as_ref().is_none_or(|p| p.revision != revision)
@@ -452,7 +465,8 @@ impl Watch {
         }
         self.confirm_pixels(&mut selected, &window, live, Some(&state))?;
         drop(state);
-        self.content_pending = false;
+        // The pending response is resolved by the receiver's ACK only.
+        // A discarded proposal must remain eligible for the next read.
         Ok(Some((window, png, size, selected.requires_detail(), info)))
     }
 }

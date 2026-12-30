@@ -5,6 +5,7 @@ use std::{
     ffi::c_void,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::NonNull,
+    sync::{mpsc, Arc, Mutex},
 };
 
 type Frame = unsafe extern "C" fn(
@@ -15,6 +16,7 @@ type Frame = unsafe extern "C" fn(
     u64,
     *const Rect,
     usize,
+    bool,
     bool,
 ) -> bool;
 type Release = unsafe extern "C" fn(*mut c_void);
@@ -42,7 +44,7 @@ unsafe extern "C" {
     fn korei_observer_valid(handle: *mut c_void) -> bool;
     fn korei_observer_suspended(handle: *mut c_void) -> bool;
     fn korei_observer_fresh(handle: *mut c_void) -> bool;
-    fn korei_observer_probe(handle: *mut c_void, awaiting_panel: bool);
+    fn korei_observer_probe(handle: *mut c_void, awaiting_panel: bool, verify_only: bool);
     fn korei_observer_stop(handle: *mut c_void);
 }
 
@@ -57,7 +59,10 @@ pub(super) fn elapsed_ms(start: u64, display: u64) -> u64 {
     unsafe { korei_observer_millis(display.saturating_sub(start)) }
 }
 
-pub(super) struct Stream(NonNull<c_void>);
+// At most one press may wait for a raw cross-check. A late response cannot
+// satisfy another press or retain a buffer after its receiver is dropped.
+type PressWaiter = Arc<Mutex<Option<(u64, mpsc::SyncSender<Sample>)>>>;
+pub(super) struct Stream(NonNull<c_void>, PressWaiter);
 
 // SAFETY: the retained native handle uses atomic cancellation and a serial
 // queue for all stream state. Dropping the handle has no thread affinity.
@@ -80,8 +85,10 @@ impl Stream {
         if pid == 0 || window == 0 || width == 0 || height == 0 {
             return None;
         }
-        let context = Box::into_raw(Box::new(on_frame)).cast();
-        // SAFETY: the bridge accepts ownership of this exact F on success
+        let waiter = PressWaiter::default();
+        let callback = (on_frame, waiter.clone());
+        let context = Box::into_raw(Box::new(callback)).cast();
+        // SAFETY: the bridge accepts ownership of this exact callback pair on success
         // and releases it once all outstanding callbacks have returned.
         let handle = unsafe {
             korei_observer_start(
@@ -99,7 +106,7 @@ impl Stream {
             // SAFETY: startup declined ownership and scheduled no callbacks.
             unsafe { release::<F>(context) };
         }
-        NonNull::new(handle).map(Self)
+        NonNull::new(handle).map(|handle| Self(handle, waiter))
     }
 
     pub(super) fn fresh(&self) -> bool {
@@ -109,7 +116,15 @@ impl Stream {
 
     pub(super) fn probe(&self, awaiting_panel: bool) {
         // SAFETY: the native bridge serializes refresh changes with stop.
-        unsafe { korei_observer_probe(self.0.as_ptr(), awaiting_panel) }
+        unsafe { korei_observer_probe(self.0.as_ptr(), awaiting_panel, false) }
+    }
+
+    pub(super) fn verify_press(&self) -> mpsc::Receiver<Sample> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        *self.1.lock().unwrap() = Some((now(), tx));
+        // SAFETY: as in probe(). Only the waiting caller receives this frame.
+        unsafe { korei_observer_probe(self.0.as_ptr(), true, true) }
+        rx
     }
 
     /// Includes pending startup and the short suspension recovery period.
@@ -196,26 +211,79 @@ unsafe extern "C" fn frame<F: Fn(Sample) -> bool>(
     rects: *const Rect,
     count: usize,
     reset: bool,
+    verify_only: bool,
 ) -> bool {
     // SAFETY: the bridge keeps context, pixels and the stack array of
     // repr(C) dirty rectangles live throughout this callback.
-    let callback = unsafe { &*context.cast::<F>() };
+    let (callback, waiter) = unsafe { &*context.cast::<(F, PressWaiter)>() };
     catch_unwind(AssertUnwindSafe(|| {
-        let dirty = unsafe { std::slice::from_raw_parts(rects, count) }.to_vec();
-        callback(Sample {
+        let dirty = if count == 0 {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(rects, count) }.to_vec()
+        };
+        let sample = Sample {
             surface: unsafe { CFRetain(pixels) },
             size: [width, height],
             tick,
             dirty,
             reset,
-        })
+        };
+        if verify_only {
+            let mut pending = waiter.lock().unwrap();
+            if let Some((_, tx)) = pending.take_if(|(start, _)| tick >= *start) {
+                let _ = tx.try_send(sample);
+            }
+            true
+        } else {
+            callback(sample)
+        }
     }))
     .unwrap_or(false)
 }
 
 unsafe extern "C" fn release<F>(context: *mut c_void) {
-    // SAFETY: this is the unique final release of the Box allocated in start.
-    unsafe { drop(Box::from_raw(context.cast::<F>())) };
+    // SAFETY: unique final release of the callback pair allocated in start().
+    unsafe { drop(Box::from_raw(context.cast::<(F, PressWaiter)>())) };
+}
+
+#[test]
+fn late_verification_does_not_replace_a_stream_frame_or_satisfy_a_later_press() {
+    let waiter = PressWaiter::default();
+    let (tx, rx) = mpsc::sync_channel(1);
+    *waiter.lock().unwrap() = Some((50, tx));
+    let marker = Arc::new(());
+    let sample = tracked_sample(1, marker.clone());
+    let frames = std::cell::Cell::new(0);
+    let receive: &dyn Fn(Sample) -> bool = &|_| {
+        frames.set(frames.get() + 1);
+        true
+    };
+    let mut pair = (receive, waiter);
+    let context = std::ptr::from_mut(&mut pair).cast();
+    let emit = |tick, verify| unsafe {
+        // SAFETY: pair and sample remain alive throughout these synchronous calls.
+        frame::<&dyn Fn(Sample) -> bool>(
+            context,
+            sample.surface,
+            8,
+            8,
+            tick,
+            std::ptr::null(),
+            0,
+            false,
+            verify,
+        )
+    };
+    assert!(emit(49, true));
+    assert!(emit(51, false));
+    assert!(rx.try_recv().is_err());
+    assert!(emit(52, true));
+    assert_eq!(rx.try_recv().unwrap().tick, 52);
+    assert!(emit(53, true));
+    assert_eq!(frames.get(), 1);
+    drop(sample);
+    assert_eq!(Arc::strong_count(&marker), 1);
 }
 
 #[cfg(test)]

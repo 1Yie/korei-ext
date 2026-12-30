@@ -686,6 +686,7 @@ fn prepared_regions_are_geometry_only_and_expire_on_change_or_commit() {
     assert!(!p.keyframe);
     assert_eq!(p.changed_pixels, 12 * 12 + 10 * 8);
     s.matrix.prepare_regions(s.at(172));
+    assert!(s.matrix.prepared.as_ref().unwrap().regions.is_none());
     assert!(s.matrix.commit(&p, s.at(173)));
     assert!(s.matrix.prepared.is_none());
     s.matrix.invalidate();

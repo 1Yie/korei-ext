@@ -5,7 +5,7 @@
 
 typedef struct { size_t x, y, width, height; } Dirty;
 typedef bool (*Frame)(void *, CVPixelBufferRef, size_t, size_t, uint64_t,
-                      const Dirty *, size_t, bool);
+                      const Dirty *, size_t, bool, bool);
 typedef void (*Release)(void *);
 
 uint64_t korei_observer_millis(uint64_t ticks) {
@@ -39,7 +39,7 @@ API_AVAILABLE(macos(12.3))
 }
 - (void)start:(SCWindow *)window fps:(uint32_t)fps;
 - (void)stop;
-- (void)probe:(BOOL)awaitingPanel;
+- (void)probe:(BOOL)awaitingPanel verifyOnly:(BOOL)verifyOnly;
 @end
 
 @implementation KoreiWindowObserver
@@ -48,8 +48,9 @@ API_AVAILABLE(macos(12.3))
 }
 
 // A background stream can be throttled even when its surface is changing.
-// Allow one sample in flight, only on a missing heartbeat.
-- (void)probe:(BOOL)awaitingPanel {
+// Allow one sample in flight when the stream has missed a heartbeat,
+// or when a specific transition or press still needs fresh pixels.
+- (void)probe:(BOOL)awaitingPanel verifyOnly:(BOOL)verifyOnly {
     if (@available(macOS 14.0, *)) {
         uint64_t now = mach_absolute_time();
         // A fully covered window can send idle heartbeats even while a
@@ -68,8 +69,19 @@ API_AVAILABLE(macos(12.3))
                     // frame or cross an input boundary with a new timestamp.
                     if (!error && sample && CMSampleBufferIsValid(sample) && !self->stopped &&
                         !self->suspended && now > self->lastDisplayTime) {
-                        [self sample:sample ticks:now info:nil];
-                        self->latestProbe = now;
+                        if (verifyOnly) {
+                            // A local cross-check must not enter the stream's
+                            // timeline, change dirty hints or advance its clock.
+                            CVPixelBufferRef buffer = CMSampleBufferGetImageBuffer(sample);
+                            if (buffer && CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA &&
+                                CVPixelBufferGetWidth(buffer) == self->width &&
+                                CVPixelBufferGetHeight(buffer) == self->height &&
+                                !self->frame(self->context, buffer, self->width, self->height,
+                                             now, NULL, 0, false, true)) [self stop];
+                        } else {
+                            [self sample:sample ticks:now info:nil];
+                            self->latestProbe = now;
+                        }
                     }
                     if (sample) CFRelease(sample);
                 });
@@ -211,7 +223,7 @@ API_AVAILABLE(macos(12.3))
         }
     }
     scanNext = info == nil;
-    bool keep = !stopped && frame(context, pixels, width, height, ticks, dirty, count, reset);
+    bool keep = !stopped && frame(context, pixels, width, height, ticks, dirty, count, reset, false);
     if (!keep) return [self stop];
     lastDisplayTime = ticks;
     suspended = false;
@@ -276,12 +288,12 @@ bool korei_observer_fresh(void *handle) {
     return false;
 }
 
-void korei_observer_probe(void *handle, bool awaitingPanel) {
+void korei_observer_probe(void *handle, bool awaitingPanel, bool verifyOnly) {
     if (@available(macOS 12.3, *)) {
         KoreiWindowObserver *observer = (__bridge KoreiWindowObserver *)handle;
         const uint64_t heartbeat = atomic_load(&observer->heartbeat);
         if (awaitingPanel || (heartbeat && korei_observer_millis(mach_absolute_time() - heartbeat) >= 2 * observer->interval))
-            dispatch_async(observer->queue, ^{ [observer probe:awaitingPanel]; });
+            dispatch_async(observer->queue, ^{ [observer probe:awaitingPanel verifyOnly:verifyOnly]; });
     }
 }
 

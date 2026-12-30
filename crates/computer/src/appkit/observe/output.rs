@@ -10,7 +10,11 @@ use spatial::Rect;
 type Encoded = (Vec<u8>, [u32; 2], String);
 type Keyframe = (Vec<u8>, [u32; 2], bool);
 
-fn physical(window: &WindowInfo, size: [usize; 2], bounds: computer_use::Rect) -> Option<Rect> {
+pub(super) fn physical(
+    window: &WindowInfo,
+    size: [usize; 2],
+    bounds: computer_use::Rect,
+) -> Option<Rect> {
     let frame = window.frame;
     let b = frame.intersection(&bounds)?;
     let sx = size[0] as f64 / frame.size.width;
@@ -64,37 +68,55 @@ fn needs_full(plan: &Plan) -> bool {
 fn paint(plan: &Plan, info: &mut serde_json::Value) -> Result<Vec<u8>> {
     let (w, h) = packing(plan);
     let mut atlas = RgbaImage::new(w as u32, h as u32);
-    let mut offset = 0;
+    let mut offset = 0usize;
     let mut regions = Vec::with_capacity(plan.regions.len());
     for region in &plan.regions {
         let b = region.context_bounds;
         let at = scaled(plan, b);
-        // SCStream is premultiplied BGRA. Composite transparent corners
-        // over neutral grey so invisible RGB cannot leak into the PNG.
-        let mut crop = RgbaImage::new(b.width as u32, b.height as u32);
-        for (y, line) in crop.as_mut().chunks_exact_mut(4 * b.width).enumerate() {
-            let start = ((b.y + y) * plan.width + b.x) * 4;
-            let row = &plan.pixels[start..start + line.len()];
-            for (out, px) in line
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(row.as_chunks::<4>().0)
-            {
-                let bg = (255 - px[3]) / 2;
-                let channel = |c: u8| c.min(px[3]).saturating_add(bg);
-                *out = [channel(px[2]), channel(px[1]), channel(px[0]), 255];
+        // Write unscaled crops straight into the atlas. In particular,
+        // a full frame must not allocate another window-sized RGBA image.
+        let dest = &mut atlas.as_mut()[offset * w * 4..][..at.height * w * 4];
+        let convert = |output: &mut [u8], stride: usize| {
+            for (y, line) in output.chunks_exact_mut(stride).enumerate() {
+                let start = ((b.y + y) * plan.width + b.x) * 4;
+                let row = &plan.pixels[start..start + b.width * 4];
+                for (out, px) in line
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(row.as_chunks::<4>().0)
+                {
+                    let [blue, green, red, alpha] = *px;
+                    *out = if alpha == 255 {
+                        [red, green, blue, 255]
+                    } else {
+                        // SCStream is premultiplied BGRA. Composite over grey
+                        // so RGB outside transparent corners cannot escape.
+                        let bg = (255 - alpha) / 2;
+                        let channel = |c: u8| c.min(alpha).saturating_add(bg);
+                        [channel(red), channel(green), channel(blue), 255]
+                    };
+                }
             }
-        }
-        if (b.width, b.height) != (at.width, at.height) {
-            crop = imageops::resize(
+        };
+        if (b.width, b.height) == (at.width, at.height) {
+            convert(dest, w * 4);
+        } else {
+            let mut crop = RgbaImage::new(b.width as u32, b.height as u32);
+            convert(crop.as_mut(), b.width * 4);
+            let resized = imageops::resize(
                 &crop,
                 at.width as u32,
                 at.height as u32,
                 imageops::FilterType::Triangle,
             );
+            for (line, row) in dest
+                .chunks_exact_mut(w * 4)
+                .zip(resized.as_raw().chunks_exact(at.width * 4))
+            {
+                line[..row.len()].copy_from_slice(row);
+            }
         }
-        imageops::replace(&mut atlas, &crop, 0, offset);
         let dirty = scaled(plan, region.dirty_bounds);
         if !plan.keyframe || region.changed_pixels > 0 {
             regions.push(json!({
@@ -102,7 +124,7 @@ fn paint(plan: &Plan, info: &mut serde_json::Value) -> Result<Vec<u8>> {
                 "context":[at.x,at.y,at.width,at.height],"image_y":offset,
             }));
         }
-        offset += at.height as i64 + 4;
+        offset += at.height + 4;
     }
     info["grid"] = json!(grid(plan));
     info["changed_regions"] = json!(regions);
@@ -214,69 +236,6 @@ impl Watch {
             [plan.width, plan.height],
         )?;
         Some(super::super::ClickEvidence::Physical(map, plan.reference()))
-    }
-
-    pub(super) fn press_samples(&self) -> Result<Option<MutexGuard<'_, Samples>>> {
-        let state = if let Some(source) = &self.source {
-            let deadline = Instant::now() + POLL * 6;
-            loop {
-                self.grant.check()?;
-                if let Some(state) = source.current_samples() {
-                    if !state.armed || state.after_dispatch() {
-                        break Some(state);
-                    }
-                }
-                if !source.stream.valid() || Instant::now() >= deadline {
-                    break None;
-                }
-                // An idle heartbeat carries no pixels. Request one fresh
-                // sample from the existing grant, without encoding a PNG.
-                source.stream.probe(true);
-                let state = source.samples.0.lock().unwrap();
-                if !source.worker.current(&state)
-                    || !state.after_dispatch()
-                    || source.stream.suspended()
-                {
-                    drop(
-                        source
-                            .samples
-                            .1
-                            .wait_timeout(
-                                state,
-                                deadline.saturating_duration_since(Instant::now()).min(POLL),
-                            )
-                            .unwrap(),
-                    );
-                }
-            }
-        } else {
-            None
-        };
-        Ok(state)
-    }
-
-    pub(crate) fn check_bgra(
-        &self,
-        map: &super::super::patch::PixelMap,
-        view: &Reference,
-        window: &WindowInfo,
-        point: Point,
-        check: super::super::ClickCheck,
-    ) -> Result<()> {
-        self.check_window(window)?;
-        let valid = self
-            .press_samples()?
-            .map(|mut state| state.verify_point(map, view, window, point, check));
-        self.grant.check()?;
-        ensure!(
-            valid.is_some(),
-            "stale_target: no current window frame to verify the press. No input sent."
-        );
-        ensure!(
-            valid == Some(true),
-            "stale_target: the press area changed or lacks visible evidence. No input sent."
-        );
-        Ok(())
     }
 
     pub(crate) fn observed_focus(&self) -> Option<Focus> {
@@ -434,7 +393,7 @@ impl Watch {
     pub(super) fn acknowledge(&mut self) -> Result<()> {
         let source = self.source.as_ref().unwrap();
         ensure!(
-            source.commit(&self.pending.take().unwrap(), 1),
+            source.commit(&self.pending.take().unwrap(), 1, false),
             "invalidated test frame"
         );
         Ok(())
@@ -442,13 +401,17 @@ impl Watch {
 }
 
 impl Source {
-    pub(super) fn commit(&self, plan: &Plan, snapshot: u64) -> bool {
+    pub(super) fn commit(&self, plan: &Plan, snapshot: u64, pending_response: bool) -> bool {
         let Some(mut state) = self.ready_samples() else {
             return false;
         };
         let accepted = state.matrix.commit(plan, Instant::now());
         state.delivered = accepted;
         state.delivered_snapshot = accepted.then_some(snapshot);
+        if accepted && pending_response && state.matrix.revision() == plan.revision {
+            state.epoch = state.last.unwrap_or_else(stream::now);
+            state.grid.reset();
+        }
         drop(state);
         self.worker.reschedule();
         accepted
@@ -456,58 +419,6 @@ impl Source {
 }
 
 impl Samples {
-    fn after_dispatch(&self) -> bool {
-        self.armed && self.last.is_some_and(|tick| tick > self.last_input)
-    }
-
-    fn verify_point(
-        &mut self,
-        map: &super::super::patch::PixelMap,
-        view: &Reference,
-        window: &WindowInfo,
-        point: Point,
-        check: super::super::ClickCheck,
-    ) -> bool {
-        use super::super::ClickCheck;
-        // Fingerprints and exact pixels share the same dispatch boundary.
-        // Detailed covers subsequent drags and non-primary presses too.
-        if (self.armed || check == ClickCheck::Batch) && !self.after_dispatch() {
-            return false;
-        }
-        if !map.covers(window, point, self.size) {
-            return false;
-        }
-        let area = physical(
-            window,
-            self.size,
-            computer_use::Rect::new(point.x - 7., point.y - 7., 14., 14.),
-        );
-        let Some(checked) = area.and_then(|r| self.matrix.checked_point(r)) else {
-            return false;
-        };
-        // Commit identifies the pixels the model actually received. An
-        // interrupted stream must still pass the original binding's local
-        // fingerprints. A later plain click may reuse the same stable
-        // neighbourhood once a post-input frame has actually arrived.
-        let exact = match check {
-            ClickCheck::Direct => self.matrix.stable_reference(view, &checked, None),
-            ClickCheck::Dynamic | ClickCheck::Batch => {
-                self.matrix
-                    .stable_reference(view, &checked, Some(Duration::from_millis(QUIET_MS)))
-            }
-            ClickCheck::Detailed => false,
-        };
-        if !exact
-            && !self.matrix.pixels().is_some_and(|p| {
-                map.matches_bgra(window, point, &p, self.size, check != ClickCheck::Direct)
-            })
-        {
-            return false;
-        }
-        self.checked.push(checked);
-        true
-    }
-
     pub(super) fn target(&mut self, window: &WindowInfo, action: &ActionState) {
         self.target = action.bounds.and_then(|r| physical(window, self.size, r));
         self.matrix.target(self.target, action.activity);
@@ -653,65 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn session_93_dynamic_window_can_have_a_stable_canvas_point() {
-        use crate::appkit::{patch::PixelMap, ClickCheck};
-        let window = WindowInfo::new(
-            Some(93),
-            None,
-            computer_use::Rect::new(-900., 25., 855., 506.),
-        );
-        // The model addresses the scaled full-window PNG, including for a
-        // packed delta. The stream uses 2x pixels on a secondary display.
-        let point = Point::new(-900. + 500. * 855. / 1072., 25. + 380. * 506. / 634.);
-        let mut s = Samples::new(256, 152);
-        s.size = [1710, 1012];
-        s.matrix = Matrix::new(1710, 1012, spatial::Config::default());
-        let mut frame = vec![255; 1710 * 1012 * 4];
-        let start = Instant::now();
-        let quiet = start + Duration::from_millis(250);
-        assert!(s.matrix.sample(&frame, 1710 * 4, None, start));
-        let plan = s.matrix.plan(start, true, None).unwrap();
-        let view = plan.reference();
-        let map = PixelMap::from_bgra(&window, &plan.pixels, s.size).unwrap();
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
-        assert!(s.matrix.commit(&plan, start));
-        frame[0] = 0;
-        assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
-        assert!(!s
-            .matrix
-            .settled_at_capture(&plan, Duration::from_millis(QUIET_MS)));
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Detailed));
-        // A later batch click needs a real sample captured after the
-        // previous dispatch, even if the old point is entirely flat.
-        s.arm(100);
-        s.last = Some(99);
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
-        s.last = Some(105);
-        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
-        s.checked.clear();
-        let mut other = window.clone();
-        other.id = Some(94);
-        assert!(!s.verify_point(&map, &view, &other, point, ClickCheck::Dynamic));
-        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
-        let checked = s.checked.pop().unwrap();
-        assert!(s.matrix.still_matches(&checked));
-        // One physical pixel at this very point changes before dispatch.
-        frame[(606 * 1710 + 797) * 4] = 0;
-        assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
-        assert!(!s.matrix.still_matches(&checked));
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Direct));
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
-        frame[(606 * 1710 + 797) * 4] = 255;
-        assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
-        s.matrix.invalidate();
-        assert!(s.matrix.sample(&frame, 1710 * 4, None, quiet));
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Dynamic));
-    }
-
-    #[test]
     fn only_a_scroll_with_observed_unchanged_pixels_gets_a_hint() {
         for (activity, changed, hinted) in [
             (Activity::Scroll, json!(false), true),
@@ -724,6 +576,83 @@ mod tests {
             assert_eq!(info.get("hint").is_some(), hinted);
             assert_eq!(info["scroll_progress"] == "no_visible_change", hinted);
         }
+    }
+
+    #[test]
+    fn stacked_crops_keep_scaled_pixels_padding_and_transparent_corners_separate() -> Result<()> {
+        for width in [320usize, 2200] {
+            let start = Instant::now();
+            let mut matrix = Matrix::new(width, 160, spatial::Config::default());
+            let mut pixels = vec![255; width * 160 * 4];
+            let areas = [
+                (
+                    Rect {
+                        x: 10,
+                        y: 10,
+                        width: 110,
+                        height: 48,
+                    },
+                    [23, 60, 127, 128],
+                    [190, 123, 86, 255],
+                ),
+                (
+                    Rect {
+                        x: 210,
+                        y: 100,
+                        width: 50,
+                        height: 44,
+                    },
+                    [30, 20, 10, 255],
+                    [10, 20, 30, 255],
+                ),
+            ];
+            for (b, pixel, _) in areas {
+                for y in b.y..b.y + b.height {
+                    for x in b.x..b.x + b.width {
+                        let i = (width * y + x) * 4;
+                        let color = if x < b.x + 10 && y < b.y + 10 {
+                            [12, 100, 255, 0]
+                        } else {
+                            pixel
+                        };
+                        pixels[i..i + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+            assert!(matrix.sample(&pixels, width * 4, None, start));
+            let mut plan = matrix.plan(start, true, None).unwrap();
+            plan.keyframe = false;
+            plan.regions = areas
+                .map(|(area, _, _)| spatial::Region {
+                    dirty_bounds: area,
+                    context_bounds: area,
+                    ..Default::default()
+                })
+                .into();
+            let mut info = json!({});
+            let png = paint(&plan, &mut info)?;
+            let rgba = image::load_from_memory(&png)?.to_rgba8();
+            let mut offset = 0u32;
+            for (i, (area, _, color)) in areas.into_iter().enumerate() {
+                let b = scaled(&plan, area);
+                let region = &info["changed_regions"][i];
+                assert_eq!(region["image_y"], offset);
+                assert_eq!(region["context"], json!([b.x, b.y, b.width, b.height]));
+                assert_eq!(rgba.get_pixel(1, offset + 1).0, [127, 127, 127, 255]);
+                assert_eq!(
+                    rgba.get_pixel(b.width as u32 / 2, offset + b.height as u32 / 2)
+                        .0,
+                    color
+                );
+                if i == 1 {
+                    assert_eq!(rgba.get_pixel(rgba.width() - 1, offset).0, [0; 4]);
+                    assert_eq!(rgba.get_pixel(1, offset - 2).0, [0; 4]);
+                }
+                offset += b.height as u32 + 4;
+            }
+            assert_eq!(rgba.height(), offset - 4);
+        }
+        Ok(())
     }
 
     #[test]
@@ -804,78 +733,5 @@ mod tests {
             assert_ne!(info["focus_changed"], true);
             assert!(info.get("event").is_none());
         }
-    }
-    #[test]
-    fn a_textured_pre_dispatch_frame_cannot_authorize_a_second_click() {
-        use crate::appkit::{patch::PixelMap, ClickCheck};
-        let window = WindowInfo::new(Some(93), None, computer_use::Rect::new(0., 0., 240., 160.));
-        let point = Point::new(120., 80.);
-        let mut s = Samples::new(240, 160);
-        s.size = [240, 160];
-        s.matrix = Matrix::new(240, 160, spatial::Config::default());
-        let mut frame = vec![255; 240 * 160 * 4];
-        for y in 70..90 {
-            for x in 110..120 {
-                frame[(y * 240 + x) * 4] = 0;
-            }
-        }
-        let start = Instant::now();
-        assert!(s.matrix.sample(&frame, 240 * 4, None, start));
-        let plan = s.matrix.plan(start, true, None).unwrap();
-        let view = plan.reference();
-        let map = PixelMap::from_bgra(&window, &plan.pixels, s.size).unwrap();
-        assert!(s.matrix.commit(&plan, start));
-        s.arm(100);
-        s.last = Some(99);
-        assert!(
-            !s.verify_point(&map, &view, &window, point, ClickCheck::Batch),
-            "pre-input textured frame accepted"
-        );
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Detailed));
-        s.last = Some(101);
-        s.last_input = 102; // entered pointer hover at 100, completed press at 102
-        assert!(!s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
-        s.last = Some(103);
-        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
-    }
-
-    #[test]
-    fn an_unrelated_pixel_in_the_same_tile_does_not_block_a_flat_button() {
-        use crate::appkit::{patch::PixelMap, ClickCheck};
-        let window = WindowInfo::new(Some(93), None, computer_use::Rect::new(0., 0., 240., 160.));
-        let point = Point::new(100., 100.);
-        let mut s = Samples::new(240, 160);
-        s.size = [240, 160];
-        s.matrix = Matrix::new(240, 160, spatial::Config::default());
-        let mut frame = vec![255; 240 * 160 * 4];
-        for y in 84..116 {
-            for x in 84..116 {
-                frame[(y * 240 + x) * 4] = 128;
-            }
-        }
-        let start = Instant::now();
-        assert!(s.matrix.sample(&frame, 240 * 4, None, start));
-        let quiet = start + Duration::from_millis(500);
-        let plan = s.matrix.plan(quiet, true, None).unwrap();
-        let view = plan.reference();
-        let map = PixelMap::from_bgra(&window, &plan.pixels, s.size).unwrap();
-        assert!(s.matrix.commit(&plan, quiet));
-        s.arm(100);
-        s.last = Some(105);
-        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Batch));
-        s.checked.clear();
-        frame[(65 * 240 + 65) * 4] = 0;
-        assert!(s
-            .matrix
-            .sample(&frame, 240 * 4, None, quiet + Duration::from_millis(20)));
-        assert!(s
-            .matrix
-            .sample(&frame, 240 * 4, None, quiet + Duration::from_millis(900)));
-        s.last = Some(120);
-        assert!(s.verify_point(&map, &view, &window, point, ClickCheck::Direct));
-        assert!(
-            s.verify_point(&map, &view, &window, point, ClickCheck::Batch),
-            "one unrelated pixel 35 points away rejects a flat button"
-        );
     }
 }

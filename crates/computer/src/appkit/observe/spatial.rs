@@ -150,7 +150,9 @@ struct Prepared {
     revision: u64,
     ready: Bitmap,
     context: Option<Rect>,
-    regions: Vec<Region>,
+    // None after the consumer has taken this geometry. Keep the signature
+    // until a revision, readiness or context change, even while encoding.
+    regions: Option<Vec<Region>>,
 }
 
 pub(crate) struct Matrix {
@@ -598,7 +600,7 @@ impl Matrix {
                 revision: self.revision,
                 ready: self.ready.clone(),
                 context: self.target,
-                regions: self.merge(self.target),
+                regions: Some(self.merge(self.target)),
             });
         }
     }
@@ -617,11 +619,12 @@ impl Matrix {
         let mut regions = Vec::new();
         if !keyframe {
             let context = context.and_then(|c| c.intersection(self.frame));
-            regions = if self.prepared_for(context) {
-                self.prepared.take().unwrap().regions
+            let prepared = if self.prepared_for(context) {
+                self.prepared.as_mut().and_then(|p| p.regions.take())
             } else {
-                self.merge(context)
+                None
             };
+            regions = prepared.unwrap_or_else(|| self.merge(context));
             let cost: u64 = regions
                 .iter()
                 .map(|r| self.config.cost(r.context_bounds))

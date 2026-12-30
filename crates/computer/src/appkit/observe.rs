@@ -3,6 +3,7 @@
 #[cfg(all(test, feature = "metrics"))]
 mod benchmark;
 mod output;
+mod press;
 mod spatial;
 mod worker;
 use super::hit::{Events, Focus};
@@ -451,26 +452,6 @@ impl Watch {
         ensure!(
             self.window.id == window.id && self.window.frame == window.frame,
             "Window changed before clicking. Inspect a fresh observation."
-        );
-        Ok(())
-    }
-
-    // Called after prepare, before arming the next action. Only the fresh
-    // stream's local neighbourhood can corroborate an anonymous AX group.
-    pub(crate) fn check_point(
-        &self,
-        tiles: &TileMap,
-        window: &WindowInfo,
-        point: Point,
-    ) -> Result<()> {
-        self.check_window(window)?;
-        let matches = self
-            .press_samples()?
-            .is_some_and(|state| tiles.matches(window, point, &state.grid));
-        self.grant.check()?;
-        ensure!(
-            matches,
-            "Cannot confirm stable content at the click point. Take a fresh app screenshot before clicking."
         );
         Ok(())
     }
@@ -1380,7 +1361,7 @@ mod tests {
         let mode = std::env::var("HUSK_TEST_OBSERVE")?;
         assert!(matches!(
             mode.as_str(),
-            "auto" | "screenshot" | "batch" | "pending" | "late" | "cancel"
+            "auto" | "screenshot" | "batch" | "pending" | "late" | "late_delta" | "cancel"
         ));
         let pid = number("HUSK_TEST_PID") as u32;
         let original = number("HUSK_TEST_PARENT_ID");
@@ -1448,7 +1429,7 @@ mod tests {
             before.check_background()?;
             return Ok(());
         }
-        if matches!(mode.as_str(), "pending" | "late") {
+        if matches!(mode.as_str(), "pending" | "late" | "late_delta") {
             assert!(!watch.select_changed(original, &before, || false)?);
             assert!(watch.started.elapsed() >= CONTENT_DEADLINE);
             assert!(watch.started.elapsed() < CONTENT_DEADLINE + Duration::from_secs(1));
@@ -1464,7 +1445,7 @@ mod tests {
         }
         let started = watch.started;
         let mut attempts = 0;
-        let (png, elapsed) = if mode == "late" {
+        let (png, elapsed) = if matches!(mode.as_str(), "late" | "late_delta") {
             // The content arrives after the original observation budget.
             // The next request can still use this stream without another tool.
             let same = Arc::downgrade(&watch.source.as_ref().unwrap().samples);
@@ -1474,16 +1455,45 @@ mod tests {
                 &same.upgrade().unwrap(),
                 &update.source.as_ref().unwrap().samples
             ));
-            let (view, png, grid, _, _) = update
-                .late_view(false, true, || false)?
+            let replace = mode == "late";
+            let (view, png, grid, _, info) = update
+                .late_view(false, replace, || false)?
                 .expect("request-time refresh after pending content");
             assert_eq!(view.id, Some(original));
             assert_eq!(grid, size);
-            assert!(!update.content_pending);
-            assert!(update.pending.as_ref().unwrap().keyframe);
+            assert!(update.content_pending);
+            let keyframe = update.pending.as_ref().unwrap().keyframe;
+            if replace {
+                assert!(keyframe);
+            } else if !keyframe {
+                let descriptor: serde_json::Value =
+                    serde_json::from_str(info.lines().next().unwrap())?;
+                assert_eq!(descriptor["base_snapshot_id"], 1);
+            }
+            println!(
+                "late replacement={replace} full={keyframe} bytes={}",
+                png.len()
+            );
             attempts += 1;
             update.park(Some(2));
-            session.acknowledge(2);
+            if replace {
+                session.acknowledge(2);
+            } else {
+                // A missed ACK must keep the old image and the pending
+                // response. No input or extra capture is needed to retry.
+                session.discard(2);
+                let mut retry = session.update(false)?.expect("discarded late response");
+                assert!(retry.content_pending);
+                let (_, _, _, _, note) = retry.late_view(false, false, || false)?.expect("retry");
+                if !retry.pending.as_ref().unwrap().keyframe {
+                    let value: serde_json::Value =
+                        serde_json::from_str(note.lines().next().unwrap())?;
+                    assert_eq!(value["base_snapshot_id"], 1);
+                }
+                attempts += 1;
+                retry.park(Some(3));
+                session.acknowledge(3);
+            }
             if let Some(mut same) = session.update(false)? {
                 assert!(same.late_view(false, true, || false)?.is_none());
             }
@@ -1574,8 +1584,10 @@ mod tests {
             // delivery receipt cannot confirm it.
             let (image, _, _) = watch.keyframe()?.expect("stream keyframe");
             assert!(image.starts_with(b"\x89PNG"));
-            assert!(watch.evidence().is_some());
-            let reference = watch.pending.as_ref().unwrap().reference();
+            let Some(crate::appkit::ClickEvidence::Physical(map, reference)) = watch.evidence()
+            else {
+                panic!("missing stream pixel evidence");
+            };
             watch.park(Some(42));
             session.acknowledge(41);
             assert!(session.stamp(pid, &window).is_none());
@@ -1595,6 +1607,19 @@ mod tests {
             // An unchanged action returns no image. A later event happens
             // while no input call owns the observer.
             watch.arm(Expect::Ordinary)?;
+            watch.dispatched();
+            // A static window may send only idle heartbeats. On systems
+            // supporting pixel probes, a second press must still be able to
+            // obtain post-dispatch evidence without delivering another PNG.
+            if std::env::var_os("HUSK_TEST_IDLE_PROBE").is_some() {
+                watch.check_bgra(
+                    &map,
+                    &reference,
+                    &window,
+                    window.frame.center(),
+                    crate::appkit::ClickCheck::Batch,
+                )?;
+            }
             assert!(!watch.select_changed(original, &before, || false)?);
             assert_eq!(watch.status()?["status"], "unchanged");
             assert!(watch.can_reuse(pid, &window, &reference));

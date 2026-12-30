@@ -92,6 +92,10 @@ impl Worker {
                     if current.check().is_err() {
                         return;
                     }
+                    let keyframe = current
+                        .feedback
+                        .as_ref()
+                        .is_some_and(|f| f.force_keyframe());
                     let mut state = shared.0.lock().unwrap();
                     if let Some(frame) = sample {
                         let [width, height] = frame.size;
@@ -138,7 +142,13 @@ impl Worker {
                         }
                     }
                     let now = Instant::now();
-                    state.matrix.prepare_regions(now);
+                    if keyframe {
+                        // A missing or pruned base requires a whole window.
+                        // Still update tile deadlines for the waiting step.
+                        state.matrix.ready(now);
+                    } else {
+                        state.matrix.prepare_regions(now);
+                    }
                     deadline = state.matrix.next_wakeup(now);
                     drop(state);
                     shared.1.notify_all();
