@@ -39,6 +39,7 @@ const POLL: Duration = Duration::from_millis(33);
 // startup costs. Always wake early on the first usable frame.
 const RESUME: Duration = Duration::from_millis(330);
 const COLD_STARTUP: Duration = Duration::from_millis(850);
+const PRE_INPUT_LIMIT: Duration = Duration::from_millis(1500);
 const FIRST_VIEW_STARTUP: Duration = Duration::from_secs(3);
 // The first Complete sample of a newly opened window can lack controls.
 // Only a requested cold view gets extra time for a distinct revision.
@@ -51,6 +52,27 @@ const MIN_PANEL_TILES: usize = 12;
 // A single changing tile can be a caret or a window-server startup artifact.
 // Retain it for hit checks without paying for a PNG on every such change.
 const MIN_VIEW_TILES: usize = 4;
+
+// A newly started filter can deliver its first sample near or after the
+// normal preparation deadline. Let that one sample settle, without adding
+// a delay to a ready source or extending a resumed stream's freshness check.
+fn prepare_until(
+    started: Instant,
+    resumed: bool,
+    first_view: bool,
+    first: Option<Instant>,
+) -> Instant {
+    if resumed {
+        return started + RESUME;
+    }
+    if first_view {
+        return started + FIRST_VIEW_STARTUP;
+    }
+    let limit = started + PRE_INPUT_LIMIT;
+    first.map_or(limit, |at| {
+        (at + POLL * 3).clamp(started + COLD_STARTUP, limit)
+    })
+}
 
 fn startup_ready_at(first: Instant, lone_view: bool, until: Instant) -> Instant {
     let earliest = first + POLL * 2;
@@ -477,16 +499,12 @@ impl Watch {
 
     fn prepare_source(&mut self, stopped: impl Fn() -> bool, first_view: bool) -> Result<()> {
         if let Some(source) = &self.source {
-            let cold = if first_view {
-                FIRST_VIEW_STARTUP
-            } else {
-                COLD_STARTUP
-            };
-            let until = self.started + if self.resumed { RESUME } else { cold };
+            let deadline =
+                |s: &Samples| prepare_until(self.started, self.resumed, first_view, s.first);
             let mut state = source.samples.0.lock().unwrap();
             let ready_at = |s: &Samples| {
                 s.first.filter(|_| !self.resumed).map(|first| {
-                    startup_ready_at(first, first_view && s.matrix.revision() == 1, until)
+                    startup_ready_at(first, first_view && s.matrix.revision() == 1, deadline(s))
                 })
             };
             // Idle frames are heartbeats, never replacement pixels. If the
@@ -501,7 +519,20 @@ impl Watch {
                     || !source.worker.current(s)
                     || (self.resumed && !source.stream.fresh())
             };
-            while missing(&state) && source.stream.valid() && Instant::now() < until {
+            // The native callback can submit a newer sample even while
+            // Samples is locked. Do not re-test a successful readiness
+            // decision and drop a healthy source on that race. The actual
+            // press and image paths still drain and validate the latest frame.
+            let unavailable = loop {
+                if !source.stream.valid() {
+                    break true;
+                }
+                if !missing(&state) {
+                    break false;
+                }
+                if Instant::now() >= deadline(&state) {
+                    break true;
+                }
                 ensure!(!stopped(), "desktop control stopped");
                 drop(state);
                 self.grant.check()?;
@@ -510,16 +541,16 @@ impl Watch {
                 }
                 state = source.samples.0.lock().unwrap();
                 if !missing(&state) {
-                    break;
+                    break !source.stream.valid();
                 }
                 let now = Instant::now();
+                let until = deadline(&state);
                 let next = ready_at(&state).filter(|&t| t > now).unwrap_or(until);
                 let wait = next.min(until).saturating_duration_since(now).min(POLL);
                 state = source.samples.1.wait_timeout(state, wait).unwrap().0;
-            }
-            let missing = missing(&state) || !source.stream.valid();
+            };
             drop(state);
-            if missing {
+            if unavailable {
                 tracing::debug!(
                     elapsed_ms = self.started.elapsed().as_millis(),
                     valid = source.stream.valid(),
@@ -1376,6 +1407,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_late_cold_source_gets_time_to_settle_before_input() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let cold = |first| prepare_until(start, false, false, first);
+        assert_eq!(cold(None), at(1500));
+        assert_eq!(cold(Some(at(180))), at(850));
+        for ms in [840, 1010, 1350] {
+            let first = at(ms);
+            let limit = cold(Some(first));
+            assert!(startup_ready_at(first, false, limit) <= limit);
+            assert!(limit <= cold(None));
+        }
+        assert_eq!(cold(Some(at(1480))), at(1500));
+        assert!(startup_ready_at(at(1480), false, at(1500)) > at(1500));
+        for first in [None, Some(at(305))] {
+            assert_eq!(prepare_until(start, true, false, first), at(330));
+            assert_eq!(prepare_until(start, true, true, first), at(330));
+            assert_eq!(prepare_until(start, false, true, first), at(3000));
+        }
+    }
+
+    #[test]
     fn a_lone_first_view_waits_for_drawing_without_extending_the_grant() {
         let first = Instant::now();
         let at = |ms| first + Duration::from_millis(ms);
@@ -1906,6 +1959,56 @@ mod tests {
         Ok(())
     }
 
+    // A panel that is still being drawn has no usable picture at the
+    // action deadline. Follow the very same grant through delivery and
+    // verify its pixels, instead of equating a pending status with success.
+    fn verify_deferred_panel(
+        mut watch: Watch,
+        session: &Arc<Session>,
+        before: &WindowBaseline,
+        expected: u64,
+    ) -> Result<()> {
+        let started = watch.started;
+        let deferred = started.elapsed();
+        assert!(deferred >= DEADLINE && watch.content_pending);
+        assert_eq!(watch.window.id, Some(expected));
+        let status = watch.status()?;
+        assert_eq!(status["content_pending"], true);
+        assert!(status.get("snapshot_id").is_none() && watch.pending.is_none());
+        let source = Arc::downgrade(&watch.source.as_ref().expect("panel stream").samples);
+        before.check_background()?;
+        watch.finish();
+        let mut update = session.update(false)?.expect("pending panel grant");
+        let (window, png, size, _, _) = update
+            .late_view(false, false, || false)?
+            .expect("panel after the action deadline");
+        assert_eq!(window.id, Some(expected));
+        assert!(update.pending.as_ref().is_some_and(|p| p.keyframe));
+        let frame = image::load_from_memory(&png)?.into_rgb8();
+        assert_eq!(frame.dimensions(), (size[0], size[1]));
+        let [r, g, b] = frame.get_pixel(size[0] / 2, size[1] / 2).0;
+        assert!(g > 130 && g.saturating_sub(r) > 70 && g.saturating_sub(b) > 30);
+        update.park(Some(81));
+        session.acknowledge(81);
+        let mut next = session.start(before.pid, &window, Some(Arc::new(Approved)), None, None)?;
+        next.prepare(|| false)?;
+        assert!(next.resumed);
+        let current = next.source.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&current.samples, &source.upgrade().unwrap()));
+        {
+            let sample = current.current_samples().unwrap();
+            assert!(!sample.opening_panel && sample.delivered_snapshot == Some(81));
+        }
+        before.check_background()?;
+        next.finish();
+        println!(
+            "deferred_at_ms={} delivered_at_ms={} panel_keyframe_acknowledged",
+            deferred.as_millis(),
+            started.elapsed().as_millis()
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[ignore = "requires the isolated HuskTileFixture and Screen Recording"]
     async fn live_delayed_surface() -> Result<()> {
@@ -2084,7 +2187,15 @@ mod tests {
             println!("Held the authorized stream across 16 seconds of idle time");
             return Ok(());
         }
-        assert!(watch.select_changed(original, &before, || false)?);
+        if !watch.select_changed(original, &before, || false)? {
+            assert_ne!(expected, original, "missing same-window feedback");
+            assert!(first.upgrade().is_none());
+            let panel = Arc::downgrade(&watch.source.as_ref().expect("pending stream").samples);
+            verify_deferred_panel(watch, &session, &before, expected)?;
+            session.retain_target(pid, &window);
+            assert!(panel.upgrade().is_none());
+            return Ok(());
+        }
         let mut candidate = watch.wait(original, &before, || false)?;
         let elapsed = watch.started.elapsed().as_millis() as u64;
         let status = watch

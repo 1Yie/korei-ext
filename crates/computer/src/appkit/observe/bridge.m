@@ -172,6 +172,10 @@ API_AVAILABLE(macos(12.3))
     if (status.integerValue == SCFrameStatusSuspended) {
         // WindowServer can briefly suspend even a healthy stream at startup.
         // Only a fresh frame can establish recovery, never an idle sample.
+        // Before the first image there are no old pixels to invalidate.
+        // The caller already bounds startup and requires an actual sample.
+        // Do not cut that wait short with the mid-stream suspension timer.
+        if (!lastDisplayTime) return;
         if (atomic_exchange(&suspended, true)) return;
         uint64_t previous = lastDisplayTime;
         __weak KoreiWindowObserver *weakSelf = self;
